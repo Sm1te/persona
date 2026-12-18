@@ -293,10 +293,309 @@ func TestLocalTaskWorkspaceMissingObjectsDiagnostics(t *testing.T) {
 		// Localized variants render without unreplaced placeholders.
 		for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
 			for _, info := range []localPartialCloneInfo{custom, promisorOnly, {}} {
-				rendered := formatLocalObjectsMissingReason(lang, repo, "main", info)
-				if rendered == "" || strings.Contains(rendered, "{") || strings.Contains(rendered, "}") {
-					t.Errorf("lang=%s unreplaced placeholder or empty: %q", lang, rendered)
+				for _, ref := range []string{"main", ""} {
+					rendered := formatLocalObjectsMissingReason(lang, repo, ref, info)
+					if rendered == "" || strings.Contains(rendered, "{") || strings.Contains(rendered, "}") {
+						t.Errorf("lang=%s ref=%q unreplaced placeholder or empty: %q", lang, ref, rendered)
+					}
 				}
+			}
+		}
+	})
+
+	t.Run("detached linked worktree hydrates frozen commit instead of main checkout", func(t *testing.T) {
+		home := workspaceTemp(t)
+		s := testService(&Service{home: home, dir: filepath.Join(home, ".persona")})
+		upstream := initLocalTestRepo(t, "trunk")
+		workspaceGit(t, upstream, "config", "uploadpack.allowFilter", "true")
+		workspaceGit(t, upstream, "config", "uploadpack.allowAnySHA1InWant", "true")
+		commit1 := strings.TrimSpace(workspaceGit(t, upstream, "rev-parse", "HEAD~1"))
+		commit2 := strings.TrimSpace(workspaceGit(t, upstream, "rev-parse", "HEAD"))
+		blob2 := strings.TrimSpace(workspaceGit(t, upstream, "rev-parse", commit2+":extra.txt"))
+
+		repo := filepath.Join(workspaceTemp(t), "main-checkout")
+		workspaceGit(t, home, "clone", "--no-local", "--no-checkout", "--filter=blob:none", upstream, repo)
+		workspaceGit(t, repo, "config", "remote.origin.promisor", "true")
+		workspaceGit(t, repo, "config", "remote.origin.partialclonefilter", "blob:none")
+		// Put main checkout on commit1 and hydrate commit1 so main checkout has no missing objects.
+		workspaceGit(t, repo, "update-ref", "refs/heads/trunk", commit1)
+		workspaceGit(t, repo, "checkout", "trunk")
+
+		// Create a detached linked worktree at commit2 without fetching commit2's blobs.
+		wt := filepath.Join(workspaceTemp(t), "detached-linked-wt")
+		workspaceGit(t, repo, "worktree", "add", "--no-checkout", "--detach", wt, commit2)
+
+		missingCommit2 := func() bool {
+			return strings.Contains(workspaceGit(t, repo, "rev-list", "--objects", "--no-walk", "--missing=print", commit2), "?"+blob2)
+		}
+		if !missingCommit2() {
+			t.Fatal("fixture must lack commit2 blob while main checkout is at commit1")
+		}
+
+		ctx := i18n.With(t.Context(), i18n.En)
+		got, req := executeLocalPrepare(t, ctx, s, wt)
+		if got.Error == nil || got.Error.Code != "local_objects_missing" || got.Error.Stage != "worktree" {
+			t.Fatalf("unexpected prepare record: %+v", got)
+		}
+		reason := got.Error.Reason
+		if !strings.Contains(reason, "cd "+wt+" && git rev-list --objects --no-walk --missing=print HEAD --") {
+			t.Fatalf("detached linked worktree should target linked worktree HEAD, not main checkout:\nwt=%s\nmain=%s\nreason=%s", wt, repo, reason)
+		}
+		if strings.Contains(reason, repo) {
+			t.Errorf("detached linked worktree reason should not point at main checkout %q:\n%s", repo, reason)
+		}
+		for _, forbidden := range []string{commit1, commit2, blob2} {
+			if strings.Contains(reason, forbidden) {
+				t.Errorf("detached linked worktree reason leaked OID %q:\n%s", forbidden, reason)
+			}
+		}
+
+		// Execute the exact emitted hydration command and confirm it hydrates commit2 so retry succeeds.
+		start := strings.Index(reason, "cd ")
+		end := strings.Index(reason[start:], ";")
+		if start < 0 || end < 0 {
+			t.Fatalf("could not extract hydration command from reason: %q", reason)
+		}
+		hydrateCmd := reason[start : start+end]
+		cmd := exec.Command("sh", "-c", hydrateCmd)
+		cmd.Env = taskworkspace.GitEnv(os.Environ())
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("emitted hydration command failed: %v\ncmd: %s\nout: %s", err, hydrateCmd, out)
+		}
+		if missingCommit2() {
+			t.Fatal("commit2 blob still missing after running emitted hydration command")
+		}
+		rawReq, _ := json.Marshal(req)
+		retryOut, err := s.Execute(ctx, "prepare", rawReq, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		retry := retryOut.(taskworkspace.Record)
+		if retry.Error != nil || retry.State != "ready" {
+			t.Fatalf("retry after detached linked worktree hydration failed: %+v", retry)
+		}
+	})
+
+	t.Run("moved branch ref omits mismatched branch and avoids hydrating wrong HEAD", func(t *testing.T) {
+		home := workspaceTemp(t)
+		s := testService(&Service{home: home, dir: filepath.Join(home, ".persona")})
+		upstream := initLocalTestRepo(t, "trunk")
+		workspaceGit(t, upstream, "config", "uploadpack.allowFilter", "true")
+		commit1 := strings.TrimSpace(workspaceGit(t, upstream, "rev-parse", "HEAD~1"))
+		commit2 := strings.TrimSpace(workspaceGit(t, upstream, "rev-parse", "HEAD"))
+		blob2 := strings.TrimSpace(workspaceGit(t, upstream, "rev-parse", commit2+":extra.txt"))
+
+		repo := filepath.Join(workspaceTemp(t), "moved-branch-repo")
+		workspaceGit(t, home, "clone", "--no-local", "--no-checkout", "--filter=blob:none", upstream, repo)
+		workspaceGit(t, repo, "config", "remote.origin.promisor", "true")
+		workspaceGit(t, repo, "config", "remote.origin.partialclonefilter", "blob:none")
+
+		// Freeze snapshot while trunk points to commit2.
+		ctx := i18n.With(t.Context(), i18n.En)
+		rawSrc, err := json.Marshal(taskworkspace.LocalSourceRequest{Cwd: repo})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := s.WorkspaceLocalSource(ctx, rawSrc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		src := res.(taskworkspace.LocalSource)
+		if src.Error != "" || src.Repository == nil {
+			t.Fatalf("local source = %+v", src)
+		}
+		snap, err := repository.LocalSnapshot("example", "todo_moved", *src.Repository)
+		if err != nil {
+			t.Fatal(err)
+		}
+		source := workspacenaming.Source{
+			Manager: "example", TodoID: "todo_moved", MachineID: "node_example", Title: "Moved",
+			PlannedAt: time.Date(2026, 12, 17, 0, 0, 0, 0, time.UTC), Timezone: "UTC",
+			Rules: workspacenaming.Defaults(), Layout: repository.LayoutRoot, Repositories: snap,
+		}
+		preview := workspacenaming.Resolve(source, workspacenaming.NodeContext{Home: s.home, PersonaHome: s.dir})
+		if preview.Plan == nil {
+			t.Fatalf("resolve plan failed: %+v", preview)
+		}
+
+		// Move trunk (and HEAD) away from commit2 to commit1 before prepare runs.
+		workspaceGit(t, repo, "update-ref", "refs/heads/trunk", commit1)
+
+		req := taskworkspace.Request{WorkspaceID: "ws_moved_branch", OperationID: "op_moved_branch", Plan: *preview.Plan}
+		rawReq, _ := json.Marshal(req)
+		out, err := s.Execute(ctx, "prepare", rawReq, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := out.(taskworkspace.Record)
+		if got.Error == nil || got.Error.Code != "local_objects_missing" {
+			t.Fatalf("unexpected prepare record: %+v", got)
+		}
+		reason := got.Error.Reason
+		if !strings.Contains(reason, "the target commit") || !strings.Contains(reason, "--missing=print <commit> --") {
+			t.Errorf("moved branch should omit mismatched ref and use <commit>:\n%s", reason)
+		}
+		for _, forbidden := range []string{"trunk", "--missing=print HEAD --", commit1, commit2, blob2} {
+			if strings.Contains(reason, forbidden) {
+				t.Errorf("moved branch reason must not contain %q:\n%s", forbidden, reason)
+			}
+		}
+	})
+
+	t.Run("ambiguous short branch name uses fully qualified ref matching frozen commit", func(t *testing.T) {
+		home := workspaceTemp(t)
+		s := testService(&Service{home: home, dir: filepath.Join(home, ".persona")})
+		upstream := initLocalTestRepo(t, "release")
+		workspaceGit(t, upstream, "config", "uploadpack.allowFilter", "true")
+		workspaceGit(t, upstream, "config", "uploadpack.allowAnySHA1InWant", "true")
+		commit1 := strings.TrimSpace(workspaceGit(t, upstream, "rev-parse", "HEAD~1"))
+		commit2 := strings.TrimSpace(workspaceGit(t, upstream, "rev-parse", "HEAD"))
+		blob2 := strings.TrimSpace(workspaceGit(t, upstream, "rev-parse", commit2+":extra.txt"))
+
+		repo := filepath.Join(workspaceTemp(t), "ambiguous-ref-repo")
+		workspaceGit(t, home, "clone", "--no-local", "--no-checkout", "--filter=blob:none", upstream, repo)
+		workspaceGit(t, repo, "config", "remote.origin.promisor", "true")
+		// Tag named "release" points to commit1, shadowing branch "refs/heads/release" (commit2).
+		workspaceGit(t, repo, "tag", "release", commit1)
+
+		ctx := i18n.With(t.Context(), i18n.En)
+		got, req := executeLocalPrepare(t, ctx, s, repo)
+		if got.Error == nil || got.Error.Code != "local_objects_missing" {
+			t.Fatalf("unexpected prepare record: %+v", got)
+		}
+		reason := got.Error.Reason
+		if !strings.Contains(reason, "--missing=print refs/heads/release --") {
+			t.Fatalf("ambiguous branch should use fully qualified refs/heads/release:\n%s", reason)
+		}
+		start := strings.Index(reason, "cd ")
+		end := strings.Index(reason[start:], ";")
+		if start < 0 || end < 0 {
+			t.Fatalf("could not extract hydration command from reason: %q", reason)
+		}
+		hydrateCmd := reason[start : start+end]
+		cmd := exec.Command("sh", "-c", hydrateCmd)
+		cmd.Env = taskworkspace.GitEnv(os.Environ())
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("emitted hydration command failed: %v\ncmd: %s\nout: %s", err, hydrateCmd, out)
+		}
+		if strings.Contains(workspaceGit(t, repo, "rev-list", "--objects", "--no-walk", "--missing=print", commit2), "?"+blob2) {
+			t.Fatal("commit2 blob still missing after running emitted fully-qualified hydration command")
+		}
+		rawReq, _ := json.Marshal(req)
+		retryOut, err := s.Execute(ctx, "prepare", rawReq, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if retry := retryOut.(taskworkspace.Record); retry.Error != nil || retry.State != "ready" {
+			t.Fatalf("retry failed: %+v", retry)
+		}
+	})
+
+	t.Run("Git truthy and falsy boolean promisor config parsing", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			raw      string
+			wantPC   bool
+			wantProm bool
+		}{
+			{name: "yes", raw: "remote.origin.promisor yes\n", wantPC: true, wantProm: true},
+			{name: "YES", raw: "remote.origin.promisor YES\n", wantPC: true, wantProm: true},
+			{name: "on", raw: "remote.origin.promisor on\n", wantPC: true, wantProm: true},
+			{name: "ON", raw: "remote.origin.promisor ON\n", wantPC: true, wantProm: true},
+			{name: "1", raw: "remote.origin.promisor 1\n", wantPC: true, wantProm: true},
+			{name: "valueless plain", raw: "remote.origin.promisor\n", wantPC: true, wantProm: true},
+			{name: "valueless null", raw: "remote.origin.promisor\x00", wantPC: true, wantProm: true},
+			{name: "null yes", raw: "remote.origin.promisor\nyes\x00", wantPC: true, wantProm: true},
+			{name: "false", raw: "remote.origin.promisor false\n", wantPC: false, wantProm: false},
+			{name: "no", raw: "remote.origin.promisor no\n", wantPC: false, wantProm: false},
+			{name: "off", raw: "remote.origin.promisor off\n", wantPC: false, wantProm: false},
+			{name: "0", raw: "remote.origin.promisor 0\n", wantPC: false, wantProm: false},
+			{name: "empty null", raw: "remote.origin.promisor\n\x00", wantPC: false, wantProm: false},
+			{name: "last value wins off", raw: "remote.origin.promisor yes\nremote.origin.promisor off\n", wantPC: false, wantProm: false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got := parseLocalPartialCloneConfig(tc.raw)
+				if got.PartialClone != tc.wantPC || got.Promisor != tc.wantProm {
+					t.Fatalf("parseLocalPartialCloneConfig(%q) = %+v, want PartialClone=%v Promisor=%v", tc.raw, got, tc.wantPC, tc.wantProm)
+				}
+			})
+		}
+
+		// End-to-end repo check: promisor-only configured with "yes" (no partialclonefilter)
+		// must be classified as partial clone, not corruption.
+		home := workspaceTemp(t)
+		s := testService(&Service{home: home, dir: filepath.Join(home, ".persona")})
+		repo := initLocalTestRepo(t, "trunk")
+		workspaceGit(t, repo, "config", "remote.origin.promisor", "yes")
+		blobOID := strings.TrimSpace(workspaceGit(t, repo, "rev-parse", "HEAD:file.txt"))
+		blobPath := filepath.Join(repo, ".git", "objects", blobOID[:2], blobOID[2:])
+		if err := os.Rename(blobPath, blobPath+".saved"); err != nil {
+			t.Fatal(err)
+		}
+		ctx := i18n.With(t.Context(), i18n.En)
+		got, _ := executeLocalPrepare(t, ctx, s, repo)
+		if got.Error == nil || got.Error.Code != "local_objects_missing" {
+			t.Fatalf("unexpected prepare record: %+v", got)
+		}
+		if !strings.Contains(got.Error.Reason, "Partial clone (promisor=true)") || !strings.Contains(got.Error.Reason, "xargs git fetch --no-tags origin") {
+			t.Errorf("promisor=yes repo misclassified:\n%s", got.Error.Reason)
+		}
+		if strings.Contains(got.Error.Reason, "corrupted") || strings.Contains(got.Error.Reason, "fsck") {
+			t.Errorf("promisor=yes repo must not report corruption:\n%s", got.Error.Reason)
+		}
+	})
+
+	t.Run("rejects embedded 40-hex and 64-hex object IDs in branch and remote names", func(t *testing.T) {
+		sha1 := strings.Repeat("a1", 20)
+		sha256 := strings.Repeat("b2", 32)
+		for _, badRef := range []string{
+			sha1,
+			sha256,
+			"review/" + sha1,
+			"release-" + sha1 + "-rc1",
+			"ci/" + sha256 + "/build",
+			"ref" + sha1,
+		} {
+			if isSafeGitRefLabel(badRef) {
+				t.Errorf("isSafeGitRefLabel(%q) = true, want false", badRef)
+			}
+		}
+		for _, badRemote := range []string{
+			sha1,
+			sha256,
+			"mirror-" + sha1,
+			"upstream_" + sha256,
+		} {
+			if isSafeGitRemoteName(badRemote) {
+				t.Errorf("isSafeGitRemoteName(%q) = true, want false", badRemote)
+			}
+		}
+
+		// End-to-end check: branch with embedded SHA-1 and remote with embedded SHA-256
+		// must never leak either OID while still classifying as partial clone and using HEAD.
+		home := workspaceTemp(t)
+		s := testService(&Service{home: home, dir: filepath.Join(home, ".persona")})
+		repo := initLocalTestRepo(t, "review/"+sha1)
+		workspaceGit(t, repo, "config", "remote.mirror-"+sha256+".promisor", "on")
+		workspaceGit(t, repo, "config", "remote.mirror-"+sha256+".partialclonefilter", "blob:none")
+		blobOID := strings.TrimSpace(workspaceGit(t, repo, "rev-parse", "HEAD:file.txt"))
+		commitOID := strings.TrimSpace(workspaceGit(t, repo, "rev-parse", "HEAD"))
+		blobPath := filepath.Join(repo, ".git", "objects", blobOID[:2], blobOID[2:])
+		if err := os.Rename(blobPath, blobPath+".saved"); err != nil {
+			t.Fatal(err)
+		}
+		ctx := i18n.With(t.Context(), i18n.En)
+		got, _ := executeLocalPrepare(t, ctx, s, repo)
+		if got.Error == nil || got.Error.Code != "local_objects_missing" {
+			t.Fatalf("unexpected prepare record: %+v", got)
+		}
+		reason := got.Error.Reason
+		if !strings.Contains(reason, "Partial clone") || !strings.Contains(reason, "--missing=print HEAD --") {
+			t.Errorf("expected partial-clone diagnostic falling back to HEAD:\n%s", reason)
+		}
+		for _, forbidden := range []string{sha1, sha256, blobOID, commitOID, "mirror-"} {
+			if strings.Contains(reason, forbidden) {
+				t.Errorf("reason leaked embedded OID or unsafe remote %q:\n%s", forbidden, reason)
 			}
 		}
 	})

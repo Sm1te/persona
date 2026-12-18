@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -166,6 +167,29 @@ func TestPrepareForAdmissionPreservesLocalObjectsMissingDiagnosticsAndGuidance(t
 			if !strings.Contains(rendered, want) {
 				t.Errorf("%s supervisor digest missing %q:\n%s", name, want, rendered)
 			}
+		}
+	}
+
+	// Verify supervisor reason formatting keeps repeated spaces in quoted paths and does not truncate long commands.
+	spacedLongRepo := "/srv/my  team/" + strings.Repeat("nested-dir/", 30) + "partial  repo"
+	longHydrate := "cd '" + spacedLongRepo + "' && git rev-list --objects --no-walk --missing=print main -- | sed -n 's/^?//p' | xargs git fetch --no-tags origin"
+	longProblem := taskworkspace.Failure("local_objects_missing", "worktree", opID, "local", wsRoot)
+	longProblem.Reason = "Partial clone (promisor=true, partialclonefilter=blob:none) lacks local objects for main (offline prep, not corruption). " +
+		"Batch-hydrate: " + longHydrate + "; for full fetches: git config --unset remote.origin.partialclonefilter; then retry."
+	formatted := startfailure.FormatReason(longProblem.Error(), false, longProblem)
+	if !strings.Contains(formatted, longHydrate) || !strings.Contains(formatted, "git config --unset remote.origin.partialclonefilter") {
+		t.Fatalf("supervisor start failure formatting corrupted or truncated command:\n%s", formatted)
+	}
+	if stored := startfailure.FormatStoredReason(formatted); stored != formatted {
+		t.Fatalf("stuck-watch formatting corrupted or truncated command:\ngot:  %s\nwant: %s", stored, formatted)
+	}
+	longEntry := prompts.SuperviseEntry{ID: todoID, Title: "Hydrate spaced long path", Kind: "failed", Machine: machine, Detail: formatted}
+	for name, rendered := range map[string]string{
+		"assistant": prompts.RenderSupervise(prompts.Supervise{Entries: []prompts.SuperviseEntry{longEntry}}),
+		"worker":    prompts.RenderWorkerSupervise([]prompts.SuperviseEntry{longEntry}),
+	} {
+		if !strings.Contains(rendered, longHydrate) {
+			t.Errorf("%s supervisor digest corrupted spaced/long hydration command:\n%s", name, rendered)
 		}
 	}
 }

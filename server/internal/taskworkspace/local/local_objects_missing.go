@@ -5,14 +5,22 @@ import (
 	"fmt"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
 	"github.com/nwverse/persona/server/internal/taskworkspace/local/managedworkspace"
 )
 
-const partialCloneConfigRegexp = `^(remote\..+\.(promisor|partialclonefilter)|extensions\.partialclone|core\.partialclonefilter)$`
+const (
+	partialCloneConfigRegexp = `^(remote\..+\.(promisor|partialclonefilter)|extensions\.partialclone|core\.partialclonefilter)$`
+	// maxLocalObjectsMissingReasonRunes keeps the full error (including the
+	// "task_workspace_local_objects_missing: " prefix) under the assistant's
+	// 2048-rune cap so copyable hydration commands are never clipped mid-command.
+	maxLocalObjectsMissingReasonRunes = 2000
+)
 
 type localPartialCloneInfo struct {
 	PartialClone bool
@@ -28,6 +36,12 @@ type localRemotePartialConfig struct {
 	filterKey string
 }
 
+type localConfigEntry struct {
+	key    string
+	val    string
+	hasVal bool
+}
+
 // localObjectsMissingReason builds an actionable, offline-inspected diagnostic for
 // local_objects_missing without leaking raw object IDs or remote credentials.
 func (e *Executor) localObjectsMissingReason(ctx context.Context, r *taskworkspace.Instance) string {
@@ -35,13 +49,128 @@ func (e *Executor) localObjectsMissingReason(ctx context.Context, r *taskworkspa
 	if r == nil || r.CommonDir == "" {
 		return i18n.T(lang, "task-workspaces.local_objects_missing")
 	}
-	repoPath := offlineLocalRepoPath(ctx, r.CommonDir)
+	repoPath, ref := resolveLocalMissingTarget(ctx, r)
 	if repoPath == "" {
 		return i18n.T(lang, "task-workspaces.local_objects_missing")
 	}
-	ref := safeLocalTargetRef(r)
 	info := inspectLocalPartialClone(ctx, r.CommonDir)
 	return formatLocalObjectsMissingReason(lang, repoPath, ref, info)
+}
+
+// resolveLocalMissingTarget picks a command directory and ref that are offline-verified
+// to resolve to the frozen commit in r. For detached linked worktrees it selects the
+// worktree whose HEAD matches the frozen commit instead of the main checkout. When no
+// safe ref or worktree HEAD matches the frozen commit, it omits the ref (returning "")
+// rather than pointing the user at a mismatched branch or main checkout HEAD.
+func resolveLocalMissingTarget(ctx context.Context, r *taskworkspace.Instance) (string, string) {
+	baseRepoPath := offlineLocalRepoPath(ctx, r.CommonDir)
+	if baseRepoPath == "" {
+		return "", ""
+	}
+	targetCommit := r.ResolvedCommit
+	if targetCommit == "" && r.Input.Local != nil {
+		targetCommit = r.Input.Local.Commit
+	}
+	if targetCommit == "" {
+		return baseRepoPath, ""
+	}
+	if fullRef, shortRef := candidateLocalTargetRef(r); fullRef != "" {
+		if tip, err := managedworkspace.RefTip(ctx, baseRepoPath, fullRef+"^{commit}"); err == nil && tip == targetCommit {
+			if shortRef != "" && !localRefAmbiguous(ctx, baseRepoPath, fullRef, shortRef) {
+				if shortTip, err := managedworkspace.RefTip(ctx, baseRepoPath, shortRef+"^{commit}"); err == nil && shortTip == targetCommit {
+					return baseRepoPath, shortRef
+				}
+			}
+			return baseRepoPath, fullRef
+		}
+	}
+	if head, err := managedworkspace.RefTip(ctx, baseRepoPath, "HEAD^{commit}"); err == nil && head == targetCommit {
+		return baseRepoPath, "HEAD"
+	}
+	if wt := findWorktreeAtCommit(ctx, r.CommonDir, r.Path, targetCommit); wt != "" {
+		return wt, "HEAD"
+	}
+	return baseRepoPath, ""
+}
+
+func candidateLocalTargetRef(r *taskworkspace.Instance) (fullRef, shortRef string) {
+	if r == nil {
+		return "", ""
+	}
+	if name, ok := strings.CutPrefix(r.ResolvedRef, "refs/heads/"); ok && isSafeGitRefLabel(name) {
+		return "refs/heads/" + name, name
+	}
+	if name, ok := strings.CutPrefix(r.ResolvedRef, "refs/tags/"); ok && isSafeGitRefLabel(name) {
+		return "refs/tags/" + name, name
+	}
+	switch r.Input.RequestedRef.Kind {
+	case "branch":
+		name := strings.TrimPrefix(r.Input.RequestedRef.Value, "refs/heads/")
+		if isSafeGitRefLabel(name) {
+			return "refs/heads/" + name, name
+		}
+	case "tag":
+		name := strings.TrimPrefix(r.Input.RequestedRef.Value, "refs/tags/")
+		if isSafeGitRefLabel(name) {
+			return "refs/tags/" + name, name
+		}
+	}
+	return "", ""
+}
+
+func localRefAmbiguous(ctx context.Context, repoPath, fullRef, shortRef string) bool {
+	if strings.HasPrefix(fullRef, "refs/heads/") {
+		tip, err := managedworkspace.RefTip(ctx, repoPath, "refs/tags/"+shortRef)
+		return err != nil || tip != ""
+	}
+	if strings.HasPrefix(fullRef, "refs/tags/") {
+		tip, err := managedworkspace.RefTip(ctx, repoPath, "refs/heads/"+shortRef)
+		return err != nil || tip != ""
+	}
+	return true
+}
+
+func findWorktreeAtCommit(ctx context.Context, commonDir, excludePath, targetCommit string) string {
+	fields, err := managedworkspace.WorktreeList(ctx, commonDir)
+	if err != nil {
+		return ""
+	}
+	var wtPath, wtHead string
+	check := func() string {
+		if wtPath == "" || wtHead != targetCommit {
+			return ""
+		}
+		p := realPath(managedworkspace.GitPath(wtPath))
+		if p == "" || (excludePath != "" && managedworkspace.SamePath(p, excludePath)) {
+			return ""
+		}
+		if managedworkspace.NoLinks(p) != nil {
+			return ""
+		}
+		if head, err := managedworkspace.RefTip(ctx, p, "HEAD^{commit}"); err == nil && head == targetCommit {
+			return p
+		}
+		return ""
+	}
+	for _, field := range fields {
+		line := strings.TrimRight(field, "\r")
+		if line == "" {
+			if match := check(); match != "" {
+				return match
+			}
+			wtPath, wtHead = "", ""
+			continue
+		}
+		if p, ok := strings.CutPrefix(line, "worktree "); ok {
+			if match := check(); match != "" {
+				return match
+			}
+			wtPath, wtHead = p, ""
+		} else if h, ok := strings.CutPrefix(line, "HEAD "); ok {
+			wtHead = strings.TrimSpace(h)
+		}
+	}
+	return check()
 }
 
 // offlineLocalRepoPath returns the local checkout root (or bare CommonDir) using only
@@ -62,34 +191,83 @@ func offlineLocalRepoPath(ctx context.Context, commonDir string) string {
 // inspectLocalPartialClone reads only promisor and partialclonefilter keys from the
 // repository's local Git config offline; remote URLs and credentials are never read.
 func inspectLocalPartialClone(ctx context.Context, commonDir string) localPartialCloneInfo {
-	out, err := managedworkspace.ReadGit(ctx, commonDir, "config", "--local", "--get-regexp", partialCloneConfigRegexp)
+	out, err := managedworkspace.ReadGit(ctx, commonDir, "config", "--local", "--null", "--get-regexp", partialCloneConfigRegexp)
 	if err != nil && out == "" {
 		return localPartialCloneInfo{}
 	}
 	return parseLocalPartialCloneConfig(out)
 }
 
+func splitLocalConfigEntries(raw string) []localConfigEntry {
+	var entries []localConfigEntry
+	if strings.ContainsRune(raw, 0) {
+		for _, rec := range strings.Split(raw, "\x00") {
+			if rec == "" {
+				continue
+			}
+			key, val, hasVal := strings.Cut(rec, "\n")
+			key = strings.TrimSpace(key)
+			if key == "" {
+				continue
+			}
+			entries = append(entries, localConfigEntry{key: key, val: strings.TrimSpace(val), hasVal: hasVal})
+		}
+		return entries
+	}
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimRight(line, "\r")
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		key, val, hasVal := strings.Cut(strings.TrimLeft(line, " \t"), " ")
+		if key == "" {
+			continue
+		}
+		entries = append(entries, localConfigEntry{key: key, val: strings.TrimSpace(val), hasVal: hasVal})
+	}
+	return entries
+}
+
+// parseGitBool parses Git's boolean config syntax (git-config(1)):
+// a valueless key, true/yes/on (case-insensitive), or a non-zero integer is true;
+// false/no/off, 0, and empty values are false.
+func parseGitBool(val string, hasVal bool) bool {
+	if !hasVal {
+		return true
+	}
+	v := strings.TrimSpace(val)
+	if v == "" {
+		return false
+	}
+	switch strings.ToLower(v) {
+	case "true", "yes", "on":
+		return true
+	case "false", "no", "off":
+		return false
+	}
+	if n, err := strconv.ParseInt(v, 0, 64); err == nil {
+		return n != 0
+	}
+	return false
+}
+
 func parseLocalPartialCloneConfig(raw string) localPartialCloneInfo {
 	remotes := make(map[string]*localRemotePartialConfig)
-	ensure := func(name string) *localRemotePartialConfig {
-		cfg := remotes[name]
+	unsafeRemotes := make(map[string]*localRemotePartialConfig)
+	ensure := func(m map[string]*localRemotePartialConfig, name string) *localRemotePartialConfig {
+		cfg := m[name]
 		if cfg == nil {
 			cfg = &localRemotePartialConfig{}
-			remotes[name] = cfg
+			m[name] = cfg
 		}
 		return cfg
 	}
 
 	var extRemote, coreFilter string
-	var unsafePartial bool
+	var unsafeExtPartial bool
 
-	for _, line := range strings.Split(raw, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		key, val, _ := strings.Cut(line, " ")
-		val = strings.TrimSpace(val)
+	for _, entry := range splitLocalConfigEntries(raw) {
+		key, val, hasVal := entry.key, entry.val, entry.hasVal
 		switch {
 		case strings.HasPrefix(strings.ToLower(key), "remote."):
 			rest := key[len("remote."):]
@@ -99,19 +277,18 @@ func parseLocalPartialCloneConfig(raw string) localPartialCloneInfo {
 			}
 			name := rest[:dot]
 			field := strings.ToLower(rest[dot+1:])
-			if !isSafeGitRemoteName(name) {
-				if field == "promisor" && strings.EqualFold(val, "true") || field == "partialclonefilter" && val != "" {
-					unsafePartial = true
-				}
-				continue
+			target := remotes
+			safe := isSafeGitRemoteName(name)
+			if !safe {
+				target = unsafeRemotes
 			}
-			cfg := ensure(name)
+			cfg := ensure(target, name)
 			switch field {
 			case "promisor":
-				cfg.promisor = strings.EqualFold(val, "true")
+				cfg.promisor = parseGitBool(val, hasVal)
 			case "partialclonefilter":
 				cfg.filter = safePartialCloneFilter(val)
-				if cfg.filter != "" {
+				if safe && cfg.filter != "" {
 					cfg.filterKey = "remote." + name + ".partialclonefilter"
 				} else {
 					cfg.filterKey = ""
@@ -121,7 +298,7 @@ func parseLocalPartialCloneConfig(raw string) localPartialCloneInfo {
 			if isSafeGitRemoteName(val) {
 				extRemote = val
 			} else if val != "" {
-				unsafePartial = true
+				unsafeExtPartial = true
 			}
 		case strings.EqualFold(key, "core.partialclonefilter"):
 			coreFilter = safePartialCloneFilter(val)
@@ -129,7 +306,7 @@ func parseLocalPartialCloneConfig(raw string) localPartialCloneInfo {
 	}
 
 	if extRemote != "" {
-		cfg := ensure(extRemote)
+		cfg := ensure(remotes, extRemote)
 		cfg.promisor = true
 		if cfg.filter == "" && coreFilter != "" {
 			cfg.filter = coreFilter
@@ -144,7 +321,7 @@ func parseLocalPartialCloneConfig(raw string) localPartialCloneInfo {
 			}
 		}
 		if !hasRemoteFilter {
-			cfg := ensure("origin")
+			cfg := ensure(remotes, "origin")
 			cfg.filter = coreFilter
 			cfg.filterKey = "core.partialclonefilter"
 		}
@@ -177,25 +354,48 @@ func parseLocalPartialCloneConfig(raw string) localPartialCloneInfo {
 			FilterKey:    cfg.filterKey,
 		}
 	}
-	if unsafePartial {
+	var unsafeNames []string
+	for name, cfg := range unsafeRemotes {
+		if cfg.promisor || cfg.filter != "" {
+			unsafeNames = append(unsafeNames, name)
+		}
+	}
+	slices.Sort(unsafeNames)
+	if len(unsafeNames) > 0 {
+		cfg := unsafeRemotes[unsafeNames[0]]
+		return localPartialCloneInfo{
+			PartialClone: true,
+			Remote:       "origin",
+			Promisor:     cfg.promisor,
+			Filter:       cfg.filter,
+		}
+	}
+	if unsafeExtPartial {
 		return localPartialCloneInfo{PartialClone: true, Remote: "origin", Promisor: true}
 	}
 	return localPartialCloneInfo{}
 }
 
 func formatLocalObjectsMissingReason(lang i18n.Lang, repoPath, ref string, info localPartialCloneInfo) string {
-	if repoPath == "" {
+	if repoPath == "" || strings.ContainsAny(repoPath, "\r\n") {
 		return i18n.T(lang, "task-workspaces.local_objects_missing")
 	}
+	displayRef := ref
+	hydrateRef := ref
 	if !isSafeGitRefLabel(ref) {
-		ref = "HEAD"
+		displayRef = i18n.T(lang, "task-workspaces.local_objects_missing_target_commit")
+		hydrateRef = "<commit>"
 	}
 	quotedRepo := shellQuote(repoPath)
 	if !info.PartialClone {
-		return i18n.T(lang, "task-workspaces.local_objects_missing_corrupt", i18n.Args{
-			"ref":  ref,
+		msg := i18n.T(lang, "task-workspaces.local_objects_missing_corrupt", i18n.Args{
+			"ref":  displayRef,
 			"repo": quotedRepo,
 		})
+		if utf8.RuneCountInString(msg) <= maxLocalObjectsMissingReasonRunes {
+			return msg
+		}
+		return i18n.T(lang, "task-workspaces.local_objects_missing")
 	}
 	remote := info.Remote
 	if !isSafeGitRemoteName(remote) {
@@ -203,21 +403,28 @@ func formatLocalObjectsMissingReason(lang i18n.Lang, repoPath, ref string, info 
 	}
 	mode := partialCloneModeSummary(info)
 	hydrateCmd := fmt.Sprintf("cd %s && git rev-list --objects --no-walk --missing=print %s -- | sed -n 's/^?//p' | xargs git fetch --no-tags %s",
-		quotedRepo, ref, remote)
+		quotedRepo, hydrateRef, remote)
 	if info.FilterKey != "" {
 		unsetCmd := "git config --unset " + info.FilterKey
-		return i18n.T(lang, "task-workspaces.local_objects_missing_partial_filter", i18n.Args{
+		msg := i18n.T(lang, "task-workspaces.local_objects_missing_partial_filter", i18n.Args{
 			"mode":        mode,
-			"ref":         ref,
+			"ref":         displayRef,
 			"hydrate_cmd": hydrateCmd,
 			"unset_cmd":   unsetCmd,
 		})
+		if utf8.RuneCountInString(msg) <= maxLocalObjectsMissingReasonRunes {
+			return msg
+		}
 	}
-	return i18n.T(lang, "task-workspaces.local_objects_missing_partial", i18n.Args{
+	msg := i18n.T(lang, "task-workspaces.local_objects_missing_partial", i18n.Args{
 		"mode":        mode,
-		"ref":         ref,
+		"ref":         displayRef,
 		"hydrate_cmd": hydrateCmd,
 	})
+	if utf8.RuneCountInString(msg) <= maxLocalObjectsMissingReasonRunes {
+		return msg
+	}
+	return i18n.T(lang, "task-workspaces.local_objects_missing")
 }
 
 func partialCloneModeSummary(info localPartialCloneInfo) string {
@@ -237,30 +444,11 @@ func partialCloneModeSummary(info localPartialCloneInfo) string {
 	return strings.Join(parts, ", ")
 }
 
-func safeLocalTargetRef(r *taskworkspace.Instance) string {
-	if r == nil {
-		return "HEAD"
-	}
-	if name, ok := strings.CutPrefix(r.ResolvedRef, "refs/heads/"); ok && isSafeGitRefLabel(name) {
-		return name
-	}
-	if name, ok := strings.CutPrefix(r.ResolvedRef, "refs/tags/"); ok && isSafeGitRefLabel(name) {
-		return name
-	}
-	if r.Input.RequestedRef.Kind == "branch" || r.Input.RequestedRef.Kind == "tag" {
-		name := strings.TrimPrefix(strings.TrimPrefix(r.Input.RequestedRef.Value, "refs/heads/"), "refs/tags/")
-		if isSafeGitRefLabel(name) {
-			return name
-		}
-	}
-	return "HEAD"
-}
-
 func isSafeGitRefLabel(name string) bool {
 	if name == "" || len(name) > 128 || strings.HasPrefix(name, "-") || strings.HasPrefix(name, "/") || strings.Contains(name, "..") {
 		return false
 	}
-	if isRawHexOID(name) {
+	if containsRawHexOID(name) {
 		return false
 	}
 	for i := 0; i < len(name); i++ {
@@ -278,6 +466,9 @@ func isSafeGitRemoteName(name string) bool {
 	if name == "" || len(name) > 64 || strings.HasPrefix(name, "-") || strings.Contains(name, "..") {
 		return false
 	}
+	if containsRawHexOID(name) {
+		return false
+	}
 	for i := 0; i < len(name); i++ {
 		c := name[i]
 		ok := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
@@ -289,17 +480,22 @@ func isSafeGitRemoteName(name string) bool {
 	return true
 }
 
-func isRawHexOID(s string) bool {
-	if len(s) != 40 && len(s) != 64 {
-		return false
-	}
+// containsRawHexOID reports whether s contains any contiguous 40+ hex-character
+// sequence (catching both standalone and embedded SHA-1/SHA-256 object IDs).
+func containsRawHexOID(s string) bool {
+	run := 0
 	for i := 0; i < len(s); i++ {
 		c := s[i]
-		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
-			return false
+		if c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F' {
+			run++
+			if run >= 40 {
+				return true
+			}
+		} else {
+			run = 0
 		}
 	}
-	return true
+	return false
 }
 
 // safePartialCloneFilter echoes only bounded, OID-free partial clone filter specs
