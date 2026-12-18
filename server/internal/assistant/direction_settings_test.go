@@ -6,15 +6,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/settings"
-	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/proto"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func directionSettingNotes(s *Service) string { return s.directionOf("conv_lead").Notes }
@@ -27,15 +27,6 @@ func directionPromptEnv(t *testing.T, before string) (*Service, *fakeHub) {
 		t.Fatal(err)
 	}
 	return s, f
-}
-
-func mustAwaitCard(t *testing.T, s *Service) proto.Interaction {
-	t.Helper()
-	card, ok := awaitCard(s)
-	if !ok {
-		t.Fatal("no owner confirmation card")
-	}
-	return card
 }
 
 func callDirectionSettingOn(s *Service, machine, session, args string) directionSettingCall {
@@ -51,16 +42,13 @@ func TestDirectionPromptSettingReadAndMainOnly(t *testing.T) {
 	if got := callDirectionSetting(s, "side_chat", `{"action":"get","key":"direction.conv_lead.prompt"}`); got.isErr || got.text != before {
 		t.Fatalf("side-chat get = %+v, want the complete notes", got)
 	}
-	if got := callDirectionSetting(s, "side_chat", `{"action":"list","query":"direction.conv_lead.prompt"}`); got.isErr ||
-		!strings.Contains(got.text, "direction.conv_lead.prompt") || !strings.Contains(got.text, "Weather") ||
-		!strings.Contains(got.text, "own lead") {
+	if got := callDirectionSetting(s, "side_chat", `{"action":"list","query":"direction.conv_lead.prompt"}`); got.isErr || !strings.Contains(got.text, "direction.conv_lead.prompt") || !strings.Contains(got.text, "Weather") || !strings.Contains(got.text, "own lead") {
 		t.Fatalf("list does not accurately describe the named direction setting: %+v", got)
 	}
 	if got := callDirectionSetting(s, "side_chat", `{"action":"get","key":"direction.nope.prompt"}`); !got.isErr || !strings.Contains(got.text, "no such direction") {
 		t.Fatalf("unknown-direction get = %+v, want an explicit refusal", got)
 	}
-	if got := callDirectionSetting(s, "side_chat", `{"action":"set","key":"direction.conv_lead.prompt","value":"overwritten"}`); !got.isErr ||
-		!strings.Contains(got.text, "only the main conversation") {
+	if got := callDirectionSetting(s, "side_chat", `{"action":"set","key":"direction.conv_lead.prompt","value":"overwritten"}`); !got.isErr || !strings.Contains(got.text, "only the main conversation") {
 		t.Fatalf("side-chat set = %+v, want a location refusal", got)
 	}
 	if pending := s.pendingQuestions(); len(pending) != 0 || directionSettingNotes(s) != before {
@@ -68,66 +56,100 @@ func TestDirectionPromptSettingReadAndMainOnly(t *testing.T) {
 	}
 }
 
+func runDirectionSettingCard(t *testing.T, s *Service, machine, session, args string, allow bool, beforeAnswer func(proto.Interaction)) directionSettingCall {
+	t.Helper()
+	done := make(chan directionSettingCall, 1)
+	go func() { done <- callDirectionSettingOn(s, machine, session, args) }()
+	card, ok := awaitCard(s)
+	if !ok {
+		t.Fatal("no owner confirmation card")
+	}
+	if beforeAnswer != nil {
+		beforeAnswer(card)
+	}
+	answerDirectionSettingCard(t, s, card.ID, allow)
+	return waitDirectionSetting(t, done)
+}
+
 func TestDirectionPromptSettingLeadSelfEditAndBoundaries(t *testing.T) {
 	const before, otherBefore = "# Rules\n\nVerify on a real phone.", "# Infra\n\nCheck backups."
 	s, f := directionPromptEnv(t, before)
 	f.hello.Assistant.AutoApproveReversibleSettings = true
+	setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = settings.OrchestrationAutonomous })
+	if !s.autonomousCaller(context.Background(), "server", "conv_lead").Allowed() {
+		t.Fatal("expected conv_lead to be a trusted autonomous caller")
+	}
 	if _, _, err := s.setDirectionNotes(context.Background(), "conv_other", otherBefore, nil); err != nil {
 		t.Fatal(err)
 	}
-	// Active direction lead may propose edits to its own prompt, still requiring explicit owner confirmation.
-	done := setDirectionSetting(s, "conv_lead", `{"old":"Verify on a real phone.","new":"Verify on phone and web."}`)
-	card := mustAwaitCard(t, s)
-	if card.Kind != proto.IxPermission || !strings.Contains(card.Summary, "Weather") || directionSettingNotes(s) != before {
-		t.Fatalf("lead self-edit card=%+v notes=%q", card, directionSettingNotes(s))
-	}
-	answerDirectionSettingCard(t, s, card.ID, false)
-	if got := waitDirectionSetting(t, done); got.isErr || !strings.Contains(got.text, "declined") || directionSettingNotes(s) != before {
+	// Active trusted lead in autonomous mode must still get an owner confirmation card for both single and batch edits.
+	const singleEdit = `{"action":"set","key":"direction.conv_lead.prompt","value":{"old":"Verify on a real phone.","new":"Verify on phone and web."}}`
+	got := runDirectionSettingCard(t, s, "server", "conv_lead", singleEdit, false, func(card proto.Interaction) {
+		if card.Kind != proto.IxPermission || !strings.Contains(card.Summary, "Weather") || directionSettingNotes(s) != before {
+			t.Fatalf("lead self-edit card=%+v notes=%q", card, directionSettingNotes(s))
+		}
+	})
+	if got.isErr || !strings.Contains(got.text, "declined") || directionSettingNotes(s) != before {
 		t.Fatalf("denied lead self-edit = %+v, notes=%q", got, directionSettingNotes(s))
 	}
-	done = setDirectionSetting(s, "conv_lead", `{"old":"Verify on a real phone.","new":"Verify on phone and web."}`)
-	card = mustAwaitCard(t, s)
-	if card.Kind != proto.IxPermission {
-		t.Fatalf("expected owner card for approved lead self-edit: card=%+v", card)
-	}
-	answerDirectionSettingCard(t, s, card.ID, true)
-	if got := waitDirectionSetting(t, done); got.isErr || !strings.Contains(got.text, "direction.conv_lead.prompt") {
-		t.Fatalf("approved lead self-edit = %+v", got)
-	}
+	got = runDirectionSettingCard(t, s, "server", "conv_lead", singleEdit, true, func(card proto.Interaction) {
+		if card.Kind != proto.IxPermission || directionSettingNotes(s) != before {
+			t.Fatalf("expected owner card for autonomous lead self-edit: card=%+v notes=%q", card, directionSettingNotes(s))
+		}
+	})
 	const after = "# Rules\n\nVerify on phone and web."
-	if got := directionSettingNotes(s); got != after {
-		t.Fatalf("lead self-edit notes = %q, want %q", got, after)
+	if got.isErr || !strings.Contains(got.text, "direction.conv_lead.prompt") || directionSettingNotes(s) != after {
+		t.Fatalf("approved lead self-edit = %+v, notes=%q", got, directionSettingNotes(s))
 	}
-	// Cross-direction, side-chat, worker/wrong-machine, standing authorizations, and auto-review policy stay refused.
+	const batchEdit = `{"action":"batch","changes":[{"action":"set","key":"assistant.task_lessons","value":true},{"action":"set","key":"direction.conv_lead.prompt","value":{"old":"Verify on phone and web.","new":"Verify on phone, web, and watch."}}]}`
+	got = runDirectionSettingCard(t, s, "server", "conv_lead", batchEdit, false, func(card proto.Interaction) {
+		if card.Kind != proto.IxPermission || directionSettingNotes(s) != after {
+			t.Fatalf("autonomous batch self-edit card=%+v notes=%q", card, directionSettingNotes(s))
+		}
+	})
+	if got.isErr || !strings.Contains(got.text, "declined") || directionSettingNotes(s) != after {
+		t.Fatalf("denied batch lead self-edit = %+v, notes=%q", got, directionSettingNotes(s))
+	}
+	// Cross-direction, side-chat, worker/wrong-machine (including spoofed main ID), standing auth, and auto-review stay refused.
 	for _, tc := range []struct{ name, machine, session, args, want string }{
 		{"cross-direction", "server", "conv_lead", `{"action":"set","key":"direction.conv_other.prompt","value":"hijacked"}`, "own active lead"},
 		{"side-chat", "server", "side_chat", `{"action":"set","key":"direction.conv_lead.prompt","value":"hijacked"}`, "own active lead"},
 		{"worker-agent", "box", "worker_1", `{"action":"set","key":"direction.conv_lead.prompt","value":"hijacked"}`, "own active lead"},
 		{"wrong-machine-same-id", "box", "conv_lead", `{"action":"set","key":"direction.conv_lead.prompt","value":"hijacked"}`, "own active lead"},
+		{"spoofed-main-prompt", "box", "main_chat", `{"action":"set","key":"direction.conv_other.prompt","value":"hijacked"}`, "own active lead"},
+		{"spoofed-main-autoreview", "box", "main_chat", `{"action":"set","key":"direction.conv_lead.auto_review_policy","value":"off"}`, "only the main conversation"},
+		{"spoofed-main-standing", "box", "main_chat", `{"action":"set","key":"assistant.standing_authorizations","value":{"revision":0,"authorizations":[]}}`, "only the main conversation"},
 		{"standing-auth-lead", "server", "conv_lead", `{"action":"set","key":"assistant.standing_authorizations","value":{"revision":0,"authorizations":[]}}`, "only the main conversation"},
 		{"auto-review-lead", "server", "conv_lead", `{"action":"set","key":"direction.conv_lead.auto_review_policy","value":"off"}`, "only the main conversation"},
 	} {
-		if got := callDirectionSettingOn(s, tc.machine, tc.session, tc.args); !got.isErr || !strings.Contains(got.text, tc.want) {
-			t.Fatalf("%s = %+v, want error containing %q", tc.name, got, tc.want)
-		}
-		if pending := s.pendingQuestions(); len(pending) != 0 {
-			t.Fatalf("%s raised card: %+v", tc.name, pending)
+		if got := callDirectionSettingOn(s, tc.machine, tc.session, tc.args); !got.isErr || !strings.Contains(got.text, tc.want) || len(s.pendingQuestions()) != 0 {
+			t.Fatalf("%s = %+v, pending=%d, want error containing %q", tc.name, got, len(s.pendingQuestions()), tc.want)
 		}
 	}
 	if directionSettingNotes(s) != after || s.directionOf("conv_other").Notes != otherBefore {
 		t.Fatalf("refused edits mutated notes: lead=%q other=%q", directionSettingNotes(s), s.directionOf("conv_other").Notes)
 	}
-	// Main conversation retains full scope to edit any direction's prompt.
-	mainDone := make(chan directionSettingCall, 1)
-	go func() {
-		mainDone <- callDirectionSetting(s, "main_chat", `{"action":"set","key":"direction.conv_other.prompt","value":"# Infra\n\nCheck daily backups."}`)
-	}()
-	if card = mustAwaitCard(t, s); !strings.Contains(card.Summary, "Infra") {
-		t.Fatalf("main edit on conv_other card=%+v", card)
+	// Main routed on a non-default host keeps scope for direction prompts and standing authorizations; the new default host is rejected.
+	setSettings(t, s, func(v *Settings) { v.MachineID, v.MainMachineID = "other", "server" })
+	for _, tc := range []struct{ args, want string }{
+		{`{"action":"set","key":"direction.conv_other.prompt","value":"spoofed-on-default"}`, "own active lead"},
+		{`{"action":"set","key":"assistant.standing_authorizations","value":{"revision":0,"authorizations":[]}}`, "only the main conversation"},
+	} {
+		if got := callDirectionSettingOn(s, "other", "main_chat", tc.args); !got.isErr || !strings.Contains(got.text, tc.want) || len(s.pendingQuestions()) != 0 {
+			t.Fatalf("default host spoofed main (%s) = %+v, pending=%d, want %q", tc.args, got, len(s.pendingQuestions()), tc.want)
+		}
 	}
-	answerDirectionSettingCard(t, s, card.ID, true)
-	if got := waitDirectionSetting(t, mainDone); got.isErr || s.directionOf("conv_other").Notes != "# Infra\n\nCheck daily backups." {
+	got = runDirectionSettingCard(t, s, "server", "main_chat", `{"action":"set","key":"direction.conv_other.prompt","value":"# Infra\n\nCheck daily backups."}`, true, func(card proto.Interaction) {
+		if !strings.Contains(card.Summary, "Infra") {
+			t.Fatalf("main edit on conv_other card=%+v", card)
+		}
+	})
+	if got.isErr || s.directionOf("conv_other").Notes != "# Infra\n\nCheck daily backups." {
 		t.Fatalf("main edit on conv_other = %+v, notes=%q", got, s.directionOf("conv_other").Notes)
+	}
+	standingArgs := `{"action":"set","key":"assistant.standing_authorizations","value":{"revision":0,"authorizations":[]}}`
+	if got := callDirectionSettingOn(s, "server", "main_chat", standingArgs); got.isErr || !strings.Contains(got.text, "unchanged") {
+		t.Fatalf("routed main standing_authorizations = %+v, want success", got)
 	}
 	// Archived (even before Leaders repair) and ended direction leads cannot self-edit.
 	s.archived.mu.Lock()
@@ -192,19 +214,15 @@ func TestDirectionPromptSettingCardShowsChangedLateFragment(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			before := tc.prefix + "\n\nOld final rule."
 			s, _ := directionPromptEnv(t, before)
-			done := setDirectionSetting(s, "main_chat", `{"old":"Old final rule.","new":"New final rule."}`)
-			card := mustAwaitCard(t, s)
-			answerDirectionSettingCard(t, s, card.ID, false)
-			if got := waitDirectionSetting(t, done); got.isErr {
-				t.Fatalf("denied late-fragment edit = %+v", got)
+			var card proto.Interaction
+			got := runDirectionSettingCard(t, s, "server", "main_chat", `{"action":"set","key":"direction.conv_lead.prompt","value":{"old":"Old final rule.","new":"New final rule."}}`, false, func(c proto.Interaction) { card = c })
+			if got.isErr || directionSettingNotes(s) != before {
+				t.Fatalf("denied late-fragment edit = %+v, notes=%q", got, directionSettingNotes(s))
 			}
 			for _, want := range []string{"Old final rule.", "New final rule."} {
 				if !strings.Contains(card.Summary, want) {
 					t.Errorf("confirmation card %q hides the changed fragment %q", card.Summary, want)
 				}
-			}
-			if got := directionSettingNotes(s); got != before {
-				t.Fatalf("denial changed notes to %q", got)
 			}
 		})
 	}
@@ -215,16 +233,10 @@ func TestDirectionPromptSettingCardShowsChangedLateFragment(t *testing.T) {
 func TestDirectionPromptSettingFragmentDeletionAndNoOp(t *testing.T) {
 	const before = "alpha\n\nremove me\n\nomega"
 	s, _ := directionPromptEnv(t, before)
-	if got := callDirectionSetting(s, "main_chat", `{"action":"set","key":"direction.conv_lead.prompt","value":{"old":"remove me","new":"remove me"}}`); got.isErr || !strings.Contains(got.text, "unchanged") {
-		t.Fatalf("no-op set = %+v", got)
+	if got := callDirectionSetting(s, "main_chat", `{"action":"set","key":"direction.conv_lead.prompt","value":{"old":"remove me","new":"remove me"}}`); got.isErr || !strings.Contains(got.text, "unchanged") || len(s.pendingQuestions()) != 0 {
+		t.Fatalf("no-op set = %+v, pending=%+v", got, s.pendingQuestions())
 	}
-	if pending := s.pendingQuestions(); len(pending) != 0 {
-		t.Fatalf("no-op set raised a card: %+v", pending)
-	}
-	done := setDirectionSetting(s, "main_chat", `{"old":"\n\nremove me","new":""}`)
-	card := mustAwaitCard(t, s)
-	answerDirectionSettingCard(t, s, card.ID, true)
-	if got := waitDirectionSetting(t, done); got.isErr || directionSettingNotes(s) != "alpha\n\nomega" {
+	if got := runDirectionSettingCard(t, s, "server", "main_chat", `{"action":"set","key":"direction.conv_lead.prompt","value":{"old":"\n\nremove me","new":""}}`, true, nil); got.isErr || directionSettingNotes(s) != "alpha\n\nomega" {
 		t.Fatalf("approved fragment deletion = %+v, notes=%q", got, directionSettingNotes(s))
 	}
 }
@@ -238,23 +250,19 @@ func TestDirectionPromptSettingOwnerApprovalChain(t *testing.T) {
 	if got := callDirectionSetting(s, "main_chat", `{"action":"get","key":"direction.conv_lead.prompt"}`); got.isErr || got.text != before {
 		t.Fatalf("initial get = %+v", got)
 	}
-	done := setDirectionSetting(s, "main_chat", `{"old":"Verify before merge.","new":"Run server tests before merge."}`)
-	card := mustAwaitCard(t, s)
-	for _, want := range []string{"Weather", "Verify before merge.", "Run server tests before merge."} {
-		if !strings.Contains(card.Summary, want) {
-			t.Errorf("confirmation card %q does not contain %q", card.Summary, want)
+	got := runDirectionSettingCard(t, s, "server", "main_chat", `{"action":"set","key":"direction.conv_lead.prompt","value":{"old":"Verify before merge.","new":"Run server tests before merge."}}`, true, func(card proto.Interaction) {
+		for _, want := range []string{"Weather", "Verify before merge.", "Run server tests before merge."} {
+			if !strings.Contains(card.Summary, want) {
+				t.Errorf("confirmation card %q does not contain %q", card.Summary, want)
+			}
 		}
-	}
-	if got := directionSettingNotes(s); got != before {
-		t.Fatalf("notes changed before approval to %q", got)
-	}
-	answerDirectionSettingCard(t, s, card.ID, true)
-	if got := waitDirectionSetting(t, done); got.isErr || !strings.Contains(got.text, "direction.conv_lead.prompt") {
-		t.Fatalf("approved partial set = %+v", got)
-	}
+		if got := directionSettingNotes(s); got != before {
+			t.Fatalf("notes changed before approval to %q", got)
+		}
+	})
 	const partial = "# Rules\n\nRun server tests before merge.\n\nNo Friday deploys."
-	if got := directionSettingNotes(s); got != partial {
-		t.Fatalf("approved partial notes = %q, want %q", got, partial)
+	if got.isErr || !strings.Contains(got.text, "direction.conv_lead.prompt") || directionSettingNotes(s) != partial {
+		t.Fatalf("approved partial set = %+v, notes=%q", got, directionSettingNotes(s))
 	}
 	if got := callDirectionSetting(s, "side_chat", `{"action":"get","key":"direction.conv_lead.prompt"}`); got.isErr || got.text != partial {
 		t.Fatalf("post-approval get = %+v", got)
@@ -265,10 +273,7 @@ func TestDirectionPromptSettingOwnerApprovalChain(t *testing.T) {
 	if prompt := s.withProjectContext(context.Background(), "box", "/code/weather/ios", "", "Fix the login page"); !strings.Contains(prompt, "Run server tests before merge.") || strings.Contains(prompt, "Verify before merge.") {
 		t.Fatalf("new Agent prompt did not take the approved notes: %q", prompt)
 	}
-	done = setDirectionSetting(s, "main_chat", `"# Rules\n\nWhole replacement."`)
-	card = mustAwaitCard(t, s)
-	answerDirectionSettingCard(t, s, card.ID, true)
-	if got := waitDirectionSetting(t, done); got.isErr || directionSettingNotes(s) != "# Rules\n\nWhole replacement." {
+	if got := runDirectionSettingCard(t, s, "server", "main_chat", `{"action":"set","key":"direction.conv_lead.prompt","value":"# Rules\n\nWhole replacement."}`, true, nil); got.isErr || directionSettingNotes(s) != "# Rules\n\nWhole replacement." {
 		t.Fatalf("approved whole set = %+v, notes=%q", got, directionSettingNotes(s))
 	}
 }
@@ -326,22 +331,18 @@ func TestDirectionPromptSettingDirectionEndDuringApprovalIsSerialized(t *testing
 func TestDirectionPromptSettingDenialAndStaleCardChangeNothing(t *testing.T) {
 	t.Run("denied", func(t *testing.T) {
 		s, _ := directionPromptEnv(t, "before")
-		done := setDirectionSetting(s, "main_chat", `"after"`)
-		card := mustAwaitCard(t, s)
-		answerDirectionSettingCard(t, s, card.ID, false)
-		if got := waitDirectionSetting(t, done); got.isErr || !strings.Contains(got.text, "declined") || directionSettingNotes(s) != "before" {
+		if got := runDirectionSettingCard(t, s, "server", "main_chat", `{"action":"set","key":"direction.conv_lead.prompt","value":"after"}`, false, nil); got.isErr || !strings.Contains(got.text, "declined") || directionSettingNotes(s) != "before" {
 			t.Fatalf("denied set = %+v, notes=%q", got, directionSettingNotes(s))
 		}
 	})
 	t.Run("stale", func(t *testing.T) {
 		s, _ := directionPromptEnv(t, "before")
-		done := setDirectionSetting(s, "main_chat", `"approved proposal"`)
-		card := mustAwaitCard(t, s)
-		if _, _, err := s.setDirectionNotes(context.Background(), "conv_lead", "newer app edit", nil); err != nil {
-			t.Fatal(err)
-		}
-		answerDirectionSettingCard(t, s, card.ID, true)
-		if got := waitDirectionSetting(t, done); got.isErr || !strings.Contains(got.text, "fresh approval") || directionSettingNotes(s) != "newer app edit" {
+		got := runDirectionSettingCard(t, s, "server", "main_chat", `{"action":"set","key":"direction.conv_lead.prompt","value":"approved proposal"}`, true, func(proto.Interaction) {
+			if _, _, err := s.setDirectionNotes(context.Background(), "conv_lead", "newer app edit", nil); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if got.isErr || !strings.Contains(got.text, "fresh approval") || directionSettingNotes(s) != "newer app edit" {
 			t.Fatalf("stale approval = %+v, notes=%q", got, directionSettingNotes(s))
 		}
 	})

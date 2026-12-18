@@ -14,24 +14,34 @@ import (
 const ToolName = "persona_settings"
 
 // CheckSettingLocation enforces which conversation may mutate location-restricted settings.
-func CheckSettingLocation(action, key, machineID, sessionID, mainSession, mainMachine string, isOwnActiveLead func(targetID string) bool) error {
+func CheckSettingLocation(action, key, machineID, sessionID, mainSession, mainMachine string, sameMachine func(a, b string) bool, isOwnActiveLead func(targetID string) bool) error {
 	if action != "set" {
 		return nil
 	}
+	same := func(a, b string) bool {
+		if a == "" || b == "" {
+			return false
+		}
+		if sameMachine != nil {
+			return sameMachine(a, b)
+		}
+		return a == b
+	}
+	isMain := sessionID != "" && sessionID == mainSession && same(machineID, mainMachine)
 	if key == "assistant.standing_authorizations" || key == "assistant.agent_communication" {
-		if sessionID == "" || sessionID != mainSession || machineID != mainMachine {
+		if !isMain {
 			return errors.New("only the main conversation may change standing authorizations")
 		}
 		return nil
 	}
 	if targetID, ok := DirectionPromptID(key); ok {
-		if sessionID == "" || (sessionID != mainSession && (sessionID != targetID || isOwnActiveLead == nil || !isOwnActiveLead(targetID))) {
+		if !isMain && (sessionID == "" || sessionID != targetID || isOwnActiveLead == nil || !isOwnActiveLead(targetID)) {
 			return errors.New("only the main conversation or the direction's own active lead may change its direction prompt")
 		}
 		return nil
 	}
 	if _, ok := DirectionAutoReviewPolicyID(key); ok {
-		if sessionID == "" || sessionID != mainSession {
+		if !isMain {
 			return errors.New("only the main conversation may change direction auto-review policies")
 		}
 	}

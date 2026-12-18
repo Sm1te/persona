@@ -837,7 +837,7 @@ func (s *Service) lookupManagedOwnSetting(ctx context.Context, key string) (ownS
 
 func (s *Service) checkPersonaSettingLocation(ctx context.Context, call ToolCall, a personaSettingsInput) error {
 	cfg := s.settings(ctx)
-	return settings.CheckSettingLocation(a.Action, a.Key, call.MachineID, call.SessionID, cfg.Main, cfg.MachineID, func(id string) bool {
+	return settings.CheckSettingLocation(a.Action, a.Key, call.MachineID, call.SessionID, cfg.Main, cfg.mainRouteMachine(), s.sameMachine, func(id string) bool {
 		seat, ok := s.activeSupervisor(ctx, id)
 		d, host := s.directionOf(id), s.directionMachine(ctx, cfg, id)
 		if call.SessionID != id || !ok || !seat.IsDirection() || d == nil || d.EndedAt != nil || d.Outside != nil ||
