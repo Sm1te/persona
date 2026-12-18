@@ -3,6 +3,7 @@ package settings
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -11,6 +12,31 @@ import (
 
 // ToolName is the settings tool's identity in discovery and execution.
 const ToolName = "persona_settings"
+
+// CheckSettingLocation enforces which conversation may mutate location-restricted settings.
+func CheckSettingLocation(action, key, machineID, sessionID, mainSession, mainMachine string, isOwnActiveLead func(targetID string) bool) error {
+	if action != "set" {
+		return nil
+	}
+	if key == "assistant.standing_authorizations" || key == "assistant.agent_communication" {
+		if sessionID == "" || sessionID != mainSession || machineID != mainMachine {
+			return errors.New("only the main conversation may change standing authorizations")
+		}
+		return nil
+	}
+	if targetID, ok := DirectionPromptID(key); ok {
+		if sessionID == "" || (sessionID != mainSession && (sessionID != targetID || isOwnActiveLead == nil || !isOwnActiveLead(targetID))) {
+			return errors.New("only the main conversation or the direction's own active lead may change its direction prompt")
+		}
+		return nil
+	}
+	if _, ok := DirectionAutoReviewPolicyID(key); ok {
+		if sessionID == "" || sessionID != mainSession {
+			return errors.New("only the main conversation may change direction auto-review policies")
+		}
+	}
+	return nil
+}
 
 // Tool lists the owner catalogs or gives an action to its owner. The manager applies its own actions, including
 // exact-grant handling, before the remaining actions are handed to the hub's original tool route.
