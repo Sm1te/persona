@@ -290,13 +290,38 @@ func TestLocalTaskWorkspaceMissingObjectsDiagnostics(t *testing.T) {
 			t.Errorf("expected sanitized filter label, got: %s", msgSanitized)
 		}
 
+		// Unsafe-only promisor remote or extensions.partialClone must NOT substitute "origin"
+		// and must suppress the copyable fetch command while keeping partial-clone diagnosis.
+		unsafeOnly := parseLocalPartialCloneConfig("remote.mirror-" + rawOID + ".promisor true\nremote.mirror-" + rawOID + ".partialclonefilter blob:none\n")
+		if !unsafeOnly.PartialClone || unsafeOnly.Remote != "" || !unsafeOnly.Promisor || unsafeOnly.Filter != "blob:none" || unsafeOnly.FilterKey != "" {
+			t.Fatalf("unsafe-only remote parse = %+v", unsafeOnly)
+		}
+		unsafeExt := parseLocalPartialCloneConfig("extensions.partialclone mirror-" + rawOID + "\ncore.partialclonefilter blob:none\n")
+		if !unsafeExt.PartialClone || unsafeExt.Remote != "" || !unsafeExt.Promisor || unsafeExt.Filter != "blob:none" || unsafeExt.FilterKey != "core.partialclonefilter" {
+			t.Fatalf("unsafe extensions.partialclone parse = %+v", unsafeExt)
+		}
+		msgUnsafeOnly := formatLocalObjectsMissingReason(i18n.From(ctx), repo, "HEAD", unsafeOnly)
+		for _, want := range []string{"Partial clone", "promisor=true", "partialclonefilter=blob:none", repo, "HEAD"} {
+			if !strings.Contains(msgUnsafeOnly, want) {
+				t.Errorf("unsafe-only remote message missing %q: %s", want, msgUnsafeOnly)
+			}
+		}
+		for _, forbidden := range []string{rawOID, "mirror-", "origin", "git rev-list", "git fetch", "<commit>"} {
+			if strings.Contains(msgUnsafeOnly, forbidden) {
+				t.Errorf("unsafe-only remote message must not contain %q: %s", forbidden, msgUnsafeOnly)
+			}
+		}
+
 		// Localized variants render without unreplaced placeholders.
 		for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
-			for _, info := range []localPartialCloneInfo{custom, promisorOnly, {}} {
+			for _, info := range []localPartialCloneInfo{custom, promisorOnly, unsafeOnly, unsafeExt, {}} {
 				for _, ref := range []string{"main", ""} {
 					rendered := formatLocalObjectsMissingReason(lang, repo, ref, info)
 					if rendered == "" || strings.Contains(rendered, "{") || strings.Contains(rendered, "}") {
 						t.Errorf("lang=%s ref=%q unreplaced placeholder or empty: %q", lang, ref, rendered)
+					}
+					if strings.Contains(rendered, "<commit>") {
+						t.Errorf("lang=%s ref=%q must not emit shell redirection placeholder <commit>: %q", lang, ref, rendered)
 					}
 				}
 			}
@@ -432,10 +457,20 @@ func TestLocalTaskWorkspaceMissingObjectsDiagnostics(t *testing.T) {
 			t.Fatalf("unexpected prepare record: %+v", got)
 		}
 		reason := got.Error.Reason
-		if !strings.Contains(reason, "the target commit") || !strings.Contains(reason, "--missing=print <commit> --") {
-			t.Errorf("moved branch should omit mismatched ref and use <commit>:\n%s", reason)
+		for _, want := range []string{
+			repo,
+			"Partial clone",
+			"promisor=true",
+			"partialclonefilter=blob:none",
+			"the target commit",
+			"not corruption",
+			"git -C " + repo + " config --unset remote.origin.partialclonefilter",
+		} {
+			if !strings.Contains(reason, want) {
+				t.Errorf("moved branch reason missing %q:\n%s", want, reason)
+			}
 		}
-		for _, forbidden := range []string{"trunk", "--missing=print HEAD --", commit1, commit2, blob2} {
+		for _, forbidden := range []string{"trunk", "<commit>", "git rev-list", "git fetch", "--missing=print", commit1, commit2, blob2} {
 			if strings.Contains(reason, forbidden) {
 				t.Errorf("moved branch reason must not contain %q:\n%s", forbidden, reason)
 			}
@@ -571,8 +606,9 @@ func TestLocalTaskWorkspaceMissingObjectsDiagnostics(t *testing.T) {
 			}
 		}
 
-		// End-to-end check: branch with embedded SHA-1 and remote with embedded SHA-256
-		// must never leak either OID while still classifying as partial clone and using HEAD.
+		// End-to-end check: branch with embedded SHA-1 and unsafe-only promisor remote
+		// with embedded SHA-256 must never leak either OID, must keep partial-clone diagnosis
+		// with repo path and HEAD, and must suppress the fetch command rather than fabricating "origin".
 		home := workspaceTemp(t)
 		s := testService(&Service{home: home, dir: filepath.Join(home, ".persona")})
 		repo := initLocalTestRepo(t, "review/"+sha1)
@@ -590,12 +626,14 @@ func TestLocalTaskWorkspaceMissingObjectsDiagnostics(t *testing.T) {
 			t.Fatalf("unexpected prepare record: %+v", got)
 		}
 		reason := got.Error.Reason
-		if !strings.Contains(reason, "Partial clone") || !strings.Contains(reason, "--missing=print HEAD --") {
-			t.Errorf("expected partial-clone diagnostic falling back to HEAD:\n%s", reason)
+		for _, want := range []string{repo, "Partial clone", "promisor=true", "partialclonefilter=blob:none", "HEAD", "not corruption"} {
+			if !strings.Contains(reason, want) {
+				t.Errorf("expected partial-clone diagnostic containing %q:\n%s", want, reason)
+			}
 		}
-		for _, forbidden := range []string{sha1, sha256, blobOID, commitOID, "mirror-"} {
+		for _, forbidden := range []string{sha1, sha256, blobOID, commitOID, "mirror-", "origin", "git rev-list", "git fetch", "<commit>"} {
 			if strings.Contains(reason, forbidden) {
-				t.Errorf("reason leaked embedded OID or unsafe remote %q:\n%s", forbidden, reason)
+				t.Errorf("reason leaked or emitted unsafe command token %q:\n%s", forbidden, reason)
 			}
 		}
 	})

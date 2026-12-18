@@ -312,15 +312,21 @@ func parseLocalPartialCloneConfig(raw string) localPartialCloneInfo {
 			cfg.filter = coreFilter
 			cfg.filterKey = "core.partialclonefilter"
 		}
-	} else if coreFilter != "" {
-		hasRemoteFilter := false
+	} else if coreFilter != "" && !unsafeExtPartial {
+		hasRemoteConfig := false
 		for _, cfg := range remotes {
 			if cfg.filter != "" {
-				hasRemoteFilter = true
+				hasRemoteConfig = true
 				break
 			}
 		}
-		if !hasRemoteFilter {
+		for _, cfg := range unsafeRemotes {
+			if cfg.promisor || cfg.filter != "" {
+				hasRemoteConfig = true
+				break
+			}
+		}
+		if !hasRemoteConfig {
 			cfg := ensure(remotes, "origin")
 			cfg.filter = coreFilter
 			cfg.filterKey = "core.partialclonefilter"
@@ -363,15 +369,32 @@ func parseLocalPartialCloneConfig(raw string) localPartialCloneInfo {
 	slices.Sort(unsafeNames)
 	if len(unsafeNames) > 0 {
 		cfg := unsafeRemotes[unsafeNames[0]]
+		filter := cfg.filter
+		filterKey := ""
+		if filter == "" && coreFilter != "" {
+			filter = coreFilter
+			filterKey = "core.partialclonefilter"
+		}
 		return localPartialCloneInfo{
 			PartialClone: true,
-			Remote:       "origin",
+			Remote:       "",
 			Promisor:     cfg.promisor,
-			Filter:       cfg.filter,
+			Filter:       filter,
+			FilterKey:    filterKey,
 		}
 	}
 	if unsafeExtPartial {
-		return localPartialCloneInfo{PartialClone: true, Remote: "origin", Promisor: true}
+		filterKey := ""
+		if coreFilter != "" {
+			filterKey = "core.partialclonefilter"
+		}
+		return localPartialCloneInfo{
+			PartialClone: true,
+			Remote:       "",
+			Promisor:     true,
+			Filter:       coreFilter,
+			FilterKey:    filterKey,
+		}
 	}
 	return localPartialCloneInfo{}
 }
@@ -380,11 +403,10 @@ func formatLocalObjectsMissingReason(lang i18n.Lang, repoPath, ref string, info 
 	if repoPath == "" || strings.ContainsAny(repoPath, "\r\n") {
 		return i18n.T(lang, "task-workspaces.local_objects_missing")
 	}
+	hasSafeRef := isSafeGitRefLabel(ref)
 	displayRef := ref
-	hydrateRef := ref
-	if !isSafeGitRefLabel(ref) {
+	if !hasSafeRef {
 		displayRef = i18n.T(lang, "task-workspaces.local_objects_missing_target_commit")
-		hydrateRef = "<commit>"
 	}
 	quotedRepo := shellQuote(repoPath)
 	if !info.PartialClone {
@@ -397,29 +419,46 @@ func formatLocalObjectsMissingReason(lang i18n.Lang, repoPath, ref string, info 
 		}
 		return i18n.T(lang, "task-workspaces.local_objects_missing")
 	}
-	remote := info.Remote
-	if !isSafeGitRemoteName(remote) {
-		remote = "origin"
-	}
 	mode := partialCloneModeSummary(info)
-	hydrateCmd := fmt.Sprintf("cd %s && git rev-list --objects --no-walk --missing=print %s -- | sed -n 's/^?//p' | xargs git fetch --no-tags %s",
-		quotedRepo, hydrateRef, remote)
-	if info.FilterKey != "" {
-		unsetCmd := "git config --unset " + info.FilterKey
-		msg := i18n.T(lang, "task-workspaces.local_objects_missing_partial_filter", i18n.Args{
+	if hasSafeRef && isSafeGitRemoteName(info.Remote) {
+		hydrateCmd := fmt.Sprintf("cd %s && git rev-list --objects --no-walk --missing=print %s -- | sed -n 's/^?//p' | xargs git fetch --no-tags %s",
+			quotedRepo, ref, info.Remote)
+		if info.FilterKey != "" {
+			unsetCmd := "git config --unset " + info.FilterKey
+			msg := i18n.T(lang, "task-workspaces.local_objects_missing_partial_filter", i18n.Args{
+				"mode":        mode,
+				"ref":         displayRef,
+				"hydrate_cmd": hydrateCmd,
+				"unset_cmd":   unsetCmd,
+			})
+			if utf8.RuneCountInString(msg) <= maxLocalObjectsMissingReasonRunes {
+				return msg
+			}
+		}
+		msg := i18n.T(lang, "task-workspaces.local_objects_missing_partial", i18n.Args{
 			"mode":        mode,
 			"ref":         displayRef,
 			"hydrate_cmd": hydrateCmd,
-			"unset_cmd":   unsetCmd,
+		})
+		if utf8.RuneCountInString(msg) <= maxLocalObjectsMissingReasonRunes {
+			return msg
+		}
+	} else if info.FilterKey != "" {
+		unsetCmd := fmt.Sprintf("git -C %s config --unset %s", quotedRepo, info.FilterKey)
+		msg := i18n.T(lang, "task-workspaces.local_objects_missing_partial_manual_filter", i18n.Args{
+			"mode":      mode,
+			"repo":      quotedRepo,
+			"ref":       displayRef,
+			"unset_cmd": unsetCmd,
 		})
 		if utf8.RuneCountInString(msg) <= maxLocalObjectsMissingReasonRunes {
 			return msg
 		}
 	}
-	msg := i18n.T(lang, "task-workspaces.local_objects_missing_partial", i18n.Args{
-		"mode":        mode,
-		"ref":         displayRef,
-		"hydrate_cmd": hydrateCmd,
+	msg := i18n.T(lang, "task-workspaces.local_objects_missing_partial_manual", i18n.Args{
+		"mode": mode,
+		"repo": quotedRepo,
+		"ref":  displayRef,
 	})
 	if utf8.RuneCountInString(msg) <= maxLocalObjectsMissingReasonRunes {
 		return msg
@@ -429,7 +468,7 @@ func formatLocalObjectsMissingReason(lang i18n.Lang, repoPath, ref string, info 
 
 func partialCloneModeSummary(info localPartialCloneInfo) string {
 	var parts []string
-	if info.Remote != "" && info.Remote != "origin" {
+	if isSafeGitRemoteName(info.Remote) && info.Remote != "origin" {
 		parts = append(parts, "remote="+info.Remote)
 	}
 	if info.Promisor {
