@@ -162,6 +162,44 @@ func TaskHasNoOpenRound(found, done, hasSupervision, hasResumed bool, state stri
 	return !found || done || hasSupervision && !hasResumed && state != "" && state != "rework"
 }
 
+// RecoverGate tracks in-flight background recovery goroutines so shutdown can drain them without racing WaitGroup.Add.
+type RecoverGate struct {
+	mu      sync.Mutex
+	stopped bool
+	wg      sync.WaitGroup
+}
+
+// Enter admits one recovery goroutine unless Stop has been called.
+func (g *RecoverGate) Enter() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.stopped {
+		return false
+	}
+	g.wg.Add(1)
+	return true
+}
+
+// Done releases one recovery goroutine admitted by Enter.
+func (g *RecoverGate) Done() { g.wg.Done() }
+
+// Stop prevents new admissions so Wait can safely drain admitted goroutines.
+func (g *RecoverGate) Stop() {
+	g.mu.Lock()
+	g.stopped = true
+	g.mu.Unlock()
+}
+
+// Wait blocks until all admitted goroutines finish when Stop has been called.
+func (g *RecoverGate) Wait() {
+	g.mu.Lock()
+	stopped := g.stopped
+	g.mu.Unlock()
+	if stopped {
+		g.wg.Wait()
+	}
+}
+
 // Load reads the starts from st once, and reports whether they are in memory.
 func (b *RoundBases) Load(ctx context.Context, st RoundStore) bool {
 	b.mu.Lock()

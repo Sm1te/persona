@@ -595,7 +595,8 @@ func TestRR5PeerOnUnreachableMachine(t *testing.T) {
 				t.Fatalf("%s: accept refusal should name unreachable box2, got %v", name, err)
 			}
 
-			// Phase 2: box2 returns on a new connection.
+			// Phase 2: stop s2 before box2 returns on a new connection so it cannot race s3.
+			s2.Close()
 			hub.setRetainedOffline("box2", false)
 			hub.setConnectedAt("box2", time.Now().UTC())
 			s3 := rr5Restart(t, hub, database, true)

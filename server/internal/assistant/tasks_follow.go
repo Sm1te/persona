@@ -278,7 +278,7 @@ func (s *Service) taskWorking(ctx context.Context, mid, sid string, row startRow
 
 // taskWorks is what follows a turn's start on open task t: the stretch of work begins now, and what was judged or
 // waited for before is moot. s.tasks.completionMu is held (taskWorking, or taskStartMissed for a start nobody heard).
-func (s *Service) taskWorks(ctx context.Context, t Todo, nativeLoop, keepReportedWait bool) {
+func (s *Service) taskWorks(ctx context.Context, t Todo, nativeLoop, keepReportedWait bool, reserved ...time.Time) {
 	_ = s.reopenTodo(ctx, t.ID) // #28527 a new turn leaves user_check; no-op otherwise
 	// A new turn means the terminal/session may have been reopened: lift any terminal goal-sync
 	// suppression so the next wait sync can probe the restored session instead of staying muted.
@@ -297,6 +297,9 @@ func (s *Service) taskWorks(ctx context.Context, t Todo, nativeLoop, keepReporte
 	now := time.Now()
 	s.tasks.mu.Lock()
 	s.tasks.working[t.ID] = now
+	if len(reserved) > 0 && !reserved[0].IsZero() && s.tasks.receipted[t.ID].Equal(reserved[0]) && reserved[0].Before(now) {
+		s.tasks.receipted[t.ID] = now
+	}
 	s.tasks.mu.Unlock()
 	s.discardTurnJudgment(ctx, t.ID, time.Time{}, true)
 	if err := s.recordTodoCloseDecline(ctx, t.ID, time.Time{}); err != nil {
@@ -1005,15 +1008,14 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 	// Reserve first: resumed-work idle retraction may wait on the turn ledger, and a look must be able to observe this
 	// receipt while that ledger is held. The task's other work still happens before its receipt is written.
 	if missedStart {
-		started, ok := startMissedTurn(ctx, s, t.ID, last.Loop != nil || last.GoalTurn() || nativeLoopStart(items).NativeLoopID != "", items, last)
+		started, ok := startMissedTurn(ctx, s, t.ID, last.Loop != nil || last.GoalTurn() || nativeLoopStart(items).NativeLoopID != "", items, last, reserved)
 		if !ok {
 			s.releaseReceipt(ctx, t.ID, machine, sid, reserved)
 			return settleRefused
 		}
 		s.tasks.mu.Lock()
-		since, worked = s.tasks.working[t.ID]
-		if s.tasks.receipted[t.ID].Equal(reserved) && reserved.Before(started) {
-			s.tasks.receipted[t.ID], reserved = started, started
+		if since, worked = s.tasks.working[t.ID]; reserved.Before(started) && s.tasks.receipted[t.ID].Equal(started) {
+			reserved = started
 		}
 		s.tasks.mu.Unlock()
 	}

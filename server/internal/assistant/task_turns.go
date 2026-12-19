@@ -137,10 +137,7 @@ type turnJudged struct {
 }
 
 func (e taskTurn) judgmentRetryDue(now time.Time) bool {
-	if e.Judged == nil {
-		return false
-	}
-	return taskapp.JudgmentRetryDue(e.Judged.RetryAt, e.Judged.At, e.Judged.Err, e.Signal != nil && e.Signal.JudgeDown, taskDoneRecoveryInterval, now)
+	return e.Judged != nil && taskapp.JudgmentRetryDue(e.Judged.RetryAt, e.Judged.At, e.Judged.Err, e.Signal != nil && e.Signal.JudgeDown, taskDoneRecoveryInterval, now)
 }
 
 // turnSignal is the supervision signal a turn's outcome raised, and when a supervision message carried it (nil: not yet).
@@ -328,6 +325,7 @@ type turnsState struct {
 	connGen                         map[string]uint64
 	// placeholderFails counts consecutive transient send failures for one placeholder turn (supervise_placeholder_resume.go).
 	placeholderFails map[placeholderFailKey]int
+	recover          roundbind.RecoverGate
 }
 
 // judgmentOut counts the done judgments of a task being made, and what runs once the last one has ended.
@@ -1399,7 +1397,7 @@ func (s *Service) watchTurn(ctx context.Context, t Todo, agents []proto.Session)
 			needsWork = true
 		}
 	}
-	busy := !needsWork || b.recovering[t.ID] || len(b.recovering) >= turnRecoverMost
+	busy := !needsWork || b.recovering[t.ID] || len(b.recovering) >= turnRecoverMost || !b.recover.Enter()
 	if !busy {
 		b.recovering[t.ID] = true
 	}
@@ -1409,6 +1407,7 @@ func (s *Service) watchTurn(ctx context.Context, t Todo, agents []proto.Session)
 			b.mu.Lock()
 			delete(b.recovering, t.ID)
 			b.mu.Unlock()
+			b.recover.Done()
 		}
 		return
 	}
@@ -1420,6 +1419,7 @@ func (s *Service) watchTurn(ctx context.Context, t Todo, agents []proto.Session)
 			b.mu.Lock()
 			delete(b.recovering, t.ID)
 			b.mu.Unlock()
+			b.recover.Done()
 		}()
 		recoveryCtx := context.WithoutCancel(ctx)
 		if known && e.judgmentRetryDue(now) && taskAgentsSettledCurrent(t, probe, gone) {
@@ -1938,19 +1938,16 @@ func turnClosedEarlier(ctx context.Context, s *Service, t Todo, last proto.Sessi
 		return false
 	}
 	closed, ok := roundClosed(ctx, s, t.ID, time.Time{})
-	if !ok {
-		return false
-	}
 	_, rs := s.roundLink(ctx, t)(last, end.Key)
-	return roundbind.ClosedEarlier(closed, t.Supervision.ResumedAt != nil, roundOpens(t), rs)
+	return ok && roundbind.ClosedEarlier(closed, t.Supervision.ResumedAt != nil, roundOpens(t), rs)
 }
 
 func (s *Service) taskStartMissed(ctx context.Context, id string, nativeLoop bool, items []proto.Item, source proto.Session) bool {
-	_, ok := startMissedTurn(ctx, s, id, nativeLoop, items, source)
+	_, ok := startMissedTurn(ctx, s, id, nativeLoop, items, source, time.Time{})
 	return ok
 }
 
-func startMissedTurn(ctx context.Context, s *Service, id string, nativeLoop bool, items []proto.Item, source proto.Session) (time.Time, bool) {
+func startMissedTurn(ctx context.Context, s *Service, id string, nativeLoop bool, items []proto.Item, source proto.Session, reserved time.Time) (time.Time, bool) {
 	if cur, ok := s.todoNow(id); ok {
 		if end, closed := turnEndForSession(source, items); closed && turnClosedEarlier(ctx, s, cur, source, end) {
 			return time.Time{}, false
@@ -1966,7 +1963,7 @@ func startMissedTurn(ctx context.Context, s *Service, id string, nativeLoop bool
 	if b := t.currentRuntimeBlock(); b != nil && b.Closeout {
 		keepWait = b.Agent.MachineID == source.MachineID && b.Agent.SessionID == source.SessionID && b.Since.Equal(source.UpdatedAt)
 	}
-	s.taskWorks(ctx, t, nativeLoop, keepWait)
+	s.taskWorks(ctx, t, nativeLoop, keepWait, reserved)
 	s.tasks.mu.Lock()
 	started := s.tasks.working[id]
 	s.tasks.mu.Unlock()

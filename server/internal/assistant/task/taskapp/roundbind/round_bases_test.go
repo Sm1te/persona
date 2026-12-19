@@ -635,6 +635,18 @@ func TestRoundBasesMarkReadsTheTaskItself(t *testing.T) {
 		if !TurnPredatesRound(time.Time{}, &base) || !TurnPredatesRound(base, &closedAt) || TurnPredatesRound(closedAt, &base, nil) {
 			t.Fatal("TurnPredatesRound bounds check mismatch")
 		}
+		var g RecoverGate
+		if !g.Enter() {
+			t.Fatal("expected Enter before Stop to succeed")
+		}
+		g.Stop()
+		if g.Enter() {
+			t.Fatal("expected Enter after Stop to fail")
+		}
+		done := make(chan struct{})
+		go func() { g.Wait(); close(done) }()
+		g.Done()
+		<-done
 	})
 	t.Run("a_task_opened_again_while_keep_asks_keeps_its_mark_and_links", func(t *testing.T) {
 		st := &memoryRoundStore{}
