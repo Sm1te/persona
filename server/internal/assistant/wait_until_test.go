@@ -22,6 +22,9 @@ type waitErrStore struct{ failingSupervisionStore }
 func (waitErrStore) ConversationDeletion(context.Context, string, string) (json.RawMessage, bool, error) {
 	return nil, false, nil
 }
+func (waitErrStore) TurnExecutionExists(context.Context, string, string, string) (bool, error) {
+	return true, nil
+}
 
 func newWaitUntilFixture(t *testing.T) (*Service, *fakeHub, Todo) {
 	t.Helper()
@@ -352,14 +355,11 @@ func TestAgentWaitSkipsGenericPRRouter(t *testing.T) {
 }
 
 func TestSweepAgentWaitsReleasesWakeMutexOnStoreError(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		hit  bool
-	}{{"hit", true}, {"timeout", false}} {
-		t.Run(tc.name, func(t *testing.T) {
+	for _, name := range []string{"hit", "timeout"} {
+		t.Run(name, func(t *testing.T) {
 			s, f, task := newWaitUntilFixture(t)
 			ctx := context.Background()
-			if tc.hit {
+			if name == "hit" {
 				mustUpdateSup(t, s, task.ID, func(v *Supervision) bool {
 					p := &v.Reviews[len(v.Reviews)-1]
 					p.ExternalPR = &externalPRObservation{URL: p.Evidence.URL, State: "merged", CheckedAt: time.Now()}

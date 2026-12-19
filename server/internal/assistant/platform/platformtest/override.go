@@ -459,6 +459,15 @@ func (o DBOverride) Transaction(ctx context.Context, fn func(pgx.Tx) error) erro
 	return o.DB.Transaction(ctx, fn)
 }
 
+func (o DBOverride) TurnExecutionExists(ctx context.Context, machine string, session string, clientMsgID string) (bool, error) {
+	if f, ok := o.over.(interface {
+		TurnExecutionExists(context.Context, string, string, string) (bool, error)
+	}); ok {
+		return f.TurnExecutionExists(ctx, machine, session, clientMsgID)
+	}
+	return o.DB.TurnExecutionExists(ctx, machine, session, clientMsgID)
+}
+
 func (o DBOverride) UnlinkTaskBriefTodo(ctx context.Context, todoID string) error {
 	if f, ok := o.over.(interface {
 		UnlinkTaskBriefTodo(context.Context, string) error
