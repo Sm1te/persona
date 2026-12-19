@@ -990,7 +990,7 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 	if !worked {
 		since = t.CreatedAt // a hub restarted since it began: count from the start
 	}
-	if r, ok := s.tasks.receipted[t.ID]; ok && !r.Before(since) && !missedStart {
+	if r, ok := s.tasks.receipted[t.ID]; ok && !r.Before(since) && !missedStart || missedStart && s.tasks.turns.settling(t.ID) {
 		s.tasks.mu.Unlock()
 		return settleLater // this stretch has its receipt, or another look is writing it
 	}

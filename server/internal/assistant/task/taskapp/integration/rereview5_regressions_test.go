@@ -355,15 +355,18 @@ func TestRR5Round1NotDoneLateAbort(t *testing.T) {
 		entry, ok := doc.Turns[todoID]
 		return ok && entry.Key == "n-late-r1" && (entry.State == "before" || entry.Receipt)
 	})
-	readsBefore := hub.itemReads.Load()
-	s.TurnEnded(ctx, assistant.SessionRef{MachineID: "box", SessionID: parentID})
-	waitSettleUntil(t, "told late abort notice read", 3*time.Second, func() bool {
-		return hub.itemReads.Load() > readsBefore
-	})
 	cancel()
 	<-done
 
-	after := rr5RawTodo(t, s, todoID)
+	readsBefore := hub.itemReads.Load()
+	s2 := rr5Restart(t, hub, database, false)
+	s2.TurnEnded(ctx, assistant.SessionRef{MachineID: "box", SessionID: parentID})
+	waitSettleUntil(t, "told late abort notice read after restart", 3*time.Second, func() bool {
+		return hub.itemReads.Load() > readsBefore
+	})
+	s2.Close()
+
+	after := rr5RawTodo(t, s2, todoID)
 	_, i1 := rr4CountReceipts(t, database, todoID)
 	if i1 != i0 {
 		t.Fatalf("late abort after judged round 1 emitted %d new interrupted receipts", i1-i0)
