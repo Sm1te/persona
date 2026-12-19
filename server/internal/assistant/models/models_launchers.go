@@ -305,6 +305,9 @@ func (c *Component) StoredLaunchersKnown(ctx context.Context) ([]StoredLauncher,
 	if list, ok := ctx.Value(ManagedSnapshotKey{}).([]StoredLauncher); ok {
 		return list, true
 	}
+	if c == nil || c.host == nil {
+		return nil, true
+	}
 	st := c.host.Store()
 	if st == nil {
 		return nil, true // no database configured: no managed launchers, as before

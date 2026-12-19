@@ -219,6 +219,35 @@ func TestValidateGraphFiveNodeCycleAndHelpers(t *testing.T) {
 	if !slices.Equal(suffix, []string{"l3"}) {
 		t.Fatalf("ExpandLimitSuffix(l2) = %v, want [l3]", suffix)
 	}
+	allSuffix, allEarlier := ChainSplitAll(managed, []string{"plain", "chain", "chain"}, "l2")
+	if !slices.Equal(allSuffix, []string{"l3"}) || !slices.Equal(allEarlier, []string{"l1"}) {
+		t.Fatalf("ChainSplitAll(l2) = (%v, %v), want ([l3], [l1])", allSuffix, allEarlier)
+	}
+	modelChain := []proto.ManagedLauncher{
+		{Name: "mchain", Kind: proto.KindFallback, Fallbacks: []proto.FallbackTarget{
+			{Provider: "launcher.claude", Model: "model-a"},
+			{Provider: "launcher.claude", Model: "model-b"},
+			{Provider: "launcher.codex", Model: "model-x"},
+		}},
+	}
+	for _, tc := range []struct {
+		name       string
+		cur, next  string
+		configured []string
+		want       bool
+	}{
+		{"explicit concrete different model", "model-a", "model-b", []string{"claude"}, true},
+		{"explicit concrete same model", "model-a", "model-a", []string{"claude"}, false},
+		{"explicit different launcher only", "model-a", "model-b", []string{"codex"}, false},
+		{"chain forward same launcher", "model-a", "model-b", []string{"launcher.mchain"}, true},
+		{"chain backward same launcher", "model-b", "model-a", []string{"launcher.mchain"}, false},
+		{"chain unlisted model on same launcher", "model-a", "model-c", []string{"launcher.mchain"}, false},
+		{"chain plus explicit concrete", "model-a", "model-c", []string{"mchain", "claude"}, true},
+	} {
+		if got := AllowsSameLauncherTarget(modelChain, "claude", tc.cur, tc.next, tc.configured); got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
 
 	// TestChain respects canceled context and surfaces ctx error.
 	ctx, cancel := context.WithCancel(context.Background())

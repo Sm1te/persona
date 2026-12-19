@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -15,6 +16,7 @@ type fallbackModelsHost struct {
 }
 
 func (host *fallbackModelsHost) Settings(context.Context) models.SettingsView { return host.settings }
+func (*fallbackModelsHost) Store() platform.Store                              { return nil }
 
 func TestLimitFallbackRechecksQueuedAgyToClaude(t *testing.T) {
 	host := &fallbackModelsHost{}
