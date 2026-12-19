@@ -296,7 +296,28 @@ func TestRR5Round1NotDoneLateAbort(t *testing.T) {
 	hub.setSessions("box", row)
 	s.TurnEnded(ctx, assistant.SessionRef{MachineID: "box", SessionID: parentID})
 	waitSettleUntil(t, "round 1 judged and check recorded", 5*time.Second, func() bool {
-		return hub.judgeCalls.Load()-before >= 1 && rr5RawTodo(t, s, todoID)["check"] != nil
+		if hub.judgeCalls.Load()-before < 1 || rr5RawTodo(t, s, todoID)["check"] == nil {
+			return false
+		}
+		var raw json.RawMessage
+		if ok, err := database.Setting(ctx, "assistant.task_turns", &raw); err != nil || !ok {
+			return false
+		}
+		var doc struct {
+			Turns map[string]struct {
+				Key    string          `json:"key"`
+				Judged json.RawMessage `json:"judged"`
+				Signal *struct {
+					Told *time.Time `json:"told"`
+				} `json:"signal"`
+			} `json:"turns"`
+		}
+		if json.Unmarshal(raw, &doc) != nil {
+			return false
+		}
+		entry, ok := doc.Turns[todoID]
+		return ok && entry.Key == "r1" && len(entry.Judged) > 0 && string(entry.Judged) != "null" &&
+			entry.Signal != nil && entry.Signal.Told != nil
 	})
 	mid := rr5RawTodo(t, s, todoID)
 	_, i0 := rr4CountReceipts(t, database, todoID)
@@ -306,7 +327,8 @@ func TestRR5Round1NotDoneLateAbort(t *testing.T) {
 		proto.Item{ID: "n-late-r1", Role: "system", Kind: proto.KindNotice, Text: transcript.InterruptedNotice, TS: t3})...)
 	row.UpdatedAt, row.Rev = t3, 32
 	hub.setSessions("box", row)
-	s.TurnEnded(ctx, assistant.SessionRef{MachineID: "box", SessionID: parentID})
+	// Run the sweep before calling TurnEnded so its 1ms settle timer cannot hold judging across
+	// the single immediate startup superviseWatch pass (superviseTick is 30s).
 	runCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() {
@@ -332,6 +354,11 @@ func TestRR5Round1NotDoneLateAbort(t *testing.T) {
 		}
 		entry, ok := doc.Turns[todoID]
 		return ok && entry.Key == "n-late-r1" && (entry.State == "before" || entry.Receipt)
+	})
+	readsBefore := hub.itemReads.Load()
+	s.TurnEnded(ctx, assistant.SessionRef{MachineID: "box", SessionID: parentID})
+	waitSettleUntil(t, "told late abort notice read", 3*time.Second, func() bool {
+		return hub.itemReads.Load() > readsBefore
 	})
 	cancel()
 	<-done

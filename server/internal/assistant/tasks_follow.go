@@ -832,8 +832,7 @@ const (
 // can refuse or put off the end has passed and the transcript, read again, still shows the turn closed: an end that
 // is not taken leaves the task as it was (its stage, its check, what its supervisor waits for).
 func (s *Service) settleTurn(ctx context.Context, machine, sid, unheard string) turnSettle {
-	result := s.settleTurnReporting(ctx, machine, sid, unheard, nil)
-	return result
+	return s.settleTurnReporting(ctx, machine, sid, unheard, nil)
 }
 
 func taskReportedDoneProgress(t Todo) bool {
@@ -1006,14 +1005,16 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 	// Reserve first: resumed-work idle retraction may wait on the turn ledger, and a look must be able to observe this
 	// receipt while that ledger is held. The task's other work still happens before its receipt is written.
 	if missedStart {
-		if !s.taskStartMissed(ctx, t.ID, last.Loop != nil || last.GoalTurn() || nativeLoopStart(items).NativeLoopID != "", items, last) {
+		started, ok := startMissedTurn(ctx, s, t.ID, last.Loop != nil || last.GoalTurn() || nativeLoopStart(items).NativeLoopID != "", items, last)
+		if !ok {
 			s.releaseReceipt(ctx, t.ID, machine, sid, reserved)
 			return settleRefused
 		}
-		// taskWorks timestamps the newly observed stretch. Read it now, as the pre-reservation call used to provide it,
-		// so taskWorkCurrent and autoFinishTask use that start rather than the task's creation time.
 		s.tasks.mu.Lock()
 		since, worked = s.tasks.working[t.ID]
+		if s.tasks.receipted[t.ID].Equal(reserved) && reserved.Before(started) {
+			s.tasks.receipted[t.ID], reserved = started, started
+		}
 		s.tasks.mu.Unlock()
 	}
 	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
@@ -1340,14 +1341,8 @@ func (s *Service) closedWhileRead(id string) bool {
 // taskHasNoOpenRound reports whether task id is already closed or resting in a reviewed state with no open round.
 func (s *Service) taskHasNoOpenRound(id string) bool {
 	cur, ok := s.todoNow(id)
-	if !ok || cur.DoneAt != nil {
-		return true
-	}
-	if cur.Supervision == nil || cur.Supervision.ResumedAt != nil {
-		return false
-	}
-	st := cur.Supervision.state(cur)
-	return st != "" && st != reviewRework
+	hasSup := cur.Supervision != nil
+	return roundbind.TaskHasNoOpenRound(ok, cur.DoneAt != nil, hasSup, hasSup && cur.Supervision.ResumedAt != nil, cur.Supervision.state(cur))
 }
 
 // unheardPeersSettled verifies every current non-proven-stopped native-end peer has a closed native turn end.

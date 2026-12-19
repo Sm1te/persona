@@ -114,6 +114,54 @@ func CloseRound(closed *map[string]time.Time, todo string, at time.Time) {
 	}
 }
 
+// ClosedEarlier reports whether rs names a turn end already recorded in RoundBases when a judgment closed the round at
+// closed, with no newer round opened since (resumed or any timestamp in opens strictly after closed).
+func ClosedEarlier(closed time.Time, resumed bool, opens []*time.Time, rs RoundStart) bool {
+	if resumed || closed.IsZero() {
+		return false
+	}
+	for _, at := range opens {
+		if at != nil && at.After(closed) {
+			return false
+		}
+	}
+	return rs.Earlier()
+}
+
+// TurnPredatesRound reports whether a turn ending at endAt is zero or not strictly after any non-nil bound in bounds.
+func TurnPredatesRound(endAt time.Time, bounds ...*time.Time) bool {
+	if endAt.IsZero() {
+		return true
+	}
+	for _, b := range bounds {
+		if b != nil && !endAt.After(*b) {
+			return true
+		}
+	}
+	return false
+}
+
+// TurnSettled reports whether nothing remains to judge or tell for a turn ledger entry.
+func TurnSettled(done, judged, hasDeferred, deferredDone, hasSignal, signalTold bool) bool {
+	if done && !judged {
+		return false
+	}
+	if hasDeferred {
+		if deferredDone {
+			return true
+		}
+		if !hasSignal {
+			return false
+		}
+	}
+	return !hasSignal || signalTold
+}
+
+// TaskHasNoOpenRound reports whether a task is missing/done or supervised in a resting review state other than rework.
+func TaskHasNoOpenRound(found, done, hasSupervision, hasResumed bool, state string) bool {
+	return !found || done || hasSupervision && !hasResumed && state != "" && state != "rework"
+}
+
 // Load reads the starts from st once, and reports whether they are in memory.
 func (b *RoundBases) Load(ctx context.Context, st RoundStore) bool {
 	b.mu.Lock()

@@ -197,18 +197,8 @@ func (s *Service) replayTurnSignal(todo string, expected taskTurn) {
 
 // settled: nothing is left to do for the turn: it is judged (or has nothing to judge) and what it raised was told.
 func (e taskTurn) settled() bool {
-	if e.State == turnDone && e.Judged == nil {
-		return false
-	}
-	if d := e.deferredAction(); d != nil {
-		if d.Outcome != "" {
-			return true
-		}
-		if e.Signal == nil {
-			return false
-		}
-	}
-	return e.Signal == nil || e.Signal.Told != nil
+	d := e.deferredAction()
+	return roundbind.TurnSettled(e.State == turnDone, e.Judged != nil, d != nil, d != nil && d.Outcome != "", e.Signal != nil, e.Signal != nil && e.Signal.Told != nil)
 }
 
 // of: e is the turn that ended at end in session c.
@@ -1846,21 +1836,14 @@ func (s *Service) recoverTurn(ctx context.Context, t Todo, last proto.Session) (
 	if settling {
 		return false // its end is being handled right now (settleTurn): looked at again
 	}
-	// A turn the ledger does not have. One that ended before the ledger was kept, before this agent was the task's or
-	// before the task was opened again is not this task's news: a manager that kept no ledger handled it or not, and
-	// a reopened task is judged by what its agent does after that (autoDoneSkip). It is kept as seen, and the sweep
-	// makes nothing of it.
-	for _, at := range []*time.Time{&current.CreatedAt, current.ReopenedAt} {
-		if at != nil && at.After(since) {
-			since = *at
-		}
-	}
+	// Turns that ended before the ledger/link/reopen or already closed a judged round are recorded as seen and skipped.
+	var linkedAt time.Time
 	for _, a := range current.Agents {
-		if a.MachineID == last.MachineID && a.SessionID == last.SessionID && a.LinkedAt.After(since) {
-			since = a.LinkedAt
+		if a.MachineID == last.MachineID && a.SessionID == last.SessionID && a.LinkedAt.After(linkedAt) {
+			linkedAt = a.LinkedAt
 		}
 	}
-	if end.At.IsZero() || !end.At.After(since) {
+	if roundbind.TurnPredatesRound(end.At, &since, &current.CreatedAt, current.ReopenedAt, &linkedAt) || turnClosedEarlier(ctx, s, current, last, end) {
 		s.turnSeen(ctx, t.ID, last, end)
 		return true
 	}
@@ -1950,21 +1933,42 @@ func (s *Service) resumeTurn(ctx context.Context, t Todo, e taskTurn) (looked bo
 	return true
 }
 
-// taskStartMissed is taskWorking for a start nobody heard, found by its turn's end (recoverTurn): the open task is
-// taken to work from now. It never reopens a closed task: a turn found in a transcript is no word that someone asked
-// for more. False when the task is closed or gone.
+func turnClosedEarlier(ctx context.Context, s *Service, t Todo, last proto.Session, end turnClose) bool {
+	if end.Key == "" || t.Supervision == nil {
+		return false
+	}
+	closed, ok := roundClosed(ctx, s, t.ID, time.Time{})
+	if !ok {
+		return false
+	}
+	_, rs := s.roundLink(ctx, t)(last, end.Key)
+	return roundbind.ClosedEarlier(closed, t.Supervision.ResumedAt != nil, roundOpens(t), rs)
+}
+
 func (s *Service) taskStartMissed(ctx context.Context, id string, nativeLoop bool, items []proto.Item, source proto.Session) bool {
+	_, ok := startMissedTurn(ctx, s, id, nativeLoop, items, source)
+	return ok
+}
+
+func startMissedTurn(ctx context.Context, s *Service, id string, nativeLoop bool, items []proto.Item, source proto.Session) (time.Time, bool) {
+	if cur, ok := s.todoNow(id); ok {
+		if end, closed := turnEndForSession(source, items); closed && turnClosedEarlier(ctx, s, cur, source, end) {
+			return time.Time{}, false
+		}
+	}
 	s.tasks.completionMu.Lock()
 	defer s.tasks.completionMu.Unlock()
 	t, ok := s.todoNow(id)
 	if !ok || t.DoneAt != nil {
-		return false
+		return time.Time{}, false
 	}
 	keepWait := t.waitReportedInTurn(items)
 	if b := t.currentRuntimeBlock(); b != nil && b.Closeout {
-		// A recovered closeout belongs to this exact native stop, even without prompt timestamps.
 		keepWait = b.Agent.MachineID == source.MachineID && b.Agent.SessionID == source.SessionID && b.Since.Equal(source.UpdatedAt)
 	}
 	s.taskWorks(ctx, t, nativeLoop, keepWait)
-	return true
+	s.tasks.mu.Lock()
+	started := s.tasks.working[id]
+	s.tasks.mu.Unlock()
+	return started, true
 }
