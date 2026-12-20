@@ -728,15 +728,17 @@ function discover(source, imports, line, offers, config, facts = {}) {
   const projectionVars = facts.projectionVars || {};
   const lists = /(?:actions?|tools?|buttons?|filters?|options?|tabs?|shortcuts?|menus?|menuItems|commands?|categories|badges?|features?|toolbar|overflow)$/i;
   const component = /(?:Button|Toggle|Switch|Shortcut|MenuItem|Action|Link|Badge|FilterChip|Launcher)$/;
+  const uiObjectRole = /Menu|quit|close|reload|toggleDevTools|^(?:button|switch|link|menuitem|option|dialog|alertdialog|status|alert|banner|root-overlay)$/i;
   // Enclosing top-level function helper descriptor (`{ name, digest, ui }`) used to keep
   // pure cross-file moves of unchanged non-UI helpers neutral without weakening UI checks.
   function helperInfo(node) {
     let top = node;
     while (top.parent && top.parent !== source) top = top.parent;
-    let decl = null, name = "";
+    let decl = null, name = "", declKind = "";
     if (ts.isFunctionDeclaration(top) && top.body && top.name) {
       decl = top;
       name = top.name.text;
+      declKind = "function";
     } else if (ts.isVariableStatement(top)) {
       let current = node;
       while (current && current !== top) {
@@ -744,6 +746,8 @@ function discover(source, imports, line, offers, config, facts = {}) {
           if (ts.isIdentifier(current.name) && current.initializer && functionNode(unwrap(current.initializer))) {
             decl = current;
             name = current.name.text;
+            const flags = current.parent.flags & (ts.NodeFlags.Const | ts.NodeFlags.Let | (ts.NodeFlags.Using ?? 0));
+            declKind = "var:" + String(flags);
           }
           break;
         }
@@ -755,9 +759,11 @@ function discover(source, imports, line, offers, config, facts = {}) {
     const skip = new Set((decl.modifiers ?? []).filter(
       m => m.kind === ts.SyntaxKind.ExportKeyword || m.kind === ts.SyntaxKind.DefaultKeyword));
     const hash = createHash("sha256");
+    hash.update(declKind);
+    hash.update("\0");
     let hasUI = false;
     function scan(n) {
-      if (skip.has(n)) return;
+      if (skip.has(n) || ts.isJSDoc(n)) return;
       if (!hasUI) {
         if (jsx(n) || ts.isJsxFragment(n)) {
           hasUI = true;
@@ -770,11 +776,28 @@ function discover(source, imports, line, offers, config, facts = {}) {
             hasUI = true;
           }
         } else if (ts.isObjectLiteralExpression(n)) {
-          const obj = props(n);
-          if (obj.click || obj.onSelect || obj.onClick || obj.onPress ||
-              obj.role && /Menu|quit|close|reload|toggleDevTools/.test(ref(obj.role)) ||
-              (obj.label || obj.title) && (obj.action || obj.run || obj.href || obj.role) ||
-              obj.id && (obj.clients || obj.hosts || obj.surfaces || obj.positions)) {
+          const obj = Object.create(null);
+          for (const field of n.properties) {
+            if (!field.name) continue;
+            let keyName = "";
+            if (ts.isComputedPropertyName(field.name)) {
+              const expr = unwrap(field.name.expression);
+              if (expr && ts.isStringLiteralLike(expr)) keyName = expr.text;
+            } else {
+              keyName = field.name.text;
+            }
+            if (keyName) obj[keyName] = unwrap(ts.isMethodDeclaration(field) ? field : field.initializer ?? field.name);
+          }
+          if (obj.click || obj.onClick || obj.onSelect || obj.onPress || obj.onToggle || obj.onChange || obj.onAction ||
+              obj.action || obj.run || obj.command || obj.execute || obj.handler ||
+              obj.href || obj.to || obj.submenu ||
+              obj["data-ui-placement"] || obj.placementId ||
+              obj.chatSlots || obj.shellSlots || obj.newAgentSlots || obj.tasksSlots || obj.settingsRows ||
+              obj.role && uiObjectRole.test(ref(obj.role)) ||
+              (obj.label || obj.title) && (obj.url || obj.path || obj.route || obj.icon || obj.shortcut || obj.role || obj.items) ||
+              (obj.id || obj.key || obj.value) && (obj.url || obj.items) ||
+              obj.id && (obj.clients || obj.hosts || obj.surfaces || obj.positions || obj.platforms || obj.formFactors) ||
+              lists.test(collection(n)) && (obj.key || obj.id || obj.value || obj.label || obj.title)) {
             hasUI = true;
           }
         }

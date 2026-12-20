@@ -2374,6 +2374,182 @@ export function TypeSelect({ types, value, onChange }) {
         managed_dst = "web/src/views/session/FilesPanel.tsx"
         self.assertTrue(self.page_diff(before, {src: "", managed_dst: fn}))
 
+    def test_moved_menu_link_with_computed_destination_still_flagged(self):
+        src = "web/src/views/rare-menu.ts"
+        dst = "web/src/views/other-menu.ts"
+        cases = (
+            (
+                "computed-href-in-menu",
+                'export function buildLinks(x: string, ok: boolean) {\n'
+                '  const menus = [];\n'
+                '  if (ok) menus.push({ id: "docs", href: `/docs/${x}` });\n'
+                '  return menus;\n'
+                '}\n',
+            ),
+            (
+                "computed-href-via-var-in-out",
+                'export function buildLinks(x: string, ok: boolean) {\n'
+                '  const out = [];\n'
+                '  const item = { id: "docs", href: computeHref(x) };\n'
+                '  if (ok) out.push(item);\n'
+                '  return out;\n'
+                '}\n',
+            ),
+            (
+                "computed-to-in-menu",
+                'export function buildLinks(x: string, ok: boolean) {\n'
+                '  const menus = [];\n'
+                '  if (ok) menus.push({ id: "docs", label: "Docs", to: `/docs/${x}` });\n'
+                '  return menus;\n'
+                '}\n',
+            ),
+            (
+                "computed-to-via-var-in-out",
+                'export function buildLinks(x: string, ok: boolean) {\n'
+                '  const out = [];\n'
+                '  const item = { label: "Docs", to: buildRoute(x) };\n'
+                '  if (ok) out.push(item);\n'
+                '  return out;\n'
+                '}\n',
+            ),
+            (
+                "computed-command-in-menu",
+                'export function buildLinks(ok: boolean) {\n'
+                '  const menus = [];\n'
+                '  if (ok) menus.push({ id: "go", command: getCmd() });\n'
+                '  return menus;\n'
+                '}\n',
+            ),
+            (
+                "execute-handler-onAction",
+                'export function buildLinks(ok: boolean, fn: () => void) {\n'
+                '  const out = [];\n'
+                '  const item = { id: "go", onAction: fn };\n'
+                '  if (ok) out.push(item);\n'
+                '  return out;\n'
+                '}\n',
+            ),
+            (
+                "submenu-and-items",
+                'export function buildLinks(ok: boolean, sub: unknown[]) {\n'
+                '  const menus = [];\n'
+                '  if (ok) menus.push({ id: "more", submenu: sub });\n'
+                '  return menus;\n'
+                '}\n',
+            ),
+            (
+                "label-with-url-or-route-or-icon-or-shortcut",
+                'export function buildLinks(x: string, ok: boolean) {\n'
+                '  const out = [];\n'
+                '  const item = { label: "Docs", url: computeUrl(x) };\n'
+                '  if (ok) out.push(item);\n'
+                '  return out;\n'
+                '}\n',
+            ),
+            (
+                "label-with-path-and-shortcut",
+                'export function buildLinks(ok: boolean) {\n'
+                '  const out = [];\n'
+                '  const item = { title: "Docs", path: "/docs", shortcut: "Mod+K" };\n'
+                '  if (ok) out.push(item);\n'
+                '  return out;\n'
+                '}\n',
+            ),
+            (
+                "ui-role-menuitem",
+                'export function buildLinks(ok: boolean) {\n'
+                '  const out = [];\n'
+                '  const item = { id: "go", role: "menuitem" };\n'
+                '  if (ok) out.push(item);\n'
+                '  return out;\n'
+                '}\n',
+            ),
+            (
+                "computed-key-href",
+                'export function buildLinks(x: string, ok: boolean) {\n'
+                '  const out = [];\n'
+                '  const item = { id: "docs", ["href"]: `/docs/${x}` };\n'
+                '  if (ok) out.push(item);\n'
+                '  return out;\n'
+                '}\n',
+            ),
+        )
+        for label, code in cases:
+            with self.subTest(case=label):
+                parsed = self.parse(src, code)
+                helpers = [entry["helper"] for entry in parsed["entries"] if entry.get("helper")]
+                self.assertTrue(helpers, parsed["entries"])
+                self.assertTrue(all(h["ui"] for h in helpers), helpers)
+                self.assertTrue(self.page_diff({src: code}, {src: "", dst: code}))
+
+    def test_pure_helper_move_ignores_jsdoc_changes(self):
+        src = "web/src/lib/files.ts"
+        dst = "web/src/lib/path-normalize.ts"
+        plain = (
+            "export function normalizePath(p: string): string {\n"
+            '  const abs = p.startsWith("/");\n'
+            "  const out: string[] = [];\n"
+            '  for (const part of p.split("/")) {\n'
+            '    if (!part || part === ".") continue;\n'
+            '    if (part === ".." && out.length && out[out.length - 1] !== ".." && out[out.length - 1] !== "~") out.pop();\n'
+            '    else if (part !== ".." || !abs) out.push(part);\n'
+            "  }\n"
+            '  return (abs ? "/" : "") + out.join("/");\n'
+            "}\n"
+        )
+        with_jsdoc = (
+            "/**\n"
+            " * Normalize a posix path.\n"
+            " * @param p - raw path\n"
+            " * @returns normalized path\n"
+            " */\n"
+            "export function normalizePath(/** input */ p: string): string {\n"
+            "  /** leading slash flag */\n"
+            '  const abs = p.startsWith("/");\n'
+            "  const out: string[] = [];\n"
+            '  for (const part of p.split("/")) {\n'
+            '    if (!part || part === ".") continue;\n'
+            '    if (part === ".." && out.length && out[out.length - 1] !== ".." && out[out.length - 1] !== "~") out.pop();\n'
+            '    else if (part !== ".." || !abs) out.push(part);\n'
+            "  }\n"
+            '  return (abs ? "/" : "") + out.join("/");\n'
+            "}\n"
+        )
+        edited_jsdoc = with_jsdoc.replace("Normalize a posix path.", "Updated JSDoc description.")
+        # Adding, editing, or removing JSDoc comments during a pure move keeps the digest identical and stays neutral.
+        self.assertFalse(self.page_diff({src: plain}, {src: "", dst: with_jsdoc}))
+        self.assertFalse(self.page_diff({src: with_jsdoc}, {src: "", dst: edited_jsdoc}))
+        self.assertFalse(self.page_diff({src: with_jsdoc}, {src: "", dst: plain}))
+
+    def test_pure_helper_move_distinguishes_variable_declaration_kind(self):
+        src = "web/src/lib/files.ts"
+        dst = "web/src/lib/path-normalize.ts"
+        body = (
+            "collectSegments = (parts: string[]) => {\n"
+            "  const items: string[] = [];\n"
+            "  for (const part of parts) { if (part) items.push(part); }\n"
+            "  return items;\n"
+            "};\n"
+        )
+        const_fn = "const " + body
+        let_fn = "let " + body
+        var_fn = "var " + body
+        # Keeping the same declaration kind stays neutral (with or without export).
+        self.assertFalse(self.page_diff({src: const_fn}, {src: "", dst: "export " + const_fn}))
+        self.assertFalse(self.page_diff({src: let_fn}, {src: "", dst: "export " + let_fn}))
+        self.assertFalse(self.page_diff({src: var_fn}, {src: "", dst: "export " + var_fn}))
+        # Changing declaration kind (const <-> let <-> var) changes the digest and is flagged.
+        for before_code, after_code in (
+            (const_fn, let_fn),
+            (const_fn, var_fn),
+            (let_fn, const_fn),
+            (let_fn, var_fn),
+            (var_fn, const_fn),
+            (var_fn, let_fn),
+        ):
+            with self.subTest(before=before_code.split()[0], after=after_code.split()[0]):
+                self.assertTrue(self.page_diff({src: before_code}, {src: "", dst: after_code}))
+
     def test_check_allows_pure_cross_file_helper_move_and_flags_added_item_in_git_repo(self):
         src = "web/src/lib/files.ts"
         dst = "web/src/lib/path-normalize.ts"
