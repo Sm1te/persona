@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { createInterface } from "node:readline";
 import { createRequire } from "node:module";
 import { posix } from "node:path";
@@ -723,9 +724,76 @@ function discover(source, imports, line, offers, config, facts = {}) {
   const essential = config.essentialControls?.[source.fileName];
   const entries = [], filters = [];
   const claimedPlacements = new Set();
+  const helperCache = new Map();
   const projectionVars = facts.projectionVars || {};
   const lists = /(?:actions?|tools?|buttons?|filters?|options?|tabs?|shortcuts?|menus?|menuItems|commands?|categories|badges?|features?|toolbar|overflow)$/i;
   const component = /(?:Button|Toggle|Switch|Shortcut|MenuItem|Action|Link|Badge|FilterChip|Launcher)$/;
+  // Enclosing top-level function helper descriptor (`{ name, digest, ui }`) used to keep
+  // pure cross-file moves of unchanged non-UI helpers neutral without weakening UI checks.
+  function helperInfo(node) {
+    let top = node;
+    while (top.parent && top.parent !== source) top = top.parent;
+    let decl = null, name = "";
+    if (ts.isFunctionDeclaration(top) && top.body && top.name) {
+      decl = top;
+      name = top.name.text;
+    } else if (ts.isVariableStatement(top)) {
+      let current = node;
+      while (current && current !== top) {
+        if (ts.isVariableDeclaration(current) && current.parent?.parent === top) {
+          if (ts.isIdentifier(current.name) && current.initializer && functionNode(unwrap(current.initializer))) {
+            decl = current;
+            name = current.name.text;
+          }
+          break;
+        }
+        current = current.parent;
+      }
+    }
+    if (!decl || !name) return null;
+    if (helperCache.has(decl)) return helperCache.get(decl);
+    const skip = new Set((decl.modifiers ?? []).filter(
+      m => m.kind === ts.SyntaxKind.ExportKeyword || m.kind === ts.SyntaxKind.DefaultKeyword));
+    const hash = createHash("sha256");
+    let hasUI = false;
+    function scan(n) {
+      if (skip.has(n)) return;
+      if (!hasUI) {
+        if (jsx(n) || ts.isJsxFragment(n)) {
+          hasUI = true;
+        } else if (ts.isCallExpression(n)) {
+          const callee = ref(n.expression);
+          if (callee.endsWith(".createElement") || callee.endsWith(".addEventListener") ||
+              callee.endsWith(".contextMenus.create") ||
+              /^(?:React\.)?(?:createElement|createPortal|createRoot|hydrateRoot)$/.test(callee) ||
+              /^(?:register(?:ContextCommands|SidePanelPreloader|(?:Global|Root|Shell)(?:Overlay|Entry))|useSidePanelHost|registerModule|useModuleSlot)$/.test(callee)) {
+            hasUI = true;
+          }
+        } else if (ts.isObjectLiteralExpression(n)) {
+          const obj = props(n);
+          if (obj.click || obj.onSelect || obj.onClick || obj.onPress ||
+              obj.role && /Menu|quit|close|reload|toggleDevTools/.test(ref(obj.role)) ||
+              (obj.label || obj.title) && (obj.action || obj.run || obj.href || obj.role) ||
+              obj.id && (obj.clients || obj.hosts || obj.surfaces || obj.positions)) {
+            hasUI = true;
+          }
+        }
+      }
+      const children = n.getChildren(source);
+      if (!children.length) {
+        hash.update(String(n.kind));
+        hash.update("\0");
+        hash.update(n.getText(source));
+        hash.update("\0");
+        return;
+      }
+      for (const child of children) scan(child);
+    }
+    scan(decl);
+    const info = { name, digest: hash.digest("hex"), ui: hasUI };
+    helperCache.set(decl, info);
+    return info;
+  }
   function add(node, kind, fields = {}, value = "", local = "", supplier = "", banner) {
     const id = key(fields, ["data-ui-placement", "placementId", "id", "key", "value", "command", "role"]);
     const owner = ts.findAncestor(node, p => ts.isFunctionDeclaration(p) || ts.isVariableDeclaration(p));
@@ -740,6 +808,8 @@ function discover(source, imports, line, offers, config, facts = {}) {
       ? rowMark(node, rows, condition, claimedPlacements) : undefined;
     const entry = { kind, id: id || value, owner: supplier || ref(owner?.name), position, condition, mark, banner, bannerGates,
       target: operation(fields), local, line: line(node) };
+    const helper = helperInfo(node);
+    if (helper) entry.helper = helper;
     // Cross-file projection correspondence is closed in Python from the parsed
     // binding module. Here we only record the raw references the checker can prove.
     const attr = fields["data-ui-placement"] ?? fields.placementId;
