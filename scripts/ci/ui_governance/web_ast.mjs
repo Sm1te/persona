@@ -1135,7 +1135,10 @@ function discover(source, imports, line, offers, config, facts = {}) {
       if (banner && placement && ts.isIdentifier(placement)) entries.at(-1).bannerImport = imports[placement.text];
       for (const prop of ["items", "actions", "more", "toolbar", "overflow"]) {
         const feed = fields[prop];
-        if (feed && ref(feed)) add(node, "feed " + prop, {}, ref(feed));
+        if (feed && ref(feed)) {
+          add(node, "feed " + prop, {}, ref(feed));
+          entries.at(-1).feedHost = local;
+        }
       }
     } else if (ts.isObjectLiteralExpression(node) && !offers.has(node)) {
       const fields = props(node), list = collection(node);
