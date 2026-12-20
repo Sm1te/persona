@@ -1366,6 +1366,123 @@ export function AgentsDirectory({ filtered, activeKey, openSession }) {
         failures = check_after(valid_caller, {guard.WINDOWED_ROWS: smuggled_out})
         self.assertTrue(any("control WindowedRows" in f for f in failures), failures)
 
+    def test_windowed_rows_shadowed_bindings_still_report_control_and_feed(self):
+        # A lexical or hoisted binding that shadows an imported WindowedRows (or its alias)
+        # is not the real layout helper and must still trigger both control and feed findings.
+        catalog = slots.local()
+        owners = guard.discovery.Ownership("")
+        host = "web/src/views/agents/AgentsDirectory.tsx"
+        windowed_source = (ROOT / guard.WINDOWED_ROWS).read_text(encoding="utf-8")
+        before = 'export function AgentsDirectory({ filtered }) { return <ul>{filtered.map((s) => <li key={s.id}>{s.title}</li>)}</ul>; }\n'
+        old, _ = guard.page_entries({host: before}, self.parse, owners, catalog)
+
+        def read_windowed(paths):
+            return {guard.WINDOWED_ROWS: windowed_source} if guard.WINDOWED_ROWS in paths else {}
+
+        shadowed_cases = (
+            ("destructured param alias", "Rows",
+             'import { WindowedRows as Rows } from "../WindowedRows";\n'
+             'export function AgentsDirectory({ Rows, filtered }) { return <Rows items={filtered} />; }\n'),
+            ("destructured param direct", "WindowedRows",
+             'import { WindowedRows } from "../WindowedRows";\n'
+             'export function AgentsDirectory({ WindowedRows, filtered }) { return <WindowedRows items={filtered} />; }\n'),
+            ("nested destructured param", "Rows",
+             'import { WindowedRows as Rows } from "../WindowedRows";\n'
+             'export function AgentsDirectory({ ui: { list: [Rows] }, filtered }) { return <Rows items={filtered} />; }\n'),
+            ("arrow parameter", "Rows",
+             'import { WindowedRows as Rows } from "../WindowedRows";\n'
+             'export function AgentsDirectory({ filtered, list }) {\n'
+             '  const render = (Rows) => <Rows items={filtered} />;\n'
+             '  return render(list);\n'
+             '}\n'),
+            ("local const", "Rows",
+             'import { WindowedRows as Rows } from "../WindowedRows";\n'
+             'export function AgentsDirectory({ filtered, list }) {\n'
+             '  const Rows = list;\n'
+             '  return <Rows items={filtered} />;\n'
+             '}\n'),
+            ("local destructured const", "Rows",
+             'import { WindowedRows as Rows } from "../WindowedRows";\n'
+             'export function AgentsDirectory({ filtered, ui }) {\n'
+             '  const { list: Rows } = ui;\n'
+             '  return <Rows items={filtered} />;\n'
+             '}\n'),
+            ("hoisted var in sibling block", "Rows",
+             'import { WindowedRows as Rows } from "../WindowedRows";\n'
+             'export function AgentsDirectory({ filtered, flag, list }) {\n'
+             '  if (flag) { var Rows = list; }\n'
+             '  return <Rows items={filtered} />;\n'
+             '}\n'),
+            ("nested function declaration", "Rows",
+             'import { WindowedRows as Rows } from "../WindowedRows";\n'
+             'export function AgentsDirectory({ filtered }) {\n'
+             '  function Rows({ items }) { return <div>{items.length}</div>; }\n'
+             '  return <Rows items={filtered} />;\n'
+             '}\n'),
+            ("nested class declaration", "Rows",
+             'import { WindowedRows as Rows } from "../WindowedRows";\n'
+             'export function AgentsDirectory({ filtered }) {\n'
+             '  class Rows { render() { return null; } }\n'
+             '  return <Rows items={filtered} />;\n'
+             '}\n'),
+            ("catch binding", "Rows",
+             'import { WindowedRows as Rows } from "../WindowedRows";\n'
+             'export function AgentsDirectory({ filtered }) {\n'
+             '  try { return null; } catch (Rows) { return <Rows items={filtered} />; }\n'
+             '}\n'),
+        )
+        for label, tag, after in shadowed_cases:
+            with self.subTest(case=label):
+                new, _ = guard.page_entries(
+                    {host: after}, self.parse, owners, catalog, read=read_windowed, previous={host: before})
+                failures = guard.violations(old, new)
+                self.assertTrue(any(f"control {tag}" in f for f in failures), failures)
+                self.assertTrue(any("feed items filtered" in f for f in failures), failures)
+
+        # Introducing shadowing on an existing unshadowed WindowedRows mount must also fail.
+        unshadowed_before = (
+            'import { WindowedRows as Rows } from "../WindowedRows";\n'
+            'export function AgentsDirectory({ filtered }) {\n'
+            '  return <ul><Rows items={filtered} render={(s) => <li key={s.id}>{s.title}</li>} /></ul>;\n'
+            '}\n')
+        shadowed_after = (
+            'import { WindowedRows as Rows } from "../WindowedRows";\n'
+            'export function AgentsDirectory({ Rows, filtered }) {\n'
+            '  return <ul><Rows items={filtered} render={(s) => <li key={s.id}>{s.title}</li>} /></ul>;\n'
+            '}\n')
+        old_u, _ = guard.page_entries({host: unshadowed_before}, self.parse, owners, catalog)
+        new_s, _ = guard.page_entries(
+            {host: shadowed_after}, self.parse, owners, catalog, read=read_windowed, previous={host: unshadowed_before})
+        failures = guard.violations(old_u, new_s)
+        self.assertTrue(any("control Rows" in f for f in failures), failures)
+        self.assertTrue(any("feed items filtered" in f for f in failures), failures)
+
+        # Non-shadowing uses (renamed destructured property key, sibling block const, nested render param)
+        # must still pass cleanly.
+        unshadowed_cases = (
+            ("renamed property key",
+             'import { WindowedRows } from "../WindowedRows";\n'
+             'export function AgentsDirectory({ WindowedRows: custom, filtered }) {\n'
+             '  return <ul><WindowedRows items={filtered} render={(s) => <li key={s.id}>{custom ? s.title : s.title}</li>} /></ul>;\n'
+             '}\n'),
+            ("sibling block const",
+             'import { WindowedRows as Rows } from "../WindowedRows";\n'
+             'export function AgentsDirectory({ filtered, flag }) {\n'
+             '  if (flag) { const Rows = null; void Rows; }\n'
+             '  return <ul><Rows items={filtered} render={(s) => <li key={s.id}>{s.title}</li>} /></ul>;\n'
+             '}\n'),
+            ("inner render callback param",
+             'import { WindowedRows as Rows } from "../WindowedRows";\n'
+             'export function AgentsDirectory({ filtered }) {\n'
+             '  return <ul><Rows items={filtered} render={(Rows) => <li key={Rows.id}>{Rows.title}</li>} /></ul>;\n'
+             '}\n'),
+        )
+        for label, after in unshadowed_cases:
+            with self.subTest(unshadowed=label):
+                new, _ = guard.page_entries(
+                    {host: after}, self.parse, owners, catalog, read=read_windowed, previous={host: before})
+                self.assertEqual(guard.violations(old, new), [])
+
     def test_registered_conversation_host_uses_shell_only_atomic_rule(self):
         # A slot-registered conversation host such as MessageStream is a managed core shell host:
         # the broad callback-name exemption must not hide a retry action, either directly or through
