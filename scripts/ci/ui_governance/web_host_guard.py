@@ -71,8 +71,8 @@ def violations(before, after, moved=(), canon=None):
     added = head - base
     # Pure cross-file moves of unchanged, non-UI helper functions stay neutral: pair unmatched
     # entries across unregistered "Core UI in <path>" surfaces only when both carry the exact same
-    # enclosing helper fingerprint and entry fields, never into a managed host and never across
-    # ownership tiers.
+    # enclosing helper fingerprint and entry fields, never from or into a managed host and never
+    # across ownership tiers.
     if added and removed:
         base_pool = Counter((entry, entry.moved_helper) for entry in before if entry.moved_helper is not None)
         head_pool = Counter((entry, entry.moved_helper) for entry in after if entry.moved_helper is not None)
@@ -81,7 +81,7 @@ def violations(before, after, moved=(), canon=None):
         head_left = head_pool - common
         removed_by_sig = {}
         for old_entry, helper in base_left:
-            if removed[old_entry] <= 0 or old_entry.surface != "Core UI in " + old_entry.path:
+            if removed[old_entry] <= 0 or old_entry.managed or old_entry.surface != "Core UI in " + old_entry.path:
                 continue
             sig = (helper, old_entry.identity, old_entry.guarded, old_entry.target, old_entry.condition)
             removed_by_sig.setdefault(sig, []).append((old_entry, helper))
@@ -1059,6 +1059,7 @@ def page_entries(files, parse, owners, catalog, read=None, previous=None, *,
             helper = item.get("helper")
             moved_helper = None
             if (helper and not helper.get("ui") and not target and not registered
+                    and path not in managed_web
                     and kind.startswith("item ") and not item["id"].startswith("role=")
                     and owner == path and surface == "Core UI in " + path):
                 moved_helper = (owners.internal(path), helper["name"], helper["digest"])

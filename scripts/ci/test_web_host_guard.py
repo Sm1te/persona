@@ -89,10 +89,13 @@ class CounterTests(unittest.TestCase):
         other_tier = guard.Entry(f"Core UI in {dst}", "item out part", True, dst, 8,
                                  condition='part!==".."||!abs', moved_helper=(True, "normalizePath", "digest-a"))
         self.assertEqual(len(guard.violations([old], [other_tier])), 1)
-        # Moving into a managed host file does not match.
+        # Moving into or out of a managed host file does not match.
         managed_dst = guard.Entry(f"Core UI in {dst}", "item out part", True, dst, 8,
                                   condition='part!==".."||!abs', moved_helper=key, managed=True)
         self.assertEqual(len(guard.violations([old], [managed_dst])), 1)
+        managed_src = guard.Entry(f"Core UI in {src}", "item out part", True, src, 228,
+                                  condition='part!==".."||!abs', moved_helper=key, managed=True)
+        self.assertEqual(len(guard.violations([managed_src], [moved])), 1)
         # Registered surfaces are never cross-file matched as moved helpers.
         reg_old = guard.Entry("page-toolbar", "item out part", True, src, 10, moved_helper=key)
         reg_new = guard.Entry("workspace-toolbar", "item out part", True, dst, 10, moved_helper=key)
@@ -2370,9 +2373,10 @@ export function TypeSelect({ types, value, onChange }) {
         internal_src = "web/src/modules/mail/path-helper.ts"
         self.assertTrue(self.page_diff({internal_src: fn}, {internal_src: "", dst: fn}))
 
-        # 7. Moving a helper into a managed/registered host file fails.
-        managed_dst = "web/src/views/session/FilesPanel.tsx"
-        self.assertTrue(self.page_diff(before, {src: "", managed_dst: fn}))
+        # 7. Moving a helper into or out of a managed/registered host file fails.
+        managed_host = "web/src/views/session/FilesPanel.tsx"
+        self.assertTrue(self.page_diff(before, {src: "", managed_host: fn}))
+        self.assertTrue(self.page_diff({managed_host: fn}, {managed_host: "", dst: fn}))
 
     def test_moved_menu_link_with_computed_destination_still_flagged(self):
         src = "web/src/views/rare-menu.ts"
@@ -2469,6 +2473,24 @@ export function TypeSelect({ types, value, onChange }) {
                 'export function buildLinks(x: string, ok: boolean) {\n'
                 '  const out = [];\n'
                 '  const item = { id: "docs", ["href"]: `/docs/${x}` };\n'
+                '  if (ok) out.push(item);\n'
+                '  return out;\n'
+                '}\n',
+            ),
+            (
+                "url-only-item",
+                'export function buildLinks(x: string, ok: boolean) {\n'
+                '  const menus = [];\n'
+                '  const item = { url: buildUrl(x) };\n'
+                '  if (ok) menus.push(item);\n'
+                '  return menus;\n'
+                '}\n',
+            ),
+            (
+                "computed-key-url-only-item",
+                'export function buildLinks(x: string, ok: boolean) {\n'
+                '  const out = [];\n'
+                '  const item = { ["url"]: buildUrl(x) };\n'
                 '  if (ok) out.push(item);\n'
                 '  return out;\n'
                 '}\n',

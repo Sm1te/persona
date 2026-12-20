@@ -790,12 +790,12 @@ function discover(source, imports, line, offers, config, facts = {}) {
           }
           if (obj.click || obj.onClick || obj.onSelect || obj.onPress || obj.onToggle || obj.onChange || obj.onAction ||
               obj.action || obj.run || obj.command || obj.execute || obj.handler ||
-              obj.href || obj.to || obj.submenu ||
+              obj.href || obj.to || obj.url || obj.submenu ||
               obj["data-ui-placement"] || obj.placementId ||
               obj.chatSlots || obj.shellSlots || obj.newAgentSlots || obj.tasksSlots || obj.settingsRows ||
               obj.role && uiObjectRole.test(ref(obj.role)) ||
-              (obj.label || obj.title) && (obj.url || obj.path || obj.route || obj.icon || obj.shortcut || obj.role || obj.items) ||
-              (obj.id || obj.key || obj.value) && (obj.url || obj.items) ||
+              (obj.label || obj.title) && (obj.path || obj.route || obj.icon || obj.shortcut || obj.role || obj.items) ||
+              (obj.id || obj.key || obj.value) && obj.items ||
               obj.id && (obj.clients || obj.hosts || obj.surfaces || obj.positions || obj.platforms || obj.formFactors) ||
               lists.test(collection(n)) && (obj.key || obj.id || obj.value || obj.label || obj.title)) {
             hasUI = true;
