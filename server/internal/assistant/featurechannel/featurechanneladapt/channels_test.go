@@ -34,11 +34,12 @@ func TestChannelsListsTheFeaturesTheManagerDecides(t *testing.T) {
 		first.Source != "channel" {
 		t.Fatalf("first feature %+v, want sidebar_keep_place, beta, off by the channel", first)
 	}
-	if webgl := decision(t, view, "terminal_webgl"); !webgl.Effective || webgl.Stage != "stable" {
-		t.Fatalf("terminal_webgl %+v, want a stable feature that stable turns on", webgl)
-	}
 	for _, d := range view.Features {
-		if slices.Contains([]string{"tasks_kernel", "memory_dreaming", "sota_tool_surface", "attention_decay"}, d.Feature) {
+		if d.Stage == "stable" && !d.Effective {
+			t.Errorf("%s %+v, want a stable feature that stable turns on", d.Feature, d)
+		}
+		// removed features (terminal_webgl graduated, todo_detail_layout withdrawn, #36568) are not listed
+		if slices.Contains([]string{"tasks_kernel", "terminal_webgl", "todo_detail_layout", "memory_dreaming", "sota_tool_surface", "attention_decay"}, d.Feature) {
 			t.Errorf("Channels lists %s", d.Feature)
 		}
 	}
@@ -114,5 +115,30 @@ func TestHealthFeaturesNeedTheModule(t *testing.T) {
 	if !FromSettings(featurechannel.ChannelStable(), labs, r, featurechannel.ModuleHealth()).On(featurechannel.FeatureHealthMainChat()) ||
 		FromSettings(featurechannel.ChannelStable(), labs, r).On(featurechannel.FeatureHealthMainChat()) {
 		t.Error("health_main_chat does not follow the module")
+	}
+}
+
+// Each listed feature says what turning it on costs: "model" exactly for the features the registry says make model
+// calls, "none" for the rest, on every channel.
+func TestChannelsSaysWhichFeaturesMakeModelCalls(t *testing.T) {
+	view := Channels(assistantwire.UILabs{}, Record{}, true)
+	if d := decision(t, view, "timeline_highlights"); d.Cost != "model" {
+		t.Errorf("timeline_highlights costs %q, want model", d.Cost)
+	}
+	if d := decision(t, view, "review_report"); d.Cost != "none" {
+		t.Errorf("review_report costs %q, want none", d.Cost)
+	}
+	r := Record{}
+	for _, channel := range []string{"stable", "beta", "dev"} {
+		r.FeatureChannel = channel
+		for _, d := range Channels(assistantwire.UILabs{}, r, true).Features {
+			want := "none"
+			if slices.ContainsFunc(modelCallers(), func(f featurechannel.Feature) bool { return f.Wire() == d.Feature }) {
+				want = "model"
+			}
+			if d.Cost != want {
+				t.Errorf("on %s, %s costs %q, want %q", channel, d.Feature, d.Cost, want)
+			}
+		}
 	}
 }

@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -144,6 +145,7 @@ func WaitInbox(s *Service) {
 // (a connector's thing its rules leave to the model) keeps what it shows until a pass gets an answer. It returns the
 // change, settled (inbox_rollback.go); nil when the item was left as it was.
 func (s *Service) triage(ctx context.Context, it *InboxItem, onlyLast ...string) *inboxWrite {
+	started := time.Now()
 	last, v := s.askTriage(ctx, it, 90*time.Second, onlyLast...)
 	if ctx.Err() != nil || v.state == triageExcluded || (len(onlyLast) > 0 && last != onlyLast[0]) {
 		return nil
@@ -221,6 +223,7 @@ func (s *Service) triage(ctx context.Context, it *InboxItem, onlyLast ...string)
 	} else {
 		it.TriagedAt = last
 	}
+	it.timing.Triaged(last, started)
 	b.noteTriaged(it)
 	// Triage can settle an item read elsewhere while it was still untriaged (not one filed while the model thought).
 	if it.Read && it.Tier != TierAction && it.open() && currentSuggestion(it) == nil {
@@ -334,16 +337,8 @@ func (s *Service) triageModelIn(ctx context.Context, input, rules string, timeou
 // noise; a connector's item has the tier its rules gave, else noise; a plugin's connector's none ("": only the model
 // sorts it, inbox_admit.go), nor one's whose source is not known yet to be built in (the manager just started).
 func (b *inboxBook) ruleTier(it *InboxItem) string {
-	connRule, docNotice, momentNotice := "", "", ""
-	if it.Connector != nil {
-		connRule = it.Connector.RuleTier
-	}
-	if it.Doc != nil {
-		docNotice = it.Doc.Notice
-	}
-	if it.Moment != nil {
-		momentNotice = it.Moment.Notice
-	}
+	connRule := cmp.Or(it.Connector, &InboxConnector{}).RuleTier
+	docNotice, momentNotice := cmp.Or(it.Doc, &InboxDoc{}).Notice, cmp.Or(it.Moment, &InboxMoment{}).Notice
 	return inboxcontext.RuleTier(it.Connector != nil, connRule, b.fromExtension(it.Source), b.builtinSource(it.Source),
 		it.Kind, it.Lark != nil && it.Lark.AtMe, docNotice, momentNotice, it.Mail != nil && it.Mail.Direct)
 }
@@ -398,6 +393,8 @@ type onDemandDraftAuthorization struct {
 	compose        *outboundcomposeadapt.FrozenPublishResult
 	composeApplied bool
 	composeMode    outboundcompose.Mode
+	draftSeq       int64
+	draftSeqKnown  bool
 }
 
 // draftReply writes a reply to an inbox item in the user's voice (optionally following their instruction).
@@ -436,6 +433,7 @@ func (s *Service) draftReplyVersionMode(ctx context.Context, id, instruction str
 	if !allowed {
 		return "", errCannotReply
 	}
+	preDraftSeq, preDraftSeqErr := s.approvalDurable().CurrentGlobalSeq(ctx)
 	b.mu.Lock()
 	it, ok = b.items[id]
 	var item prompts.InboxItem
@@ -462,6 +460,7 @@ func (s *Service) draftReplyVersionMode(ctx context.Context, id, instruction str
 			}
 		}
 		authorization.before = itemState(it)
+		authorization.draftSeq, authorization.draftSeqKnown = preDraftSeq, preDraftSeqErr == nil
 		authorization.composeMode = composeMode
 		authorization.policy = cloneReplyPolicyForSend(policyCfg)
 		authorization.policyState, _ = json.Marshal(policyCfg)
@@ -750,7 +749,8 @@ func (s *Service) finishOnDemandDraft(ctx context.Context, id, text string, auth
 	g := &InboxSuggestion{Version: nextSeq + 1, Kind: SuggestReply, Text: text, Note: composeNote, At: now,
 		SourceOf: suggestionReplyTarget(it), MailTarget: mailTarget(*it), OnDemand: publishedBy == "",
 		PublishedByExtension: publishedBy, PublishedByExtensionName: publishedByName,
-		ReplyPublicationPending: true, LintReport: wireLint, TelemetryLintReport: rawLint, ComposeAnnotated: composeAnnotated, ToneCard: authorization.card}
+		ReplyPublicationPending: true, LintReport: wireLint, TelemetryLintReport: rawLint, ComposeAnnotated: composeAnnotated, ToneCard: authorization.card,
+		DraftSeq: authorization.draftSeq, DraftSeqKnown: authorization.draftSeqKnown}
 	if it.Agent != nil {
 		g.Owner = &SessionRef{MachineID: it.Agent.MachineID, SessionID: it.Agent.SessionID}
 	}
@@ -1393,7 +1393,8 @@ func (s *Service) replyMail(ctx context.Context, r inboxReplyReq) (bool, error) 
 	var sent assistantwire.InboxSent
 	err := s.deliverInboxReply(ctx, r, func(ctx context.Context) error {
 		err := s.appCall(ctx, AppInbox, inboxReplyMail, map[string]any{"account_id": m.AccountID, "uid": m.UIDs[len(m.UIDs)-1],
-			"mailbox": m.Mailbox, "text": r.text, "send_id": r.sendID, "draft": inboxDraftSent(ctx)}, &sent)
+			"mailbox": m.Mailbox, "text": r.text, "send_id": r.sendID, "draft": inboxDraftSent(ctx),
+			"outbound_event_id": outboundvoice.NewOutboundEventID(), "inbox_item_id": r.id}, &sent)
 		noteOutboundReadback(ctx, sent.Already)
 		return err
 	})

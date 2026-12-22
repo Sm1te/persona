@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"runtime/debug"
 	"slices"
@@ -99,6 +100,35 @@ func TestScrubOneTimeCodes(t *testing.T) {
 		"admin: setup code AB12-CD34 (10 minutes)": "admin: setup code <redacted> (10 minutes)",
 		"pairing code: 7QX4-9KMP sent":             "pairing code: <redacted> sent",
 		"a new setup code was printed":             "a new setup code was printed",
+	} {
+		if got := sc.Text(in); got != want {
+			t.Errorf("Text(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// A host written without a scheme goes where it can only be a host: before a port, after an HTTP method and in a
+// resolver's error. A source file's position, a module path and a dotted name are no host.
+func TestScrubBareHosts(t *testing.T) {
+	sc := NewScrubber()
+	for in, want := range map[string]string{
+		"plugin gw: GET gw.example.org:443/api/v1/code?user=7 failed after 30s: Bad Gateway": "plugin gw: GET <host>:443/api/v1/code failed after 30s: Bad Gateway",
+		"dial tcp api.example.com:443: i/o timeout":                                          "dial tcp <host>:443: i/o timeout",
+		"proxy files.example.net:8080 refused":                                               "proxy <host>:8080 refused",
+		"GET files.example.net/a/b#top -> 404":                                               "GET <host>/a/b -> 404",
+		"POST api.example.com failed":                                                        "POST <host> failed",
+		"dial tcp: lookup api.example.com: no such host":                                     "dial tcp: lookup <host>: no such host",
+		"mail me@example.com:22 bounced":                                                     "mail <email>:22 bounced",
+		"https://a.example.com:8443/x?y=1":                                                   "https://<host>/x",
+		// no host
+		"main.go:42: boom":                                     "main.go:42: boom",
+		"server/internal/hub/hub.go:123 +0x1f":                 "server/internal/hub/hub.go:123 +0x1f",
+		"at app.js:10:5 and View.swift:12":                     "at app.js:10:5 and View.swift:12",
+		"github.com/nwverse/persona/server/internal/x.(*T).Do": "github.com/nwverse/persona/server/internal/x.(*T).Do",
+		"rpc call method=launchers.models result=deadline":     "rpc call method=launchers.models result=deadline",
+		"json.Unmarshal: unexpected end at 12:30:45":           "json.Unmarshal: unexpected end at 12:30:45",
+		"[a1b2c3d4] GET /api/v1/channels -> 502 (10ms)":        "[a1b2c3d4] GET /api/v1/channels -> 502 (10ms)",
+		"localhost:5180 is up":                                 "localhost:5180 is up",
 	} {
 		if got := sc.Text(in); got != want {
 			t.Errorf("Text(%q) = %q, want %q", in, got, want)
@@ -206,6 +236,60 @@ func TestScrubReportLimits(t *testing.T) {
 	}
 }
 
+// The generic device names an iPhone or an iPad is given ("iPhone", "iPad") are no names to hide; a real one still is.
+func TestScrubGenericDeviceNames(t *testing.T) {
+	s := NewScrubber("iPhone", " IPAD ", "studio", "Alices-iPhone")
+	for in, want := range map[string]string{
+		"on iPhone and iPad":      "on iPhone and iPad",
+		"on studio, studio.lan":   "on <machine>, <machine>.lan",
+		"from Alices-iPhone":      "from <machine>",
+		"iPhone19,7 on iPhone OS": "iPhone19,7 on iPhone OS",
+	} {
+		if got := s.Text(in); got != want {
+			t.Errorf("%q: %q, want %q", in, got, want)
+		}
+	}
+}
+
+// A short machine name is not looked for inside what scrubbing already put in: a computer called "Mac" left
+// "<<machine>hine>" where another name had been, one called "red" took "<redacted>" apart.
+func TestScrubNamesLeavePlaceholdersWhole(t *testing.T) {
+	s := NewScrubber("Mac", "studio", "red", "host", "mail")
+	for in, want := range map[string]string{
+		"on Mac and studio":             "on <machine> and <machine>",
+		"studio.lan, Studio, MAC":       "<machine>.lan, <machine>, <machine>",
+		"token=abc123 on red":           "token=<redacted> on <machine>",
+		"https://example.com/x on host": "https://<host>/x on <machine>",
+		"me@example.com by mail":        "<email> by <machine>",
+		"192.0.2.1 then Mac":            "<ip> then <machine>",
+	} {
+		if got := s.Text(in); got != want {
+			t.Errorf("%q: %q, want %q", in, got, want)
+		}
+	}
+}
+
+// A device model that is a hardware model identifier stays whole even when a machine's name is part of it (a computer
+// called "Mac"); any other model is scrubbed as text.
+func TestScrubDeviceModel(t *testing.T) {
+	s := NewScrubber("Mac", "studio")
+	for in, want := range map[string]string{
+		"Mac15,3":                "Mac15,3",
+		"iPhone19,7":             "iPhone19,7",
+		"RealityDevice14,1":      "RealityDevice14,1",
+		"Pixel 9":                "Pixel 9",
+		"Mac mini":               "<machine> mini",
+		"studio 2":               "<machine> 2",
+		"Mac15,3 me@example.com": "<machine>15,3 <email>",
+	} {
+		r := wire.ErrorReport{DeviceModel: in}
+		s.Report(&r)
+		if r.DeviceModel != want {
+			t.Errorf("%q: %q, want %q", in, r.DeviceModel, want)
+		}
+	}
+}
+
 func TestScrubCrumbLevelAndTime(t *testing.T) {
 	r := wire.ErrorReport{Breadcrumbs: []wire.ErrorBreadcrumb{
 		{Category: "nav", Level: "/home/alice", Time: "token=abcdefghijk me@example.com"},
@@ -305,6 +389,12 @@ func TestFingerprintFoldsIDsDurationsAndRoutes(t *testing.T) {
 		{"rpc call method=launchers.models result=deadline took=3s via=local", "rpc call method=launchers.models result=deadline took=3.001s via=ssh"},
 		{"kb: archive lane: 1m32s, 4 model call(s), 2 failed", "kb: archive lane: 23s, 1 model call(s), 1 failed"},
 		{"upstream slow: 1h2m3.5s", "upstream slow: 450ms"},
+		// the call log's unlogged count and, on a slow call, its connection's figures in whatever unit
+		{"rpc call method=git.review result=error took=8ms via=ssh code=not_git", "rpc call method=git.review result=error took=9ms via=ssh code=not_git repeats_not_logged=4"},
+		{"rpc call method=session.items result=offline took=0s via=ssh", "rpc call method=session.items result=offline took=0s via=ssh offline_not_logged=2"},
+		{"rpc call method=launchers.models result=deadline took=3.001s via=ssh lanes=on queued=0/0/0 bytes=0B/0B/0B maxwait=0s/0s/0s sent=12/0/3 window=90KiB inflight=0B rtt=41ms queued=0s",
+			"rpc call method=launchers.models result=deadline took=3.002s via=local lanes=on queued=1/0/0 bytes=8192B/0B/0B maxwait=2ms/0s/0s sent=7/1/0 window=8192B inflight=512B rtt=1ms queued=3ms resume=on kept=1KiB resent=2"},
+		{"rpc call method=launchers.models result=deadline took=3.001s via=ssh lanes=off err=\"<redacted>\"", "rpc call method=launchers.models result=deadline took=3.001s via=ssh err=\"<redacted>\""},
 	} {
 		if fp(same[0]) != fp(same[1]) {
 			t.Errorf("one problem, two fingerprints:\n%q\n%q", same[0], same[1])
@@ -313,9 +403,45 @@ func TestFingerprintFoldsIDsDurationsAndRoutes(t *testing.T) {
 	for _, apart := range [][2]string{
 		{"[17387d82] GET /api/v1/channels -> 502 (12ms)", "[17387d82] GET /api/v1/todos -> 502 (12ms)"},
 		{"rpc call method=launchers.models result=deadline took=3s via=local", "rpc call method=launchers.models result=error took=3s via=local"},
+		// what stays: the method, the code, whether the call went out, and the error after the connection's figures
+		{"rpc call method=git.review result=error took=8ms code=not_git repeats_not_logged=4", "rpc call method=git.review result=error took=8ms code=not_found repeats_not_logged=4"},
+		{"rpc call method=session.send result=error took=5s sent=false code=agy_pool_full", "rpc call method=session.send result=error took=5s sent=true code=agy_pool_full"},
+		{"rpc call method=session.send result=deadline took=5s lanes=on rtt=41ms err=\"a\"", "rpc call method=session.send result=deadline took=5s lanes=on rtt=41ms err=\"b\""},
 	} {
 		if fp(apart[0]) == fp(apart[1]) {
 			t.Errorf("two problems, one fingerprint:\n%q\n%q", apart[0], apart[1])
+		}
+	}
+}
+
+// A request log line's id and duration leave the message for the tags, so two times of one problem read the same to a
+// backend that groups by the message (Luxray); the rest of the line, and any other line, stays as it was.
+func TestLineTagsWhatVaries(t *testing.T) {
+	b := Build{Source: "hub", Release: "r1"}
+	one := b.Line(`[slot b] 2026/12/21 09:06:41 [e66e2838] POST /api/v1/telemetry/envelope -> 502 (10.004s) client="web/1" trace_id=0af7`)
+	two := b.Line(`[slot b] 2026/12/21 09:06:53 [574641c9] POST /api/v1/telemetry/envelope -> 502 (10.002s) client="web/1" trace_id=0af7`)
+	if one.Message != `POST /api/v1/telemetry/envelope -> 502 client="web/1" trace_id=0af7` || one.Message != two.Message {
+		t.Fatalf("messages:\n%q\n%q", one.Message, two.Message)
+	}
+	if one.Tags["request_id"] != "e66e2838" || one.Tags["duration"] != "10.004s" || two.Tags["request_id"] != "574641c9" || len(one.Tags) != 2 {
+		t.Fatalf("tags: %v %v", one.Tags, two.Tags)
+	}
+	if Fingerprint(&one) != Fingerprint(&two) {
+		t.Fatal("one problem, two fingerprints")
+	}
+	for _, tc := range []struct {
+		line, message string
+		tags          map[string]string
+	}{
+		// a duration in parentheses varies in any line; a component's prefix stays
+		{"assistant: 2026/12/21 04:01:08 todo list cache lookup took (3s)", "assistant: todo list cache lookup took", map[string]string{"duration": "3s"}},
+		{"2026/12/21 04:07:12 rpc call method=launchers.models result=deadline took=3s via=local", "rpc call method=launchers.models result=deadline took=3s via=local", nil},
+		// a bracket that is no request id stays
+		{"[slot a] 2026/12/21 04:07:12 [not-an-id] GET /x -> 500", "[not-an-id] GET /x -> 500", nil},
+	} {
+		r := b.Line(tc.line)
+		if r.Message != tc.message || !maps.Equal(r.Tags, tc.tags) {
+			t.Errorf("%q: %q %v, want %q %v", tc.line, r.Message, r.Tags, tc.message, tc.tags)
 		}
 	}
 }
@@ -611,16 +737,16 @@ func TestTee(t *testing.T) {
 		Sink: func(r wire.ErrorReport) { mu.Lock(); got = append(got, r); mu.Unlock() }}
 	_, _ = tee.Write([]byte("2026/11/06 09:00:00 inbox: round failed: x\n"))
 	on = true
-	_, _ = tee.Write([]byte("2026/11/06 09:00:00 all good\n2026/11/06 09:00:01 [abc] GET /api/v1/x -> 502 (3ms)\n"))
+	_, _ = tee.Write([]byte("2026/11/06 09:00:00 all good\n2026/11/06 09:00:01 [17387d82] GET /api/v1/x -> 502 (3ms)\n"))
 	_, _ = tee.Write([]byte("2026/11/06 09:00:02 mail: sync error: "))
 	_, _ = tee.Write([]byte("refused\n"))
 	_, _ = tee.Write([]byte(Reported + " handler GET /x: panic\nstack error\n"))
 	if !strings.Contains(buf.String(), "all good") || !strings.Contains(buf.String(), "round failed") {
 		t.Fatal("every line goes on")
 	}
-	if len(got) != 2 || got[0].Message != "[abc] GET /api/v1/x -> 502 (3ms)" || got[1].Message != "mail: sync error: refused" ||
-		got[0].Kind != "log" || got[0].Release != "v1" {
-		t.Fatalf("only error lines while on, whole, without the time; a reported write skipped: %+v", got)
+	if len(got) != 2 || got[0].Message != "GET /api/v1/x -> 502" || got[1].Message != "mail: sync error: refused" ||
+		got[0].Tags["request_id"] != "17387d82" || got[0].Tags["duration"] != "3ms" || got[0].Kind != "log" || got[0].Release != "v1" {
+		t.Fatalf("only error lines while on, without the time, the request's id and duration in tags; a reported write skipped: %+v", got)
 	}
 }
 
@@ -845,5 +971,106 @@ func TestStderrFollowsOsStderr(t *testing.T) {
 	got, _ := io.ReadAll(r)
 	if string(got) != "node: hello\n" {
 		t.Errorf("os.Stderr got %q", got)
+	}
+}
+
+func TestScrubIPv6EmbeddedIPv4AndLeadingDoubleColon(t *testing.T) {
+	s := NewScrubber()
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "nat64_bracketed_with_port",
+			in:   "dial tcp [64:ff9b::198.51.100.20]:443: i/o timeout",
+			want: "dial tcp <ip>:443: i/o timeout",
+		},
+		{
+			name: "nat64_unbracketed",
+			in:   "dial tcp 64:ff9b::198.51.100.20: i/o timeout",
+			want: "dial tcp <ip>: i/o timeout",
+		},
+		{
+			name: "compressed_ipv4_embedded_bracketed",
+			in:   "connect [2001:db8::192.0.2.5]:8443 failed",
+			want: "connect <ip>:8443 failed",
+		},
+		{
+			name: "full_six_group_ipv4_embedded",
+			in:   "peer 2001:db8:0:0:0:ffff:198.51.100.20 refused",
+			want: "peer <ip> refused",
+		},
+		{
+			name: "ipv4_translated_leading_double_colon",
+			in:   "dial [::ffff:0:198.51.100.20]:443 failed",
+			want: "dial <ip>:443 failed",
+		},
+		{
+			name: "ipv4_compatible_leading_double_colon",
+			in:   "peer ::198.51.100.20 refused",
+			want: "peer <ip> refused",
+		},
+		{
+			name: "ipv4_embedded_leading_double_colon_after_word_chars",
+			in:   "host::ffff:1.2.3.4 x::ffff:0:1.2.3.4 x::198.51.100.20",
+			want: "host<ip> x<ip> x<ip>",
+		},
+		{
+			name: "leading_double_colon_bracketed_with_port",
+			in:   "dial tcp [::2001:db8:1]:443: connection refused",
+			want: "dial tcp <ip>:443: connection refused",
+		},
+		{
+			name: "leading_double_colon_unbracketed",
+			in:   "peer ::2001:db8:1 refused",
+			want: "peer <ip> refused",
+		},
+		{
+			name: "unspecified_bracketed_with_port",
+			in:   "listen tcp [::]:5180: address already in use",
+			want: "listen tcp <ip>:5180: address already in use",
+		},
+		{
+			name: "loopback_unbracketed",
+			in:   "dial tcp ::1: connection refused and peer=::1 failed",
+			want: "dial tcp <ip>: connection refused and peer=<ip> failed",
+		},
+		{
+			name: "cpp_and_rust_scopes_untouched",
+			in:   "std::bad_alloc in foo::dead:beef and foo::1 via ::std::io ::cafe at 12:30:45",
+			want: "std::bad_alloc in foo::dead:beef and foo::1 via ::std::io ::cafe at 12:30:45",
+		},
+		{
+			name: "surrounding_brackets_preserved",
+			in:   "[note 2001:db8::1]",
+			want: "[note <ip>]",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := s.Text(tc.in); got != tc.want {
+				t.Errorf("Text(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestScrubHostnameFirstLabelGenericAndRuneMinimum(t *testing.T) {
+	s := NewScrubber("iPhone.local", "iPad.lan", "\u2603.local", "åä.local", "åäö.local")
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"crash on iPhone and iPad", "crash on iPhone and iPad"},
+		{"peer iPhone.local and iPad.lan", "peer <machine> and <machine>"},
+		{"\u2603 and åä stayed", "\u2603 and åä stayed"},
+		{"host \u2603.local and åä.local", "host <machine> and <machine>"},
+		{"host åäö.local and åäö", "host <machine> and <machine>"},
+	}
+	for _, tc := range cases {
+		if got := s.Text(tc.in); got != tc.want {
+			t.Errorf("Text(%q) = %q, want %q", tc.in, got, tc.want)
+		}
 	}
 }

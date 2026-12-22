@@ -48,6 +48,19 @@ configuration, deployed clients, third-party integrations, private scripts and r
 For each required check, record an `evidence` entry with the matching `check` and an HTTPS `url` to the
 reviewed result. Reviewers verify the evidence itself. An empty scan alone cannot establish readiness.
 
+A provider can additionally declare `fallback_consumers`: selectors for the literal call points old clients
+keep using as a legacy-Hub fallback, each with `min_supported_hub_protocol` and an explicit `files` list of
+the reviewed repository files that contain that fallback call point. A fallback hit is subtracted from the
+blocking consumers only while the compiled Hub protocol lies inside the declared window
+(`min_supported_hub_protocol <= protocol`), and only when the same selector (`match` and `value`) matches at
+the same location inside one of the declared files; the inventory prints the protected locations separately.
+The scope is exact, not tree-wide: a new occurrence of the same route, key or symbol in an undeclared file
+still blocks removal, as does a different consumer selector matching the same line or file (including a
+different `config-key` in the same file). A declared `files` entry that does not exist or no longer matches
+the selector fails the ledger, so a typo cannot silently narrow the exemption. A window whose floor is ahead
+of the current protocol protects nothing. This is only a precise exemption for a reviewed fallback path, never
+a blanket `consumers` waiver.
+
 Once all conditions hold and no consumers remain, remove only the named providers in a reviewed change.
 Set `state` to `removed`, record the release in `removed_in` and keep the selectors to block reintroduction.
 The guard compares with the merge base and follows Git file renames under the same ID. Keep runtime
@@ -671,6 +684,13 @@ shell helpers could send the Chinese placeholder `默认` instead. Every client 
 empty model: the launcher's own default applies, its existing localized Default presentation is used, and no placeholder
 is sent as a model pick. Explicit model IDs are unchanged in both directions.
 
+### The main chat picker's held launcher list (#35317)
+
+After an ordinary `launchers.list` read times out, the hub asks the node again with `cache_only:true` for its last
+completed list, bounded to a tenth of the sync timeout. A node from before `cache_only` ignores the flag and runs a
+normal read, so the hub waits out that bound and falls back to its stored snapshot as before; the own-service window
+keeps its own share either way. Newer nodes answer with no shell wait. No client sees a field change.
+
 ### Managed channel bindings (#18185)
 
 A managed channel no longer binds runtimes: it declares `endpoints` (`{protocol, base_url?, api?}`) and a
@@ -1281,6 +1301,7 @@ default manager.
   capability.
 - Older client, new manager: the Labs fields still carry the stored choice, so on `beta` or `dev` an older client shows
   a feature nobody chose as off while the manager runs it. The view's per-feature booleans carry the effective value.
+- A manager from before `cost` sends no `cost` in `features`; clients read it as `none` and mark nothing.
 - An older manager that writes the settings back keeps `feature_channel`, `feature_seen_stage` and
   `feature_kept_previous`, as it keeps every field it does not know. It does not apply `feature_kept_previous`, so a
   manager downgraded past it decides those features by their channel until it is upgraded again.

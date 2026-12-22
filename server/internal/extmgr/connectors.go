@@ -102,7 +102,15 @@ const subscriptionKickWait = 10 * time.Second
 // callConnector runs a connector's tool for an agent or assistant conversation (by: none when the user acts in a
 // connector's thread); a write the gate leaves to the user is asked on the phone like mail_send, in that conversation.
 func (h *Manager) callConnector(ctx context.Context, by asker, name string, args json.RawMessage) proto.ToolResult {
+	if h.drQuarantined() {
+		return proto.TextResult("blocked: manager is in disaster-recovery quarantine safe mode ("+assistantwire.CodeDRQuarantined+")", true)
+	}
 	h.requestLarkCLIRecovery(ctx)
+	// Same-source /agent duplicate guard: refuse before PrepareCall so no phone
+	// approval card is opened and nothing is sent twice (#35082).
+	if res, blocked := h.sourceChatSendRefusal(ctx, by, name, args); blocked {
+		return res
+	}
 	if by.machine == "" || by.session == "" {
 		ctx = connector.WithoutOwnerCaller(ctx)
 		if cc, ok := connector.CallContextOf(ctx); ok && cc.ConversationID != "" {
@@ -146,7 +154,12 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 				defer cancel()
 				res, err := buswire.Call(check, assistantCaller(h.callAssistant), assistantwire.OutboundPrivacyMethod,
 					assistantwire.OutboundPrivacyParams{Text: content})
-				privacyReview = err != nil || !res.Clear
+				if err != nil {
+					h.logf("outbound privacy check unavailable for %s: %v", name, err)
+					privacyReview = false
+					return false
+				}
+				privacyReview = !res.Clear
 				return privacyReview
 			})
 		}

@@ -221,13 +221,6 @@ func (p pushPolicy) decisionGateHeldReason() string {
 	return ""
 }
 
-func (p pushPolicy) levelOr(level string) pushPolicy {
-	if p.level == "" {
-		p.level = level
-	}
-	return p
-}
-
 // levelFor derives the urgency of a manager notification that named no level itself, from its kind.
 func levelFor(kind, given string) string {
 	if given != "" {
@@ -418,7 +411,7 @@ func (p *Pusher) resolveEffectiveFromSnapshot(
 	}
 	baseCfg = resolvePushGrading(base, nil, "")
 	cfg = resolvePushGrading(base, layer, layerSource)
-	if ownerExplicit && (base == nil || !base.Enabled.set || base.Enabled.null) {
+	if ownerExplicit && (base == nil || !base.Enabled.Set || base.Enabled.Null) {
 		baseCfg.Enabled = ownerEnabled
 		baseCfg.By["enabled"] = "base"
 		cfg.Enabled = ownerEnabled

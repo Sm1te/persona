@@ -230,7 +230,9 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 	empty := emptyQuestion(turn.Question)
 	emptyBody := ""
 	if empty {
-		emptyBody = i18n.T(noticeLangFromQuestion(turn.Question, h.Lang(ctx)), "assistant-feishu.larkx_dm_empty_question_body")
+		// The empty trigger is often the fixed Chinese /agent or /ask sentence, so a script heuristic on the
+		// question would mislabel it as zh-Hans. This owner-visible placeholder follows the owner/bot locale.
+		emptyBody = i18n.T(h.Lang(ctx), "assistant-feishu.larkx_dm_empty_question_body")
 	}
 	var prompt string
 	var err error
@@ -292,7 +294,7 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 }
 
 func needsFreshRecord(rec *record, machine string, idleHours int, turn assistantwire.LarkxDMGuestTurn, fullSession bool) bool {
-	return rec == nil || rec.SessionID == "" || time.Since(rec.At) > time.Duration(idleHours)*time.Hour ||
+	return rec == nil || rec.SessionID == "" || rec.MachineID == "" || time.Since(rec.At) > time.Duration(idleHours)*time.Hour ||
 		(rec.MachineID != "" && machine != "" && rec.MachineID != machine) ||
 		turn.WorkspaceRevision != "" || rec.WorkspaceRevision != "" ||
 		turn.ReadOnlyTools != rec.ReadOnly || fullSession != rec.FullSession
@@ -300,21 +302,28 @@ func needsFreshRecord(rec *record, machine string, idleHours int, turn assistant
 
 // HasFullSession reports whether session is an active opt-in full Persona conversation for a private-DM visitor.
 func (s *Service) HasFullSession(ctx context.Context, session string) bool {
-	if session == "" || s.host == nil {
-		return false
+	full, _ := s.FullSession(ctx, session)
+	return full
+}
+
+// FullSession is HasFullSession, and the error when the book cannot be read: a caller keeping the owner's data from a
+// visitor takes the session for one then. Without a store there is no book, and no full session.
+func (s *Service) FullSession(ctx context.Context, session string) (bool, error) {
+	if session == "" || s.host == nil || s.host.Store() == nil {
+		return false, nil
 	}
 	b := s.larkxDMBook()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if err := b.load(ctx, s.host); err != nil {
-		return false
+		return false, err
 	}
 	for _, rec := range b.records {
 		if rec != nil && rec.FullSession && rec.SessionID == session {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 func (s *Service) supersedeDecision(ctx context.Context, decisionID, oldRequest string, turn assistantwire.LarkxDMGuestTurn, session string) {

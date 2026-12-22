@@ -28,9 +28,7 @@ export function sessionHasRenameTab(s: Pick<Session, "assistant" | "slot_id" | "
 export function sessionHasRenameTitle(s: Session | undefined): boolean {
   if (!s) return false;
   if (s.assistant) return true;
-  if (s.source_kind === "runtime") return s.capabilities?.rename === true;
-  const agent = agentId(sessionAgent(s).agent);
-  return agent === "claude" || agent === "codex";
+  return s.capabilities?.rename ?? (s.source_kind !== "runtime" && ["claude", "codex"].includes(agentId(sessionAgent(s).agent)));
 }
 
 /** Respect the node's rename capability when present and offer the action only if there's a name to edit. */
@@ -496,4 +494,12 @@ export function uuid(): string {
 /** Whether s is a UUID as the hub checks op ids. */
 export function isUUID(s: string): boolean {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s);
+}
+
+/**
+ * Drops template spaces between adjacent Chinese characters. Spaces around Latin product names remain;
+ * other scripts are left alone.
+ */
+export function tightCJK(text: string): string {
+  return text.replace(/(?<=\p{Script=Han}) (?=\p{Script=Han})/gu, "");
 }

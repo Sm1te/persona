@@ -1361,6 +1361,18 @@ data class Item(
     @SerialName("retired_segment") val retiredSegment: Boolean = false,
     /** Prior edited/rewound versions anchored at this user message (#18238); absent on unedited items and older hubs. */
     @SerialName("branch_group") val branchGroup: BranchGroup? = null,
+    /** Durable-copy completeness marker for an oversized/truncated history row (#36137); absent when complete. */
+    @SerialName("stored") val stored: StoredItem? = null,
+)
+
+/**
+ * Wire `proto.StoredItem`: [complete] is false when the persisted row is truncated, so its arguments cannot prove an
+ * internal verdict and the background fold boundary fails visible. The remaining source-locator fields are not needed
+ * by the client classifier and are ignored under the lenient wire JSON.
+ */
+@Serializable
+data class StoredItem(
+    @SerialName("complete") val complete: Boolean = true,
 )
 
 /** One selectable entry inside a [BranchGroup] version switcher (`‹ 1/2 ›`, #18238). */
@@ -1799,6 +1811,12 @@ data class Interaction(
     @SerialName("can_queue_answer") val canQueueAnswer: Boolean? = null,
     /** The delivery state of the answer to this terminal Codex question. See [AnswerDelivery] (#18270). */
     @SerialName("answer_delivery") val answerDelivery: String? = null,
+    /** When the manager accepted the queued answer (RFC 3339, #19397). */
+    @WireTime @SerialName("answer_queued_at") val answerQueuedAt: String? = null,
+    /** Structured reason why a queued answer is waiting before delivery (#19397). */
+    @SerialName("answer_wait_reason") val answerWaitReason: String? = null,
+    /** Whether the user may explicitly interrupt the turn to deliver the queued answer now (#19397). */
+    @SerialName("can_interrupt_answer") val canInterruptAnswer: Boolean? = null,
     /** Opt-in card rendering format (e.g. `"markdown"`); absent keeps literal text. */
     @SerialName("format") val format: String? = null,
     /** Explicit independent review card report markdown (`tool_name == "persona_session_review"`). */
@@ -1825,6 +1843,8 @@ data class Interaction(
     val isSessionReview: Boolean get() = kind == "question" && toolName == SESSION_REVIEW_TOOL
     val answerDeliveryState: AnswerDelivery? get() = AnswerDelivery.entries.firstOrNull { it.wire == answerDelivery }
     val answerLocked: Boolean get() = answerDeliveryState?.locksAnswer == true
+    val canInterruptQueuedAnswer: Boolean
+        get() = answerDeliveryState == AnswerDelivery.Queued && canInterruptAnswer == true
 
     val sessionKey: SessionKey get() = SessionKey(machineId, sessionId)
     /** Aggregate surfaces count the authoritative request; conversation views still show both cards. */

@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -77,7 +78,10 @@ data class AgentTreeSection(
  * Stays flat for single-repo workspaces; groups by Computer → Repo → Worktree when `>= 2` buckets exist.
  */
 object SpatialAgentsGrouping {
-    fun buildSections(tree: List<MachineAgentTree>): List<AgentTreeSection> = buildList {
+    fun buildSections(
+        tree: List<MachineAgentTree>,
+        actionableCountBySession: Map<SessionKey, Int> = emptyMap(),
+    ): List<AgentTreeSection> = buildList {
         tree.forEach { machine ->
             machine.repos.forEach { repo ->
                 repo.worktrees.forEach { wt ->
@@ -90,7 +94,9 @@ object SpatialAgentsGrouping {
                             repoLabel = repo.repoLabel,
                             worktreeLabel = wt.worktreeLabel,
                             sessions = wt.sessions,
-                            needsYouCount = wt.sessions.count { it.foldedState == AgentState.NeedsYou },
+                            needsYouCount = wt.sessions.count {
+                                it.foldedState == AgentState.NeedsYou || (actionableCountBySession[it.key] ?: 0) > 0
+                            },
                             workingCount = wt.sessions.count { it.foldedState == AgentState.Working },
                         ),
                     )
@@ -119,11 +125,17 @@ fun AgentsPane(
     onRestoreArchivedSession: (SessionKey) -> Unit = {},
 ) {
     val palette = LocalSpatialPalette.current
-    val sessions = remember(state.sessions, state.selectedMachineFilterId, state.agentFilter, state.agentLifecycle) {
+    val sessions = remember(
+        state.sessions,
+        state.pendingInteractions,
+        state.selectedMachineFilterId,
+        state.agentFilter,
+        state.agentLifecycle,
+    ) {
         state.filteredAgentSessions
     }
-    val machines = remember(state.machines) { state.machines.associateBy { it.id } }
-    val target = if (state.selectedMachineFilterId == null) state.machines.firstOrNull { it.online } else machines[state.selectedMachineFilterId]
+    val machines = state.machineById
+    val target = if (state.selectedMachineFilterId == null) state.firstOnlineMachine else machines[state.selectedMachineFilterId]
     val live = state.workspaceMode as? WorkspaceMode.Live
     val livePresentation = live?.connectionState?.spatialPresentation()
     var choosingLauncher by remember(live?.hubId, target?.id, live?.connectionState) { mutableStateOf(false) }
@@ -208,34 +220,11 @@ fun AgentsPane(
                                 else -> R.string.spacepro_no_sessions_yet
                             }
                             SessionMark(R.drawable.ic_lucide_messages_square)
-                            if (disconnected && livePresentation != null && livePresentation.isCompatibilityBlocked) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    StatusDot(
-                                        color = livePresentation.tone.dotColor(palette, PicoTheme.colorScheme),
-                                        size = 9.dp,
-                                    )
-                                    Text(
-                                        text = stringResource(message),
-                                        style = spatialSubtitleStyle(),
-                                        color = palette.cautionText,
-                                    )
-                                }
-                                livePresentation.guidanceRes?.let { guidanceRes ->
-                                    Box(
-                                        modifier = Modifier
-                                            .readingSurface(fill = palette.cautionContainer, radius = SpatialTokens.ControlRadius)
-                                            .padding(horizontal = 18.dp, vertical = 12.dp),
-                                    ) {
-                                        Text(
-                                            text = stringResource(guidanceRes),
-                                            style = spatialBodyStyle(),
-                                            color = PicoTheme.colorScheme.labelPrimary,
-                                        )
-                                    }
-                                }
+                            if (disconnected && livePresentation != null && livePresentation.showsRecoveryBanner) {
+                                SpatialConnectionWarningBanner(
+                                    presentation = livePresentation,
+                                    modifier = Modifier.widthIn(max = 640.dp),
+                                )
                             } else {
                                 Text(
                                     text = stringResource(message),
@@ -308,18 +297,22 @@ fun AgentsPane(
                 }
             }
         } else {
-            if (livePresentation?.isCompatibilityBlocked == true) {
+            if (livePresentation?.showsRecoveryBanner == true) {
                 SpatialConnectionWarningBanner(
                     presentation = livePresentation,
                 )
             }
-            val treeSections = remember(state.agentTree) { SpatialAgentsGrouping.buildSections(state.agentTree) }
+            val treeSections = remember(state.agentTree, state.actionableCountBySession) {
+                SpatialAgentsGrouping.buildSections(state.agentTree, state.actionableCountBySession)
+            }
             val grouped = remember(state.agentTree) { SpatialAgentsGrouping.shouldGroupByTree(state.agentTree) }
             var collapsedGroups by remember(live?.hubId, state.selectedMachineFilterId, state.agentFilter) {
                 mutableStateOf(emptySet<String>())
             }
             val showMachineName = state.selectedMachineFilterId == null && state.agentTree.size > 1
-            val waiting = sessions.count { it.foldedState == AgentState.NeedsYou }
+            val waiting = remember(sessions, state.actionableCountBySession) {
+                sessions.count(state::isSessionNeedsYou)
+            }
             val split = state.agentFilter == AgentQuickFilter.All && waiting in 1 until sessions.size
             LazyColumn(
                 modifier = Modifier.weight(1f).fillMaxWidth(),
@@ -350,8 +343,8 @@ fun AgentsPane(
                                 AgentSessionRow(
                                     session = session,
                                     machine = machine,
-                                    isPinned = state.agentLifecycle.isPinned(session),
-                                    isMuted = state.agentLifecycle.isMuted(session),
+                                    isPinned = state.isSessionPinned(session),
+                                    isMuted = state.isSessionMuted(session),
                                     onOpen = { onInspectSession(session.key) },
                                     onPopOut = { onPopOutSession(session.key) },
                                     onOpenRemoteScreen = machine?.takeIf { it.online && AgentToolbar.Row.remoteScreen }?.let { m -> { onOpenRemoteScreen(m) } },
@@ -362,7 +355,7 @@ fun AgentsPane(
                 } else {
                     itemsIndexed(sessions, key = { _, session -> session.key.path }) { index, session ->
                         if (split && (index == 0 || index == waiting)) {
-                            val label = if (session.foldedState == AgentState.NeedsYou) R.string.spacepro_filter_needs_you
+                            val label = if (state.isSessionNeedsYou(session)) R.string.spacepro_filter_needs_you
                                 else R.string.spacepro_more_sessions
                             Text(
                                 stringResource(label),
@@ -375,8 +368,8 @@ fun AgentsPane(
                         AgentSessionRow(
                             session = session,
                             machine = machine,
-                            isPinned = state.agentLifecycle.isPinned(session),
-                            isMuted = state.agentLifecycle.isMuted(session),
+                            isPinned = state.isSessionPinned(session),
+                            isMuted = state.isSessionMuted(session),
                             onOpen = { onInspectSession(session.key) },
                             onPopOut = { onPopOutSession(session.key) },
                             onOpenRemoteScreen = machine?.takeIf { it.online && AgentToolbar.Row.remoteScreen }?.let { m -> { onOpenRemoteScreen(m) } },

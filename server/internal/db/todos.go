@@ -1036,6 +1036,11 @@ func checkPlanTaskSettlementTx(ctx context.Context, tx pgx.Tx, planID string, in
 	var raw json.RawMessage
 	err := tx.QueryRow(ctx, `SELECT state, tasks->$2::integer FROM task_plans WHERE id = $1 FOR UPDATE`, planID, index).Scan(&state, &raw)
 	if errors.Is(err, pgx.ErrNoRows) {
+		// A missing plan supersedes only a keyed attempt (startAttemptSuperseded): an unkeyed start has no newer
+		// attempt that could settle its to-do, so its definite failure or its link must still land.
+		if attemptKey == "" {
+			return nil
+		}
 		return ErrStartAttemptSuperseded
 	}
 	if err != nil {
@@ -1663,6 +1668,9 @@ func (d *DB) autoLinkTodoAgent(ctx context.Context, todoID, machineID, sessionID
 			return alreadyLinked // Roll back any releases if an unexpected target appeared.
 		}
 		inserted = true
+		if err := checkDispatchLink(ctx, tx, todoID, machineID, sessionID); err != nil {
+			return err
+		}
 		return d.linkTodoRunTx(ctx, tx, todoID, startError, linkedAt, run, source == "assistant_start")
 	})
 	if errors.Is(err, alreadyLinked) {
@@ -1773,6 +1781,9 @@ func (d *DB) linkTodoAgentWithSource(ctx context.Context, todoID, machineID, ses
 			return err
 		}
 
+		if err := checkDispatchLink(ctx, tx, todoID, machineID, sessionID); err != nil {
+			return err
+		}
 		return d.linkTodoRunTx(ctx, tx, todoID, startError, linkedAt, expected, false)
 	})
 	if err != nil {

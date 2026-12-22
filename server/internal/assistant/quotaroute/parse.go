@@ -1,6 +1,7 @@
 package quotaroute
 
 import (
+	"bytes"
 	"encoding/json"
 	"math"
 	"strings"
@@ -33,10 +34,12 @@ var (
 )
 
 type rawDocument struct {
-	Schema     string            `json:"schema"`
-	SampledAt  *time.Time        `json:"sampled_at"`
-	TTLSeconds *float64          `json:"ttl_seconds"`
-	Pools      []json.RawMessage `json:"pools"`
+	Schema          string            `json:"schema"`
+	SampledAt       *time.Time        `json:"sampled_at"`
+	TTLSeconds      *float64          `json:"ttl_seconds"`
+	Pools           []json.RawMessage `json:"pools"`
+	Guardrails      []json.RawMessage `json:"guardrails"`
+	ModelGuardrails []json.RawMessage `json:"model_guardrails"`
 }
 
 type rawPool struct {
@@ -50,6 +53,7 @@ type rawPool struct {
 	MaxConcurrency *float64          `json:"max_concurrency"`
 	AccountBuckets []json.RawMessage `json:"account_buckets"`
 	RoutingScore   *float64          `json:"routing_score"`
+	Guardrail      json.RawMessage   `json:"guardrail"`
 }
 
 type rawAccountBucket struct {
@@ -61,6 +65,7 @@ type rawAccountBucket struct {
 	Windows       []json.RawMessage `json:"windows"`
 	ModelBuckets  []json.RawMessage `json:"model_buckets"`
 	RoutingScore  *float64          `json:"routing_score"`
+	Guardrail     json.RawMessage   `json:"guardrail"`
 }
 
 type rawModelBucket struct {
@@ -76,6 +81,36 @@ type rawWindow struct {
 	UsedPercent    *float64   `json:"used_percent"`
 	ResetsAt       *time.Time `json:"resets_at"`
 	ProtectPercent *float64   `json:"protect_percent"`
+}
+
+type rawGuardrail struct {
+	ID                  string            `json:"id"`
+	Provider            string            `json:"provider"`
+	Models              json.RawMessage   `json:"models"`
+	Mode                string            `json:"mode"`
+	Level               string            `json:"level"`
+	PausedWorkloads     []json.RawMessage `json:"paused_workloads"`
+	Warning             bool              `json:"warning"`
+	WindowMinutes       *float64          `json:"window_minutes"`
+	ObservedPercent     *float64          `json:"observed_percent"`
+	MaxObservedPercent  *float64          `json:"max_observed_percent"`
+	ThresholdPercent    *float64          `json:"threshold_percent"`
+	ActiveAccounts      *float64          `json:"active_accounts"`
+	SchedulableAccounts *float64          `json:"schedulable_accounts"`
+	ParkedAccounts      *float64          `json:"parked_accounts"`
+	ExcludedAccounts    *float64          `json:"excluded_accounts"`
+	UnobservedAccounts  *float64          `json:"unobserved_accounts"`
+	Incomplete          bool              `json:"incomplete"`
+	Reason              string            `json:"reason"`
+}
+
+type rawAccountGuardrail struct {
+	Schedulable     *bool    `json:"schedulable"`
+	Excluded        bool     `json:"excluded"`
+	Level           string   `json:"level"`
+	ObservedPercent *float64 `json:"observed_percent"`
+	Warning         bool     `json:"warning"`
+	Reason          string   `json:"reason"`
 }
 
 // Parse checks a quota document read at readAt. ok is false when raw is not a quota/1 document at all (absent, too
@@ -112,7 +147,25 @@ func Parse(raw []byte, readAt time.Time) (Snapshot, bool) {
 			snap.pools = append(snap.pools, p)
 		}
 	}
+	snap.guardrails = parseGuardrails(doc.Guardrails, false)
+	snap.modelGuardrails = parseGuardrails(doc.ModelGuardrails, true)
 	return snap, true
+}
+
+// Each document list has its own ID namespace and limit.
+func parseGuardrails(items []json.RawMessage, requireModels bool) []Guardrail {
+	var out []Guardrail
+	seen := map[string]bool{}
+	for _, item := range items {
+		if len(out) >= GuardrailsMost {
+			break
+		}
+		if g, ok := parseGuardrail(item, "", requireModels); ok && !seen[g.id] {
+			seen[g.id] = true
+			out = append(out, g)
+		}
+	}
+	return out
 }
 
 func parsePool(item json.RawMessage) (Pool, bool) {
@@ -161,6 +214,9 @@ func parsePool(item json.RawMessage) (Pool, bool) {
 			p.accountBuckets = append(p.accountBuckets, b)
 		}
 	}
+	if g, ok := parseGuardrail(in.Guardrail, in.Provider, false); ok {
+		p.guardrail, p.hasGuardrail = g, true
+	}
 	return p, true
 }
 
@@ -192,7 +248,156 @@ func parseAccountBucket(item json.RawMessage) (AccountBucket, bool) {
 			b.modelBuckets = append(b.modelBuckets, m)
 		}
 	}
+	if g, ok := parseAccountGuardrail(in.Guardrail); ok {
+		b.guardrail, b.hasGuardrail = g, true
+	}
 	return b, true
+}
+
+// Only an attached guardrail can omit its ID and inherit its pool's provider.
+func parseGuardrail(item json.RawMessage, inheritedProvider string, requireModels bool) (Guardrail, bool) {
+	item = bytes.TrimSpace(item)
+	if len(item) == 0 || item[0] != '{' {
+		return Guardrail{}, false
+	}
+	var in rawGuardrail
+	if json.Unmarshal(item, &in) != nil {
+		return Guardrail{}, false
+	}
+	attached := inheritedProvider != ""
+	if (!attached || in.ID != "") && !idPattern.MatchString(in.ID) {
+		return Guardrail{}, false
+	}
+	provider := in.Provider
+	if provider == "" {
+		provider = inheritedProvider
+	}
+	if !providerPattern.MatchString(provider) {
+		return Guardrail{}, false
+	}
+	if in.Mode != GuardrailModeSoftTiered && in.Mode != GuardrailModeHardPool {
+		return Guardrail{}, false
+	}
+	var models []string
+	if requireModels {
+		var items []json.RawMessage
+		if json.Unmarshal(in.Models, &items) != nil {
+			return Guardrail{}, false
+		}
+		models = names(items, PoolModelsMost)
+		// A malformed scope must never widen a document rule to the whole provider.
+		if len(models) == 0 {
+			return Guardrail{}, false
+		}
+	}
+	if !plainName(in.Reason, true) {
+		return Guardrail{}, false
+	}
+	observed, ok := percentField(in.ObservedPercent)
+	if !ok {
+		return Guardrail{}, false
+	}
+	maxObserved, ok := percentField(in.MaxObservedPercent)
+	if !ok {
+		return Guardrail{}, false
+	}
+	threshold, ok := percentField(in.ThresholdPercent)
+	if !ok {
+		return Guardrail{}, false
+	}
+	window, ok := guardrailWindow(in.WindowMinutes)
+	if !ok {
+		return Guardrail{}, false
+	}
+	active, ok := guardrailCount(in.ActiveAccounts)
+	if !ok {
+		return Guardrail{}, false
+	}
+	schedulable, ok := guardrailCount(in.SchedulableAccounts)
+	if !ok {
+		return Guardrail{}, false
+	}
+	parked, ok := guardrailCount(in.ParkedAccounts)
+	if !ok {
+		return Guardrail{}, false
+	}
+	excluded, ok := guardrailCount(in.ExcludedAccounts)
+	if !ok {
+		return Guardrail{}, false
+	}
+	unobserved, ok := guardrailCount(in.UnobservedAccounts)
+	if !ok {
+		return Guardrail{}, false
+	}
+	return Guardrail{
+		id: in.ID, provider: provider, attached: attached, models: models, mode: in.Mode, level: normalizeGuardrailLevel(in.Level),
+		paused: parsePausedWorkloads(in.PausedWorkloads), warning: in.Warning, window: window,
+		observed: observed, maxObserved: maxObserved, threshold: threshold,
+		active: active, schedulable: schedulable, parked: parked, excluded: excluded, unobserved: unobserved,
+		incomplete: in.Incomplete, reason: in.Reason,
+	}, true
+}
+
+func parseAccountGuardrail(item json.RawMessage) (AccountGuardrail, bool) {
+	item = bytes.TrimSpace(item)
+	if len(item) == 0 || item[0] != '{' {
+		return AccountGuardrail{}, false
+	}
+	var in rawAccountGuardrail
+	if json.Unmarshal(item, &in) != nil || !plainName(in.Reason, true) {
+		return AccountGuardrail{}, false
+	}
+	observed, ok := percentField(in.ObservedPercent)
+	if !ok {
+		return AccountGuardrail{}, false
+	}
+	a := AccountGuardrail{schedulable: true, excluded: in.Excluded, level: normalizeGuardrailLevel(in.Level),
+		observed: observed, warning: in.Warning, reason: in.Reason}
+	if in.Schedulable != nil {
+		a.schedulable = *in.Schedulable
+	}
+	return a, true
+}
+
+func parsePausedWorkloads(items []json.RawMessage) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, item := range items {
+		var workload string
+		if json.Unmarshal(item, &workload) != nil || seen[workload] {
+			continue
+		}
+		switch workload {
+		case WorkloadBackgroundRoutine, WorkloadSubagentBatch, WorkloadInteractiveMain:
+		default:
+			continue
+		}
+		seen[workload] = true
+		out = append(out, workload)
+	}
+	return out
+}
+
+func guardrailWindow(p *float64) (int, bool) {
+	if p == nil {
+		return 0, true
+	}
+	v := *p
+	if !finite(v) || v < 1 || v != math.Trunc(v) || v > 1<<31-1 {
+		return 0, false
+	}
+	return int(v), true
+}
+
+func guardrailCount(p *float64) (int, bool) {
+	if p == nil {
+		return 0, true
+	}
+	v := *p
+	if !finite(v) || v < 0 || v != math.Trunc(v) || v > 1<<31-1 {
+		return 0, false
+	}
+	return int(v), true
 }
 
 func parseModelBucket(item json.RawMessage) (ModelBucket, bool) {

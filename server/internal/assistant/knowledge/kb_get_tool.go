@@ -58,6 +58,9 @@ func RenderKBGetTool(
 		}
 		return "", fmt.Errorf("%s/%s: %w", kind, id, err)
 	}
+	if outward {
+		kb.FilterDetail(d, hideForGrant(e, nil))
+	}
 	var plan *recordingPlan
 	if kind == kb.KindRecording {
 		if outward {
@@ -136,7 +139,7 @@ func prepareRecordingPlan(
 	explicitRecent bool,
 ) (*recordingPlan, error) {
 	var rec kb.Recording
-	if err := json.Unmarshal(d.Meta, &rec); err != nil || rec.StartedAt.IsZero() {
+	if err := json.Unmarshal(d.Meta, &rec); err != nil || !rec.HasClock() {
 		if windowActive {
 			return nil, fmt.Errorf("recording start time is unavailable, so from/to cannot be applied")
 		}

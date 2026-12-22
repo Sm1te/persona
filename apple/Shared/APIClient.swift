@@ -8,6 +8,11 @@ nonisolated struct ServerConfig: Codable, Hashable, Sendable {
     /// Cloudflare Access"); nil: none.
     var access: HubAccess?
     var spkiPin: HubTLSPin?
+    var spkiPinNext: HubTLSPin?
+
+    var spkiPinSet: SPKIPinSet? {
+        spkiPin.map { SPKIPinSet(primary: $0.spki, next: spkiPinNext?.spki) }
+    }
 
     /// Parses `persona://pair?url=…&token=…`. Not a computer's `…://link?…`
     /// (`isComputerLink`, for Persona Link on that computer): its one-time code would pair this device in its place.
@@ -15,11 +20,20 @@ nonisolated struct ServerConfig: Codable, Hashable, Sendable {
         guard let comps = URLComponents(string: pairURL.trimmingCharacters(in: .whitespacesAndNewlines)),
               HubNaming.accepts(scheme: comps.scheme),
               comps.host?.lowercased() != "link",
-              let u = comps.queryItems?.first(where: { $0.name == "url" })?.value, let url = URL(string: u),
-              let token = comps.queryItems?.first(where: { $0.name == "token" })?.value, !token.isEmpty
+              let items = comps.queryItems,
+              let u = items.first(where: { $0.name == "url" })?.value, let url = URL(string: u),
+              let token = items.first(where: { $0.name == "token" })?.value, !token.isEmpty
         else { return nil }
         self.url = url
         self.token = token
+        let tlsPort = items.first(where: { $0.name == "tls" })?.value.flatMap(Int.init).flatMap { (1...65535).contains($0) ? $0 : nil }
+        let hasAltOrVia = items.contains(where: { $0.name == "alt" || $0.name == "via" })
+        if HubTLSPin.applies(to: url, tlsPort: tlsPort, fallbackWhenNoPort: !hasAltOrVia),
+           let pin = items.first(where: { $0.name == "fp" })?.value.flatMap(HubTLSPin.init) {
+            self.spkiPin = pin
+            let next = items.first(where: { $0.name == "fp_next" })?.value.flatMap(HubTLSPin.init)
+            self.spkiPinNext = (next == pin) ? nil : next
+        }
     }
 
     /// A `persona://pair` link, whether or not `init(pairURL:)` can read it: one cut short (no `url`
@@ -35,17 +49,22 @@ nonisolated struct ServerConfig: Codable, Hashable, Sendable {
         HubNaming.accepts(scheme: url.scheme) && url.host()?.lowercased() == "link"
     }
 
-    init(url: URL, token: String, access: HubAccess? = nil, spkiPin: HubTLSPin? = nil) {
+    init(url: URL, token: String, access: HubAccess? = nil, spkiPin: HubTLSPin? = nil, spkiPinNext: HubTLSPin? = nil) {
         self.url = url
         self.token = token
         self.access = access
         self.spkiPin = spkiPin
+        self.spkiPinNext = (spkiPin != nil && spkiPinNext != spkiPin) ? spkiPinNext : nil
     }
 
     /// An explicit tunnel replaces the TLS origin with its loopback transport.
+    func session(for url: URL?, otherwise fallback: URLSession) -> URLSession {
+        guard let pinSet = spkiPinSet, CloudflareAccess.sameOrigin(url, self.url) else { return fallback }
+        return HubPinSessionPool.session(for: self.url, pinSet: pinSet)
+    }
+
     func session(for request: URLRequest, otherwise fallback: URLSession) -> URLSession {
-        guard let spkiPin, CloudflareAccess.sameOrigin(request.url, url) else { return fallback }
-        return spkiPin.session
+        session(for: request.url, otherwise: fallback)
     }
 
     /// What every request to the hub carries: this device's credential, its client compatibility metadata
@@ -234,6 +253,14 @@ nonisolated struct APIClient: Sendable {
     var pairing = false
     private var sameOriginOnly: Bool { pairing || config.spkiPin != nil }
     private var redirects: HubRedirects { sameOriginOnly ? HubOriginRedirects.strict : .shared }
+
+    /// Opens a WebSocket task on the pinned TLS session when targeting the pinned hub origin, attaching strict
+    /// same-origin redirect handling when pinned.
+    func webSocketTask(with request: URLRequest) -> URLSessionWebSocketTask {
+        let task = config.session(for: request.url, otherwise: session).webSocketTask(with: request)
+        task.delegate = redirects
+        return task
+    }
     /// Answers every request in place of the network: unit tests' `FakeHub`. The demo config uses `local`.
     var transport: Transport?
     /// A live hub link's route attempt, when one is in progress. Standalone clients and the direct health probes
@@ -667,6 +694,48 @@ nonisolated struct APIClient: Sendable {
         return (status, data)
     }
 
+    /// POSTs a Sentry SDK envelope as it is (`application/x-sentry-envelope`, #35649, `SDKTelemetry`), with
+    /// `Content-Encoding: gzip` when `gzipped` (#38013), and returns the status and the headers the SDK reads
+    /// (`Retry-After`, `X-Sentry-Rate-Limits`), whatever the status. It carries no `traceparent`: sending a trace is not
+    /// part of one. The fake transport's answer is a 200, or its `APIError`'s status.
+    nonisolated(nonsending) func postEnvelope(_ path: String, body: Data, gzipped: Bool = false, timeout: TimeInterval = 30) async throws
+        -> (status: Int, headers: [String: String]) {
+        let routed = try await preparedForRequest()
+        return try await routed.sendEnvelope(path, body: body, gzipped: gzipped, timeout: timeout)
+    }
+
+    private func sendEnvelope(_ path: String, body: Data, gzipped: Bool, timeout: TimeInterval) async throws
+        -> (status: Int, headers: [String: String]) {
+        var headers = clientMetadata.headers.merging(routing(path, [:])) { _, manager in manager }
+        if gzipped { headers["Content-Encoding"] = "gzip" }
+        if let answer = transport ?? (config.isDemo ? Self.local : nil) {
+            do {
+                _ = try await answer(LocalRequest(method: "POST", path: path, query: [:], body: body, headers: headers, timeout: timeout))
+                return (200, [:])
+            } catch let error as APIError {
+                return (error.status, [:])
+            }
+        }
+        if config.isDemo { throw APIError(status: 503, message: String(localized: "Demo mode isn't available")) }
+        var req = URLRequest(url: url(path), timeoutInterval: timeout)
+        req.httpMethod = "POST"
+        config.authorize(&req)
+        clientMetadata.apply(to: &req)
+        req.setValue(nil, forHTTPHeaderField: RequestClientMetadata.traceparentHeader)
+        req.setValue(String(UUID().uuidString.prefix(8)).lowercased(), forHTTPHeaderField: "X-Client-Request-Id")
+        for (name, value) in headers { req.setValue(value, forHTTPHeaderField: name) }
+        req.setValue("application/x-sentry-envelope", forHTTPHeaderField: "Content-Type")
+        req.httpBody = body
+        let (data, resp) = try await config.session(for: req, otherwise: session).data(for: req, delegate: redirects)
+        try CloudflareAccessError.check(resp, body: data, access: config.access)
+        let http = resp as? HTTPURLResponse
+        var out: [String: String] = [:]
+        for name in ["Retry-After", "X-Sentry-Rate-Limits"] {
+            if let value = http?.value(forHTTPHeaderField: name) { out[name] = value }
+        }
+        return (http?.statusCode ?? 0, out)
+    }
+
     private nonisolated static func encodedErrorBody(_ error: APIError) -> Data {
         if let raw = error.rawBody, !raw.isEmpty { return raw }
         if let details = error.details, let encoded = try? JSON.encoder.encode(details) { return encoded }
@@ -870,21 +939,50 @@ nonisolated struct APIClient: Sendable {
         return try JSON.decoder.decode(UploadedFile.self, from: try checked(data, resp, requestID: requestID))
     }
 
-    func download(_ path: String, query: [String: String], to destination: URL,
-                  progress: @escaping @Sendable (Int64, Int64) -> Void) async throws {
-        if requestRoute != nil {
-            let routed = try await preparedForRequest()
-            return try await routed.download(path, query: query, to: destination, progress: progress)
-        }
-        let query = larkScoped(path, query)
-        try Self.refuseReplayed(path, query)
+    /// The file at `path` saved to `destination` (which must not exist), with the bytes so far and the total (-1: not
+    /// known) as they arrive. It goes on from what an earlier try kept, tries again after a lost network, a timeout or a
+    /// restarting hub (`DownloadRetry`), and fails only with the file whole and as large as the hub said (#37542,
+    /// `ResumableDownload.swift`). A cancelled or interrupted download keeps its bytes for the next one.
+    @concurrent func download(_ path: String, query: [String: String], to destination: URL,
+                              progress: @escaping @Sendable (Int64, Int64) -> Void) async throws {
+        let scoped = larkScoped(path, query)
+        try Self.refuseReplayed(path, scoped)
         if transport != nil || config.isDemo {
-            let data = try await request("GET", path, query: query)
+            let data = try await request("GET", path, query: scoped)
             try Task.checkCancellation()
             try data.write(to: destination, options: .atomic)
             progress(Int64(data.count), Int64(data.count))
             return
         }
+        let lease = DownloadParts.lease(.init(group: group, path: path, query: scoped))
+        defer { lease.release() }
+        var failures = 0
+        var best = lease.resumePoint()?.received ?? 0
+        while true {
+            do {
+                // The route again on every try: after a lost network the app may reach the hub another way.
+                return try await preparedForRequest().downloadOnce(path, query: scoped, lease: lease, to: destination, progress: progress)
+            } catch {
+                if error.isCancellation || Task.isCancelled { throw error }
+                guard DownloadRetry.retries(error) else {
+                    lease.discard()
+                    throw error
+                }
+                if error is DownloadRetry.Restart { best = 0 } // from the first byte again: what comes now is progress
+                let kept = lease.resumePoint()
+                failures = (kept?.received ?? 0) > best ? 1 : failures + 1
+                best = max(best, kept?.received ?? 0)
+                guard failures <= DownloadRetry.limit else {
+                    throw kept.map { DownloadInterrupted(received: $0.received, total: $0.total) } ?? error
+                }
+                if !(error is DownloadRetry.Restart) { try await DownloadRetry.pause(after: failures, offline: error.isOffline) }
+            }
+        }
+    }
+
+    /// One request of `download`: the rest of the file after what the lease keeps.
+    private func downloadOnce(_ path: String, query: [String: String], lease: DownloadParts.Lease, to destination: URL,
+                              progress: @escaping @Sendable (Int64, Int64) -> Void) async throws {
         var req = URLRequest(url: url(path, query: query), timeoutInterval: 120)
         config.authorize(&req)
         req.setValue(LanguageStore.shared.launched, forHTTPHeaderField: "Accept-Language")
@@ -892,22 +990,44 @@ nonisolated struct APIClient: Sendable {
         let requestID = String(UUID().uuidString.prefix(8)).lowercased()
         req.setValue(requestID, forHTTPHeaderField: "X-Client-Request-Id")
         for (name, value) in routing(path, query) { req.setValue(value, forHTTPHeaderField: name) }
-        let (temp, response) = try await config.session(for: req, otherwise: Self.uncachedSession)
-            .download(for: req, delegate: DownloadProgress(progress, sameOriginOnly: sameOriginOnly))
-        defer { try? FileManager.default.removeItem(at: temp) }
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        if !(200..<300).contains(status) {
-            let handle = try FileHandle(forReadingFrom: temp)
-            defer { try? handle.close() }
-            _ = try checked(handle.read(upToCount: 64 << 10) ?? Data(), response, requestID: requestID, path: path)
+        // The bytes as they are on the computer: a compressed answer has no length to show and no strong ETag to go
+        // on from (the hub gzips text types).
+        req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        let kept = lease.resumePoint()
+        if let kept {
+            req.setValue("bytes=\(kept.received)-", forHTTPHeaderField: "Range")
+            req.setValue(kept.etag, forHTTPHeaderField: "If-Range")
         }
-        try Task.checkCancellation()
-        let size = (try FileManager.default.attributesOfItem(atPath: temp.path)[.size] as? NSNumber)?.int64Value ?? 0
-        if response.expectedContentLength >= 0, size != response.expectedContentLength {
-            throw APIError(status: 0, message: String(localized: "The file didn't fully download. Try again."))
+        let attempt = DownloadAttempt(lease: lease, kept: kept, sameOriginOnly: sameOriginOnly, report: progress)
+        switch await attempt.run(req, on: config.session(for: req, otherwise: downloadSession)) {
+        case .restart:
+            lease.discard()
+            throw DownloadRetry.Restart()
+        case .refused(let body, let response):
+            _ = try checked(body, response, requestID: requestID, path: path)
+            throw APIError(status: (response as? HTTPURLResponse)?.statusCode ?? 0, message: String(localized: "The file didn't fully download. Try again."))
+        case .failed(let error):
+            throw error
+        case .done(let received, let total):
+            try Task.checkCancellation()
+            if total >= 0, received != total { throw DownloadRetry.Short() }
+            try lease.finish(to: destination)
+            progress(received, received)
         }
-        try FileManager.default.moveItem(at: temp, to: destination)
-        progress(size, size)
+    }
+
+    /// Downloads go through the hub's pinned session when it has one (`ServerConfig.session`), else this: a client
+    /// made with a session of its own (tests) uses that one.
+    private var downloadSession: URLSession { session === URLSession.shared ? Self.uncachedSession : session }
+
+    /// How far an unfinished `download` of `path` got, nil when it kept nothing (or is running now).
+    @concurrent func keptDownload(_ path: String, query: [String: String]) async -> DownloadParts.Kept? {
+        DownloadParts.resumePoint(.init(group: group, path: path, query: larkScoped(path, query)))
+    }
+
+    /// Drops what an unfinished `download` of `path` kept: the user gave it up.
+    @concurrent func forgetDownload(_ path: String, query: [String: String]) async {
+        DownloadParts.discard(.init(group: group, path: path, query: larkScoped(path, query)))
     }
 
     func get<T: Decodable>(_ path: String, query: [String: String] = [:], as: T.Type = T.self) async throws -> T {
@@ -1059,17 +1179,18 @@ nonisolated struct APIClient: Sendable {
         var hasMore: Bool
         var history: String?
         var toSeq: Int?
+        var committedToSeq: Int?
         var clearFloorSeq: Int?
         var fromSeq: Int?
         var tailBranches: [BranchSummary]?
         /// True when the hub served a degraded fallback snapshot rather than the authoritative transcript tail.
         var fallback: Bool?
         /// A page counted back from the end (no from: it does not continue anything).
-        var span: ItemSpan { ItemSpan(history: history, from: nil, to: toSeq, clearFloorSeq: clearFloorSeq) }
+        var span: ItemSpan { ItemSpan(history: history, from: nil, to: toSeq, committedToSeq: committedToSeq, clearFloorSeq: clearFloorSeq) }
         enum CodingKeys: String, CodingKey {
             case items, history, fallback
             case fromSeq = "from_seq", clearFloorSeq = "clear_floor_seq"
-            case hasMore = "has_more", toSeq = "to_seq", tailBranches = "tail_branches"
+            case hasMore = "has_more", toSeq = "to_seq", committedToSeq = "committed_to_seq", tailBranches = "tail_branches"
         }
     }
     struct ScreenResponse: Decodable { var text: String; var status: SessionStatus? }
@@ -1578,14 +1699,47 @@ nonisolated struct APIClient: Sendable {
 
     /// A page of history going back `turns` whole exchanges (user prompt + answer) before beforeSeq (nil: the latest
     /// page, with no before_seq at all: an empty one reached runtimes as 0, which some refuse).
-    func items(_ k: SessionKey, beforeSeq: Int?, turns: Int = 2, includeBeforeClear: Bool = false) async throws -> ItemsResponse {
+    /// `foldBackground` asks a newer hub for server-side cross-turn background folds (`fold_background=1`) on list
+    /// reads in the default folded mode; older hubs ignore the parameter. Incremental `after_seq`, range reads and
+    /// export/full-log reads never set it.
+    func items(_ k: SessionKey, beforeSeq: Int?, turns: Int = 2, includeBeforeClear: Bool = false,
+               foldBackground: Bool = false) async throws -> ItemsResponse {
         var query = ["turns": String(turns), "limit": "80", "lazy_images": "1", "fold_work": "1"]
+        if foldBackground { query["fold_background"] = "1" }
         if let beforeSeq { query["before_seq"] = String(beforeSeq) }
         if includeBeforeClear { query["include_before_clear"] = "1" }
         let data = try await request("GET", sp(k) + "/items", query: query, extraHeaders: toolViewsHeaders)
         // Images come without their bytes (`image(ref:)` fetches one when it is shown); a page is still worth
         // decoding off the main thread, which called us.
         return try await Task.detached(priority: .userInitiated) { try JSON.decoder.decode(ItemsResponse.self, from: data) }.value
+    }
+
+    /// One lazily loaded range page of a server-side background fold (`fold.scope == "background"`), fetched with
+    /// `from_seq..through_seq&fold_work=1&lazy_images=1` and never `fold_background=1`. Mirrors the Web
+    /// `fetchBackgroundFoldPage` contract: nested background placeholders are filtered out, `more` continues from
+    /// `lastSeq + 1`, and a page with no progress reports no more.
+    func backgroundFoldPage(_ k: SessionKey, fold: Item, continueFrom: Int? = nil,
+                            includeBeforeClear: Bool = false) async throws -> ExpandedBackgroundFold {
+        guard let through = fold.fold?.throughSeq else { return ExpandedBackgroundFold(items: [], more: false, nextFrom: nil) }
+        let from = continueFrom ?? fold.seq
+        struct Range: Decodable, Sendable {
+            var items: [Item]?
+            var more: Bool?
+            var hasMore: Bool?
+            enum CodingKeys: String, CodingKey { case items, more; case hasMore = "has_more" }
+        }
+        var query = ["from_seq": String(from), "through_seq": String(through), "fold_work": "1", "lazy_images": "1"]
+        if includeBeforeClear { query["include_before_clear"] = "1" }
+        let data = try await request("GET", sp(k) + "/items", query: query, extraHeaders: toolViewsHeaders)
+        let page = try await Task.detached(priority: .userInitiated) { try JSON.decoder.decode(Range.self, from: data) }.value
+        let batch = page.items ?? []
+        let expanded = batch.filter { fold.folds($0) && !($0.kind == .fold && $0.fold?.isBackground == true) }
+        let lastSeq = batch.last?.seq
+        let reportedMore = page.more ?? page.hasMore ?? false
+        var nextFrom: Int?
+        if reportedMore, let lastSeq, lastSeq >= from { nextFrom = lastSeq + 1 }
+        let more = nextFrom.map { $0 <= through } ?? false
+        return ExpandedBackgroundFold(items: expanded, more: more, nextFrom: more ? nextFrom : nil)
     }
 
     /// A targeted link can resolve a retired segment without opening that segment in the default transcript.
@@ -1692,14 +1846,15 @@ nonisolated struct APIClient: Sendable {
         var history: String?
         var fromSeq: Int?
         var toSeq: Int?
+        var committedToSeq: Int?
         var tailBranches: [BranchSummary]?
         var clearFloorSeq: Int?
         var fallback: Bool?
-        var span: ItemSpan { ItemSpan(history: history, from: fromSeq, to: toSeq, clearFloorSeq: clearFloorSeq) }
+        var span: ItemSpan { ItemSpan(history: history, from: fromSeq, to: toSeq, committedToSeq: committedToSeq, clearFloorSeq: clearFloorSeq) }
         enum CodingKeys: String, CodingKey {
             case items, history, fallback
             case clearFloorSeq = "clear_floor_seq"
-            case moreAfter = "more_after", fromSeq = "from_seq", toSeq = "to_seq", tailBranches = "tail_branches"
+            case moreAfter = "more_after", fromSeq = "from_seq", toSeq = "to_seq", committedToSeq = "committed_to_seq", tailBranches = "tail_branches"
         }
     }
 
@@ -2393,6 +2548,11 @@ nonisolated struct APIClient: Sendable {
         var promptWorkerSlim: Bool?
         /// Experimental Agents Highlights tab switch (#18803, #18885); off by default, nil from an older hub.
         var agentsHighlights: Bool?
+        /// The manager's feature channel and per-feature decisions (`feature_channels` projection, docs/architecture/feature-channels.md);
+        /// all nil from an older hub that omits them.
+        var featureChannel: String?
+        var featureDecisions: [FeatureDecision]?
+        var featureChannelChanges: [String: FeatureChannelChange]?
         /// Experimental worktree build cache switch (#26264, #26378); off by default, nil from an older hub.
         var worktreeBuildCache: Bool?
         /// Collaboration roles are off by default. An older hub omits the field.
@@ -2416,9 +2576,13 @@ nonisolated struct APIClient: Sendable {
         /// conversation-backed direction leads can be pinned/unpinned independently without ending supervision.
         /// Missing or null decodes as `false`; clients gate the 2-section orthogonal UI strictly on `true`.
         @DefaultFalse var conversationPinsOrthogonal: Bool = false
+        var agentCardSupervision: String?
+        var agentCardsToOwner: Bool?
         enum CodingKeys: String, CodingKey {
             case launcher, cwd, conversations, timezone, main, leaders, manager, dashboards
             case defaultPermissionMode = "default_permission_mode"
+            case agentCardSupervision = "agent_card_supervision"
+            case agentCardsToOwner = "agent_cards_to_owner"
             case machineID = "machine_id", mainMachineID = "main_machine_id", notes = "notes_effective", mainTasksQuiet = "main_tasks_quiet"
             case foldRoutineRelayReplies = "fold_routine_relay_replies"
             case mainBackgroundFolded = "main_background_folded", recentTaskChats = "recent_task_chats"
@@ -2451,6 +2615,9 @@ nonisolated struct APIClient: Sendable {
             case promptRuntimeSlim = "prompt_runtime_slim", promptContextDedup = "prompt_context_dedup"
             case promptWorkerSlim = "prompt_worker_slim"
             case agentsHighlights = "agents_highlights"
+            case featureChannel = "feature_channel"
+            case featureDecisions = "features"
+            case featureChannelChanges = "feature_channel_changes"
             case worktreeBuildCache = "worktree_build_cache"
             case collaborationRoles = "collaboration_roles"
             case interjectBackground = "interject_background"
@@ -2479,6 +2646,11 @@ nonisolated struct APIClient: Sendable {
 
         /// Whether the main conversation folds its background rounds: on unless the hub says off (an older hub omits it).
         var backgroundFolded: Bool { mainBackgroundFolded ?? true }
+
+        /// The manager's decision for feature `id`; nil from an older hub or a feature it does not list.
+        func featureDecision(_ id: String) -> FeatureDecision? {
+            featureDecisions?.first { $0.id == id }
+        }
 
         /// The confirmed main conversation on its actual computer, not merely the default computer for new work.
         func mainKey(group: String = "") -> SessionKey? {
@@ -2713,8 +2885,17 @@ nonisolated struct APIClient: Sendable {
         var visualAnswersDensity: String?
         /// Phase 1 borderless HTML container + semantic theme token injection Lab switch.
         var intelligentUIV1: Bool?
+        var expectedIntelligentUIV1: Bool?
+        /// The channel to move to, against the one last read; a choice per feature (nil returns it to its default),
+        /// against the stored choice (nil being none). Sent only to a hub that names `feature_channels`.
+        var featureChannel: String?
+        var expectedFeatureChannel: String?
+        var featureOverrides: [String: Bool?]?
+        var expectedFeatureOverrides: [String: Bool?]?
         /// Hand off conversations following the defaults when defaults move to another kind of agent (`model-switch-all`).
         var followDefaultsAcrossAgents: Bool?
+        var agentCardSupervision: String?
+        var agentCardsToOwner: Bool?
         enum CodingKeys: String, CodingKey {
             case launcher, timezone, notes, dashboards
             case machineID = "machine_id", mainTasksQuiet = "main_tasks_quiet", meetingAttendanceDefault = "meeting_attendance_default"
@@ -2727,6 +2908,8 @@ nonisolated struct APIClient: Sendable {
             case meetingTranscriptionDefault = "meeting_transcription_default", meetingGlossary = "meeting_glossary"
             case meetingTranscriptionExtension = "meeting_transcription_extension"
             case defaultPermissionMode = "default_permission_mode"
+            case agentCardSupervision = "agent_card_supervision"
+            case agentCardsToOwner = "agent_cards_to_owner"
             case nextSuggestions = "next_suggestions", kbTopics = "kb_topics"
             case startRequestedTasks = "start_requested_tasks", taskWorkspacePreference = "task_workspace_preference"
             case agentTasks = "agent_tasks", idleCloseHours = "idle_close_hours", archiveClosedDays = "archive_closed_days"
@@ -2751,6 +2934,9 @@ nonisolated struct APIClient: Sendable {
             case interjectBackground = "interject_background"
             case visualAnswersDensity = "visual_answers_density"
             case intelligentUIV1 = "intelligent_ui_v1"
+            case expectedIntelligentUIV1 = "expected_intelligent_ui_v1"
+            case featureChannel = "feature_channel", expectedFeatureChannel = "expected_feature_channel"
+            case featureOverrides = "feature_overrides", expectedFeatureOverrides = "expected_feature_overrides"
             case followDefaultsAcrossAgents = "follow_defaults_across_agents"
         }
     }
@@ -3004,6 +3190,23 @@ nonisolated struct APIClient: Sendable {
         return try JSON.decoder.decode(TaskBody.self, from: data).task
     }
     func deleteTask(_ id: String) async throws { try await delete("/api/v1/assistant/tasks/\(id)") }
+
+    /// Hot-swaps the active role of a running role-orchestration pipeline (`POST /api/v1/tasks/{id}/pipeline/hot-swap`,
+    /// falling back to the legacy `/todos/{id}/pipeline/hot-swap` twin only via `TaskRouteFallback.twinWrite`).
+    func hotSwapRolePipeline(todoID: String, manager: String?, role: String, reason: String? = nil) async throws {
+        struct Body: Encodable {
+            let role: String
+            let reason: String?
+        }
+        let encoded = todoID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? todoID
+        let extra = manager.flatMap { $0.isEmpty ? nil : [Self.managerHeader: $0] } ?? [:]
+        let payload = Body(role: role, reason: reason)
+        _ = try await TaskRouteFallback.twinWrite(canonical: taskWriteRoutes) {
+            try await self.request("POST", "/api/v1/tasks/\(encoded)/pipeline/hot-swap", body: payload, extraHeaders: extra)
+        } legacy: {
+            try await self.request("POST", "/api/v1/todos/\(encoded)/pipeline/hot-swap", body: payload, extraHeaders: extra)
+        }
+    }
     /// Stops one kind (a trust key) from starting without asking in task `id`'s runs (#8045); returns the task as the hub
     /// then has it.
     func revokeStartGrant(task id: String, kind: String) async throws -> ScheduledTask {
@@ -3919,19 +4122,6 @@ private nonisolated final class HubNoRedirects: HubRedirects, @unchecked Sendabl
     override func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                              newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
         completionHandler(nil)
-    }
-}
-
-private nonisolated final class DownloadProgress: HubOriginRedirects, URLSessionDownloadDelegate, @unchecked Sendable {
-    let report: @Sendable (Int64, Int64) -> Void
-    init(_ report: @escaping @Sendable (Int64, Int64) -> Void, sameOriginOnly: Bool) {
-        self.report = report
-        super.init(sameOriginOnly: sameOriginOnly)
-    }
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {}
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64,
-                    totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
-        report(totalBytesWritten, totalBytesExpectedToWrite)
     }
 }
 

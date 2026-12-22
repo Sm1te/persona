@@ -3,6 +3,7 @@ package node
 import (
 	"cmp"
 	"context"
+	"github.com/nwverse/persona/server/internal/agentexec/agy"
 	"maps"
 	"path/filepath"
 	"slices"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/agentexec/agy/agyplan"
+	"github.com/nwverse/persona/server/internal/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/dialogwire"
@@ -19,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agysubagent"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/workspace/gitops"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -65,7 +68,7 @@ func (n *Node) sessionList(ctx context.Context, refreshAgents bool) []proto.Sess
 func (n *Node) sessionListWithCompleteness(ctx context.Context, refreshAgents bool) ([]proto.Session, bool) {
 	pass := newCodexListPass()
 	list := n.sessionListIn(ctx, refreshAgents, pass)
-	return list, n.sessionListIncomplete(pass, true)
+	return list, n.sessionListIncomplete(pass, true) || ctx.Err() != nil
 }
 
 func (n *Node) sessionListIncomplete(pass *codexListPass, recordLog bool) bool {
@@ -79,12 +82,13 @@ func (n *Node) sessionListIncomplete(pass *codexListPass, recordLog bool) bool {
 	if unlistedRuntime && unlistedName == "" {
 		unlistedName = "unknown"
 	}
-	incomplete := unavailableHomes > 0 || unlistedRuntime
+	writersIncomplete := n.writersIncomplete(pass)
+	incomplete := unavailableHomes > 0 || unlistedRuntime || writersIncomplete
 	if recordLog {
 		if prev := n.listIncomplete.Swap(incomplete); prev != incomplete {
 			if incomplete {
-				n.logf("session list incomplete (unavailable_codex_homes=%d unlisted_runtime=%q): keeping hub state marks and sending whole lists until complete",
-					unavailableHomes, unlistedName)
+				n.logf("session list incomplete (unavailable_codex_homes=%d unlisted_runtime=%q writer_scan_incomplete=%t): keeping hub state marks and sending whole lists until complete",
+					unavailableHomes, unlistedName, writersIncomplete)
 			} else {
 				n.logf("session list complete again: resuming incremental session patches and hub state-mark pruning")
 			}
@@ -152,6 +156,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 	cursorLinked := map[string]string{} // cursor-cli-<uuid> -> the pane row running it (cursor_pane.go)
 	livePanes := map[string]bool{}      // panes whose screens are read for a dialog
 	liveBusyAgy := map[string]bool{}
+	liveAgyPanes := map[string]bool{}
 	now := time.Now()
 	paneDeadline := now.Add(n.codexHomeListBudget())
 	// In id order, not the map's: the list is sorted by UpdatedAt with a stable sort, and rows that tie on it (live panes
@@ -262,7 +267,13 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 			s.Status = proto.StatusIdle
 		}
 		n.mu.Unlock()
-		if onList[id] { // its pane is on Claude's agents list: shown in its tab, picked from in its terminal (claudebg.go)
+		// Seed before runtime controls: a nil native row implies full terminal access, including keys.
+		if h := n.hosts.Get(pane.Kind); h != nil && !drivesScreen(h) {
+			s.Capabilities = &proto.SessionCapabilities{
+				Read: true, Send: !onList[id], Terminal: false, Modes: proto.CanModes(false), Model: proto.Bool(false),
+				Rewind: proto.Bool(false), RewindCode: proto.Bool(false),
+			}
+		} else if onList[id] { // its pane is on Claude's agents list: shown in its tab, picked from in its terminal (claudebg.go)
 			s.Capabilities, s.ReadOnlyReason = &proto.SessionCapabilities{Read: true, Terminal: true}, claudeAgentsList
 		}
 		if s.Status == proto.StatusBlocked { // only while it still waits (not once the phone drives it)
@@ -486,7 +497,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 					}
 					s.Plan = agyplan.Fresher(s.Plan, runtimeRow.Plan)
 					// The companion has already applied the native rewind cut.
-					agyBackgroundTasks{running: runtimeRow.Background, ended: runtimeRow.BackgroundEnded()}.apply(&s)
+					agy.NewBackgroundTasks(runtimeRow.Background, runtimeRow.BackgroundEnded()).Apply(&s)
 					n.agyRuntimeTaskLogs(&s, agyConversations[id], pass)
 					if bd := runtimeRow.ContextBreakdown(); bd != nil {
 						if existing := s.ContextBreakdown(); existing == nil || existing.Source != proto.ContextBreakdownExact {
@@ -497,6 +508,9 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 			}
 			if a.Agent == agyAgent {
 				conversation := agyConversations[id]
+				if s.Capabilities != nil && s.Capabilities.Send && n.runtimes.agyPaneRenameConn(conversation, n.agyRootKnownFor(conversation), n.agyDataRoot()) != nil {
+					s.Capabilities.Rename = proto.Bool(true)
+				}
 				u, readable := n.agyTranscriptMetaForList(conversation, pass)
 				if readable {
 					// A turn that ended with nothing after its input: the error agy showed only on its screen
@@ -535,6 +549,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 				}
 				n.agyPaneControls(&s, id)
 				s.AutoDegraded = s.PermissionMode == proto.ModeBypass && n.autoDegradedOf(s.SessionID)
+				liveAgyPanes[a.PaneID] = true
 				n.agyPaneTitleIn(&s, conversation, pass) // its conversation's title, not the terminal's (agytitle.go)
 				if s.Status == proto.StatusWorking || s.Status == proto.StatusBlocked {
 					liveBusyAgy[a.PaneID] = true
@@ -566,6 +581,9 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 			}
 		}
 		n.decorateIn(&s, pass)
+		if a.Agent == agyAgent && (agyConversations[id] != "" || s.TitleManual) {
+			n.syncAgyHerdrTitle(id, a.PaneID, agyConversations[id], s)
+		}
 		// A node restart loses in-memory picks. Only a native model change in this
 		// terminal's rollout can supersede its launch choice, never a reply's model.
 		if s.Agent == "codex" && s.CodexRoute == codexRouteTerminal && s.RequestedModel != nil &&
@@ -676,7 +694,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 			}
 			n.resolveAgyContextWindowIn(s, pass)
 			if s.SourceInstanceID == agyRuntimeID {
-				agyBackgroundTasks{running: s.Background, ended: s.BackgroundEnded()}.apply(s)
+				agy.NewBackgroundTasks(s.Background, s.BackgroundEnded()).Apply(s)
 				if conversation, ok := strings.CutPrefix(s.SessionID, agyAgent+"-"); ok {
 					n.agyRuntimeTaskLogs(s, conversation, pass)
 					// The companion streams a reply; its landed steps are still what the row shows as activity (#26900).
@@ -687,7 +705,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 							n.applyAgyActivity(s, u.Turn())
 						}
 						if len(s.Subagents) == 0 && len(u.subagents) > 0 {
-							s.Subagents = agysubagent.Apply(s.SessionID, agyStopped(s.Status), u.subagents, now)
+							s.Subagents = agysubagent.Apply(s.SessionID, n.agyRuntimeSubagentStopped(s, conversation), u.subagents, now)
 						}
 					}
 				}
@@ -713,7 +731,9 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 			}
 		}
 	}
-	for _, s := range n.claudeSessionsIn(n.liveClaudesIn(pass), seen, livePanes, pass) { // claudes outside Persona's panes (claudebg.go)
+	port := bgw9bPort{n: n, pass: pass}
+	flow, procs := claude.NewBgFlow(port), port.LiveClaudes()
+	for _, s := range flow.SessionsIn(procs, out, seen, livePanes, outsidePaneGrace, paneClaudeForget) { // claudes outside Persona's panes (claudebg.go)
 		out = append(out, s)
 		seen[s.SessionID] = true
 	}
@@ -728,9 +748,18 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 	}
 	n.forgetDialogs(livePanes) // after every row that reads a pane's dialog, the tmux claudes' too
 	n.forgetAgyQueues(liveBusyAgy)
-	for _, s := range n.codexSessionsIn(seen, pass) {
-		out = append(out, s)
+	n.agyHerdrTitles.Prune(liveAgyPanes)
+	if pass != nil && len(pass.runtimes) > 0 {
+		pass.runtimeRows = make(map[string]*proto.Session, len(pass.runtimes))
+		for i := from; i < j; i++ {
+			pass.runtimeRows[out[i].SessionID] = &out[i]
+		}
 	}
+	codexRows := n.codexSessionsIn(seen, pass)
+	if pass != nil {
+		pass.runtimeRows = nil
+	}
+	out = append(out, codexRows...)
 	for _, s := range n.codexAssistantsAtRestIn(seen, pass) {
 		out = append(out, s)
 		seen[s.SessionID] = true
@@ -810,12 +839,12 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 			_, live := agents[s.SessionID]
 			n.enrichListedWorkspace(s, live, func() {
 				s.WorkspaceCwd = n.sessionWorkspaceCwd(s.Cwd)
-				fillGitPlace(s) // project, worktree and branch for the apps' tree (gitplace.go)
+				gitops.FillGitPlace(s) // project, worktree and branch for the apps' tree (gitplace.go)
 				// Only a live pane agent can carry a stale start cwd: its row Cwd is the shell's directory, while a Bash
 				// `cd` moves the transcript's latest cwd. Offline/transcript/runtime rows already carry their latest cwd
 				// (#2368), so they need no current_* pass and must not pay a transcript lookup per row.
 				if a, live := agents[s.SessionID]; live {
-					fillCurrentGitPlace(s, n.currentCwdForRow(s, a, pass)) // where the agent works now (#26986)
+					gitops.FillCurrentGitPlace(s, n.currentCwdForRow(s, a, pass)) // where the agent works now (#26986)
 				}
 			})
 			s.CanFork = n.forkableIn(*s, pass) // "Branch to New Chat" (fork.go)
@@ -940,13 +969,18 @@ func (n *Node) decorateIn(s *proto.Session, pass *codexListPass) {
 		classifyTaskTurnFailure(s)
 	}
 	ps := s.PendingSwitchValue()
-	if hasState {
+	flight := s.Starting && ps != nil // a switch under way (switch_share.go listed): its own, as old as it is, until it ends
+	if hasState && !flight {
 		ps = st.PendingSwitch
 	}
+	late := n.switches().lateOf(s.SessionID) // its thread looked for still: under way, as old as it is, until the look ends
 	if ps == nil {
 		ps = n.unrecordedSwitch(s.SessionID)
 	}
-	if ps != nil && time.Since(ps.At) > switchMaxAge {
+	if late != nil && (ps == nil || ps.Agent == "") {
+		ps = late // a launcher of its engine picked meanwhile does not hide it
+	}
+	if ps != nil && !flight && late == nil && !n.switches().busy(s.SessionID) && time.Since(ps.At) > switchMaxAge {
 		ps = nil // dropped by the next message that would carry it out: not shown as waiting meanwhile
 	}
 	var model *proto.QueuedModel
@@ -1227,7 +1261,6 @@ func (n *Node) publishChecked(list []proto.Session, incomplete, checkGen bool, g
 		return nil
 	}
 	list = n.visibleSessions(list)
-	n.rememberSessionProbeList(list)
 	n.mu.Lock()
 	size := len(n.lastList)
 	n.mu.Unlock()
@@ -1237,6 +1270,7 @@ func (n *Node) publishChecked(list []proto.Session, incomplete, checkGen bool, g
 		n.mu.Unlock()
 		return nil
 	}
+	n.rememberSessionProbeListLocked(list, incomplete)
 	changed := key != n.lastList
 	n.lastList = key
 	revs := n.revsChanged(list)
@@ -1255,11 +1289,20 @@ func (n *Node) publishChecked(list []proto.Session, incomplete, checkGen bool, g
 // rememberSessionProbeList retains the node-built visible inventory for the
 // non-blocking sessions.exists probe. Rows and their referenced data are treated
 // as immutable after listing, as they are for the manager's own list copies.
-func (n *Node) rememberSessionProbeList(list []proto.Session) {
+// An incomplete result invalidates the previous answer immediately. Keeping its
+// timestamp would still allow a false negative for a newly started session.
+func (n *Node) rememberSessionProbeListLocked(list []proto.Session, incomplete bool) {
+	if incomplete {
+		n.sessionProbeList, n.sessionProbeAt = nil, time.Time{}
+		return
+	}
+	n.sessionProbeList, n.sessionProbeAt = list, time.Now()
+}
+
+func (n *Node) rememberSessionProbeList(list []proto.Session, incomplete bool) {
 	n.mu.Lock()
-	n.sessionProbeList = list
-	n.sessionProbeAt = time.Now()
-	n.mu.Unlock()
+	defer n.mu.Unlock()
+	n.rememberSessionProbeListLocked(list, incomplete)
 }
 
 var (
@@ -1405,8 +1448,11 @@ func (n *Node) listBlockedIn(sid, cwd string, pass *codexListPass) bool {
 func (n *Node) codexPaneControls(s *proto.Session, rollout quickMeta) {
 	id := s.SessionID
 	owner, ownerThread, ownerErr := n.codexOwner(id)
-	if ownerErr == nil && ownerThread.model != "" {
-		s.Model = ownerThread.model
+	if ownerErr == nil {
+		ownerThread.checklist.apply(s, rollout.codexPlanAt)
+		if ownerThread.model != "" {
+			s.Model = ownerThread.model
+		}
 	}
 	n.codexRewindRow(id, s)
 	// Send now reconciles through a ready app-server route (steer + queue removal, #21867).
@@ -1433,4 +1479,24 @@ func (n *Node) codexPaneControls(s *proto.Session, rollout quickMeta) {
 	if s.ServiceTier == "" {
 		s.ServiceTier = rollout.speed.Tier
 	}
+}
+
+func (n *Node) agyRuntimeSubagentStopped(s *proto.Session, conversation string) bool {
+	h := n.runtimes.ownerOf(s.SessionID)
+	localAgy := h != nil && !h.isDaemon() && !h.remoteAgent() && h.id() == agyRuntimeID
+	var active, known, lockFreeOrMissing bool
+	if localAgy && !agyStopped(s.Status) && !s.Starting && !isAgyDesktopRow(*s) {
+		h.mu.Lock()
+		active, known = h.agyACPActive[s.SessionID]
+		h.mu.Unlock()
+		if known && !active {
+			root := h.agyDataDir()
+			if !agyHasConversation(root, conversation) {
+				root = n.agyRootKnownFor(conversation)
+			}
+			lock := agyPresenceLockProbe(filepath.Join(root, "presence", conversation+".lock"))
+			lockFreeOrMissing = lock == agyLockFree || lock == agyLockMissing
+		}
+	}
+	return agysubagent.ShouldMarkStopped(agyStopped(s.Status), s.Starting, isAgyDesktopRow(*s), localAgy, known, active, lockFreeOrMissing)
 }

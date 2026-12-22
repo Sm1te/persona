@@ -166,8 +166,9 @@ func (h asideHost) AsideParent(ctx context.Context, machine, id string) (string,
 func (h asideHost) DirectionMachine(ctx context.Context, id string) string {
 	return h.s.directionMachine(ctx, h.s.settings(ctx), id)
 }
-func (h asideHost) GuestOf(ctx context.Context, machine, session string) ([]string, bool, error) {
-	return h.s.guestOf(ctx, machine, session)
+func (h asideHost) GuestOrVisitor(ctx context.Context, machine, id string) (bool, error) {
+	_, guest, err := h.s.guestOf(ctx, machine, id)
+	return guest || h.s.visitor(ctx, machine, id) != "", err
 }
 func (h asideHost) IsBackground(ctx context.Context, id string) bool {
 	return h.s.isBackground(ctx, id)
@@ -197,7 +198,7 @@ func (h asideHost) PromoteAsideOrigin(ctx context.Context, machine, id string) e
 // NodeAnnounced asks the physical devices, as every optional capability is asked
 // (logical_devices_capabilities_test.go).
 func (h asideHost) NodeAnnounced(machine string) bool {
-	nodes, ok := h.s.physicalDevices().(nodeAnnouncer)
+	nodes, ok := h.s.logicalHistory().PhysicalDevices().(nodeAnnouncer)
 	return ok && nodes.NodeAnnounced(machine, nodeproto.AssistantAside)
 }
 func (h asideHost) Start(ctx context.Context, p StartParams) (proto.Session, error) {

@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
 import { startFakeNode, until } from '../../runtime-sdk/testing/fake-node.js'
 import { createAgyRuntime } from '../lib/runtime.js'
-import { mapModels } from '../lib/models.js'
+import { findConfiguredModel, mapModels } from '../lib/models.js'
 import { toAgyId } from '../lib/map.js'
 
 const entries = ['medium', 'high', 'low', 'xhigh', 'max'].map((level) => ({ modelId: `gemini-future-${level}`, name: `Gemini Future (${level})` }))
@@ -24,6 +24,34 @@ test('native catalog preserves new IDs, defaults and only advertised thinking va
   }
   assert.deepEqual(models.at(-1).efforts, [])
   assert.equal(models.at(-1).default_effort, undefined)
+})
+
+test('a settings.json label maps to the catalog ID its words spell, never to a guess (#35881)', () => {
+  const catalog = mapModels([
+    { modelId: 'gemini-4-neon-high', name: 'Gemini Neon (High)' },
+    { modelId: 'gemini-4-neon-xhigh', name: 'Gemini Neon (XHigh)' },
+    { modelId: 'claude-opus-5-5-low', name: 'Claude Opus 5.5 (Low)' },
+    { modelId: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' },
+  ])
+  const id = (value, entries = catalog) => findConfiguredModel(entries, value)?.id
+  // agy still resolves the label it saved before its catalog renamed the model.
+  assert.equal(id('Gemini 4 Neon (XHigh)'), 'gemini-4-neon-xhigh')
+  assert.equal(id('  Claude Opus 5.5 (Low) '), 'claude-opus-5-5-low')
+  // An ID or the current display name maps as before, whatever another entry spells.
+  assert.equal(id('gemini-4-neon-high'), 'gemini-4-neon-high')
+  assert.equal(id('Gemini Neon (XHigh)'), 'gemini-4-neon-xhigh')
+  assert.equal(id('Orchestrator (Neon)'), 'gemini-pro-orchestrator-neon')
+  // Nothing close enough: a family, a retired label, an empty or non-string value, or a spelling two IDs share.
+  for (const value of ['Gemini Neon', 'Gemini 9 Neon (XHigh)', 'gemini', '', '   ', '()', undefined, 42]) {
+    assert.equal(id(value), undefined, `${JSON.stringify(value)} must not map`)
+  }
+  assert.equal(id('Gemini X', [{ id: 'gemini-x' }, { id: 'Gemini-X' }]), undefined)
+  assert.equal(id('Gemini Neon', [{ id: 'gemini-4-neon-high', name: 'Gemini Neon' }, { id: 'gemini-4-neon-xhigh', name: 'Gemini Neon' }]), undefined)
+
+  const marked = (configured) => mapModels(catalog, configured).filter((entry) => entry.default).map((entry) => entry.id)
+  assert.deepEqual(marked('Gemini 4 Neon (XHigh)'), ['gemini-4-neon-xhigh'])
+  assert.deepEqual(marked('Gemini 9 Neon (XHigh)'), [])
+  assert.deepEqual(marked(''), [])
 })
 
 async function fixture(t, options = {}) {
@@ -1097,6 +1125,21 @@ test('session.start fails closed on mismatched ACP orchestrator override and clo
   )
   assert.equal(f.calls().some((c) => c.method === 'session/close'), true)
   assert.equal(f.n.last('runtime.sessions')?.sessions?.length ?? 0, 0)
+})
+
+test('a resumed send reports an unsupported Orchestrator override before sending the prompt', async (t) => {
+  const f = await fixture(t, { noStart: true, initialCatalog: { models: orchEntries } })
+  f.settings({ model: 'Orchestrator (Neon)', orchestrator: { planner: 'Gemini 4 Neon (High)' } })
+  const turn = { session_id: resumedSession, client_msg_id: 'follow-up', text: 'Continue', model: 'gemini-pro-orchestrator-neon' }
+  await assert.rejects(
+    f.n.peer.call('session.send', { ...turn, orchestrator: { planner: 'gemini-4-neon-xhigh' } }),
+    (err) => err.code === 'orchestrator_override_unsupported' &&
+      err.data?.delivered === 'none' && err.data.retryable === false,
+  )
+  const prompts = () => f.calls().filter((call) => call.method === 'session/prompt')
+  assert.equal(prompts().length, 0)
+  await f.n.peer.call('session.send', { ...turn, orchestrator: { planner: 'gemini-4-neon-high' } })
+  await until('one corrected prompt sent', () => prompts().length === 1)
 })
 
 test('session.modes rolls back model and persisted .persona-model when ACP orchestrator override is unsupported (#18756)', async (t) => {

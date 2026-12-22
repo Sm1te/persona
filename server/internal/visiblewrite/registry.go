@@ -72,7 +72,7 @@ func buildBuiltinPolicies() map[string]ToolPolicy {
 		"agent_autoname_receipt", "agent_read", "agents_list", "machines_list", "task_start_screen",
 		// assistant
 		"conversation_read", "conversations_list", "expand_event", "extension_discover",
-		"external_sources_read", "model_profile_get", "model_profiles_list", "owner_messages",
+		"direction_get", "external_sources_read", "model_profile_get", "model_profiles_list", "owner_messages",
 		"repositories_list", "repository_get", "view_get",
 		// browser, cloud, computer, dispatch, entries, fold
 		"browser_fetch_download", "browser_look",
@@ -84,7 +84,7 @@ func buildBuiltinPolicies() map[string]ToolPolicy {
 		// github, imessage, inbox, iphone
 		"github_checks", "github_diff", "github_read", "github_search",
 		"imessage_chats", "imessage_inbox_things", "imessage_read", "imessage_search",
-		"inbox_folders",
+		"inbox_folders", "inbox_get", "inbox_list",
 		"iphone_look", "iphone_status",
 		// kb, larkcli, mail, meeting, messaging, orca
 		"kb_agent_read", "kb_agent_search", "kb_folder_read", "kb_folder_search",

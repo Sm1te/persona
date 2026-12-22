@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
 	"github.com/nwverse/persona/server/internal/assistant/segmentrotate"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -162,7 +163,7 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		"assistant.outbound_privacy": {
 			Title: "Outbound privacy screening",
 			About: "how Persona checks content before using an existing external send authorization",
-			Value: `"rules_only", "model_only" or "rules_and_model" (default)`,
+			Value: `"off", "rules_only", "model_only" or "rules_and_model" (default)`,
 		},
 		"assistant.outbound_identity": {
 			Title: "Outward-message identity",
@@ -309,6 +310,14 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			Title: "Compact idle conversations",
 			About: "on (the default): compact an idle conversation when the idle time and context size thresholds are both reached. " +
 				"Antigravity assistant chats (the main chat and leader chats among them) follow it and the two settings below too",
+			Value: "true or false",
+		},
+		"assistant.idle_auto_compact_main_leads_only": {
+			Title: "Compact idle only the main and direction conversations",
+			About: "off (the default): every idle Assistant conversation can be compacted before release. " +
+				"on: proactive idle compaction applies only to the main conversation and direction (leader) conversations; " +
+				"other one-off Assistant conversations are released at their idle timeout without an idle compaction. " +
+				"Compaction before a message when the context is nearly full is unchanged, as are task Agent sessions and their own thresholds",
 			Value: "true or false",
 		},
 		AutoFreshSegmentKey: {
@@ -566,18 +575,10 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		},
 		"assistant.main_background_holds_turn": {
 			Title: "Background rounds wait for my next message",
-			About: "off (the default): every message the hub puts into the main conversation starts a round there. on: a " +
-				"background message into the main conversation waits beside it, above the composer, and goes in with the " +
-				"owner's own next message there instead of starting a round: an unmanaged supervision digest with no " +
-				"decision in it, a quiet task's finished notice, another conversation's ordinary message, a spawned conversation's " +
-				"silent end or task end, and a delivery PR's news. What waits on the owner's decision (needs_you, a task " +
-				"that needs, was interrupted or failed, a failed spawned conversation, an escalated or failed start, a " +
-				"stuck task), is an urgent conversation relay, carries their own words, answers them, is any card relay, or is tracked for delivery " +
-				"(an outbox-owned to-do delivery or a deferred task-result report) still goes in at once. What waits " +
-				"shows above the composer and keeps the most recent 20, expiring after 7 days like any kept message. " +
-				"Delivery only: how a round runs, its context and compaction are unchanged. Applies at once",
+			About: "off (the default): every message the hub puts into the main conversation starts a round there. on: a background message into the main conversation waits beside it, above the composer, and goes in with the owner's own next message there instead of starting a round: an unmanaged supervision digest with no decision in it, a quiet task's finished notice, another conversation's ordinary message, a spawned conversation's silent end or task end, and a delivery PR's news. What waits on the owner's decision (needs_you, a task that needs, was interrupted or failed, a failed spawned conversation, an escalated or failed start, a stuck task), is an urgent conversation relay, carries their own words, answers them, is any card relay, or is tracked for delivery (an outbox-owned to-do delivery or a deferred task-result report) still goes in at once. What waits shows above the composer and keeps the most recent 20, expiring after 7 days like any kept message. Delivery only: how a round runs, its context and compaction are unchanged. Applies at once",
 			Value: "true or false",
 		},
+		scheduledrun.MainBackgroundToNotificationsKey: scheduledrun.SettingCatalogEntry(),
 		"assistant.main_compact_window": {
 			Title: "Compaction window for the main chat and directions",
 			About: "400000 (the default): the main conversation and each leader conversation (a direction's lead, " +
@@ -803,6 +804,22 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"Applies from the next idle check",
 			Value: "true or false",
 		},
+		"assistant.memory_dreaming_leaders": {
+			Title: "Also learn from direction-leader chats",
+			About: "off by default. When assistant.memory_dreaming is on, turning this on lets the same background consolidation also read the " +
+				"owner's explicit corrections in active direction-leader conversations on the assistant's computer (at most a few leaders per idle " +
+				"tick, each with its own daily watermark). The distilled rules still go into the assistant's single dreaming.md note; leader chats " +
+				"are only a source and are never written. Applies from the next idle check.",
+			Value: "true or false",
+		},
+		"assistant.done_close_minutes": {
+			Title: "Stop completed Agents after",
+			About: "How many quiet minutes a done or idle Agent with explicit completed work evidence may wait before " +
+				"Persona closes its terminal; the transcript and conversation stay available. Waiting on the owner, " +
+				"running work, unresolved cards and open responsible to-dos still protect it. 0 turns this completed-tier " +
+				"close off; the default is 30 minutes. Changes apply to the next idle-close evaluation",
+			Value: "a whole number of minutes from 0 to 525600 (default 30; 0 disables this tier)",
+		},
 		"assistant.close_ended_terminals": {
 			Title: "Close an Agent's terminal when it ends",
 			About: "off (the default): an Agent's terminal tab stays open after it stops, with the shell it ran in, until the user " +
@@ -1022,9 +1039,9 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		},
 		"assistant.urgent_relay": {
 			Title: "Urgent inter-conversation messages",
-			About: "off (the default): conversation_send messages keep standard FIFO queueing and the 2-minute post-user quiet wait. " +
-				"on: urgent and p0 conversation_send messages jump ahead of normal queued relays and skip the 2-minute quiet window; " +
-				"authorized interrupt: true requests (from main or carrying verified owner words) reuse native Interject preemption on " +
+			About: "off (the default): conversation_send messages keep standard FIFO queueing and no mid-turn interruption. " +
+				"on: main or verified-owner urgent and p0 messages jump ahead of routine queued relays, with aging to prevent starvation; " +
+				"authorized interrupt: true requests also reuse native Interject preemption on " +
 				"busy non-owner turns while keeping active owner turns protected. Applies from the next send",
 			Value: "true or false",
 		},
@@ -1287,6 +1304,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.promise_check":                       "title_promise_check",
 	"assistant.supervised_tasks_quiet_unread":       "title_supervised_tasks_quiet_unread",
 	"assistant.idle_auto_compact":                   "title_idle_auto_compact",
+	"assistant.idle_auto_compact_main_leads_only":   "title_idle_auto_compact_main_leads_only",
 	"assistant.idle_auto_compact_minutes":           "title_idle_auto_compact_minutes",
 	"assistant.idle_auto_compact_tokens":            "title_idle_auto_compact_tokens",
 	"assistant.main_auto_compact_tokens":            "title_main_auto_compact_tokens",
@@ -1295,6 +1313,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.agy_idle_auto_compact_minutes":       "title_agy_idle_auto_compact_minutes",
 	"assistant.agy_idle_auto_compact_tokens":        "title_agy_idle_auto_compact_tokens",
 	"assistant.idle_release_minutes":                "title_idle_release_minutes",
+	"assistant.done_close_minutes":                  "title_done_close_minutes",
 	"assistant.readonly_mode":                       "title_readonly_mode",
 	"assistant.orchestration_policy":                "title_orchestration_policy",
 	"assistant.leader_acceptance_prompt":            "title_leader_acceptance_prompt",
@@ -1340,6 +1359,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.accept_unlanded_followup_required":   "title_accept_unlanded_followup_required",
 	"assistant.handoff_requires_structure":          "title_handoff_requires_structure",
 	"assistant.memory_dreaming":                     "title_memory_dreaming",
+	"assistant.memory_dreaming_leaders":             "title_memory_dreaming_leaders",
 	"assistant.outbound_voice_gate":                 "title_outbound_voice_gate",
 	"assistant.outbound_compose_mode":               "title_outbound_compose_mode",
 	"assistant.outbound_doc_brief_mode":             "title_outbound_doc_brief_mode",
@@ -1394,6 +1414,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.main_background_folded":              "title_main_background_folded",
 	"assistant.fold_routine_relay_replies":          "title_fold_routine_relay_replies",
 	"assistant.main_background_holds_turn":          "title_main_background_holds_turn",
+	"assistant.main_background_to_notifications":    "title_main_background_to_notifications",
 	"assistant.main_compact_window":                 "title_main_compact_window",
 	"assistant.memory_extension_standing_bytes":     "title_memory_extension_standing_bytes",
 	"assistant.recent_task_chats":                   "title_recent_task_chats",
@@ -1444,22 +1465,4 @@ func LocalizeAgentKnowledgeSetting(entry assistantwire.Setting, lang i18n.Lang) 
 	}
 	entry.Value = i18n.T(lang, prefix+"agent_knowledge_boolean")
 	return entry
-}
-
-// ModelGroupCatalogProse is the catalog description of a model group setting named label: what get, set and test do
-// and the values set takes. larkStyle groups take an object and inherit the conversation defaults; canFollow groups
-// accept null to follow their default.
-func ModelGroupCatalogProse(label string, larkStyle, canFollow bool) (about, value string) {
-	value = "provider ID string from get's purpose.provider_ids (set and test)"
-	if larkStyle {
-		about = "model and thinking effort for " + label + " conversations; get returns the effective binding, override, revision and valid provider IDs; set waits for phone approval and writes the same record as Settings › Model configuration › " + label + "; empty provider/model/effort inherit the conversation defaults; test makes one bounded connection request and saves nothing"
-		value = `{"provider": provider ID from purpose.provider_ids, "model": model id or null, "effort": effort or null}; only fields to change, or null to clear the whole override and inherit; a provider ID string is also accepted and clears that provider's old model/effort/permission mode`
-		return about, value
-	}
-	about = "provider, model and thinking effort for this background model group; get returns the effective provider, model, effort and revision plus valid provider IDs and advertised models/efforts; set waits for phone approval, a provider change clears the old provider's model, effort and permission mode, and an object tunes model/effort on the current provider; test makes one bounded connection request and saves no model-group setting"
-	value += ", or " + `{"provider"?: provider ID from purpose.provider_ids, "model"?: model id from the provider's models list, "effort"?: effort supported by that model}` + "; only fields to change; a provider ID string clears that provider's old model/effort/permission mode"
-	if canFollow {
-		value += "; set also accepts null to clear this group's override and follow its default"
-	}
-	return about, value
 }

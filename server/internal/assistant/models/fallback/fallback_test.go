@@ -219,6 +219,10 @@ func TestValidateGraphFiveNodeCycleAndHelpers(t *testing.T) {
 	if !slices.Equal(suffix, []string{"l3"}) {
 		t.Fatalf("ExpandLimitSuffix(l2) = %v, want [l3]", suffix)
 	}
+	// A plain name is kept as configured, even the current launcher.
+	if plain := ExpandLimitSuffix(managed, "l2", []string{"l2", "chain", "x"}); !slices.Equal(plain, []string{"l2", "l3", "x"}) {
+		t.Fatalf("ExpandLimitSuffix(plain) = %v, want [l2 l3 x]", plain)
+	}
 	allSuffix, allEarlier := ChainSplitAll(managed, []string{"plain", "chain", "chain"}, "l2")
 	if !slices.Equal(allSuffix, []string{"l3"}) || !slices.Equal(allEarlier, []string{"l1"}) {
 		t.Fatalf("ChainSplitAll(l2) = (%v, %v), want ([l3], [l1])", allSuffix, allEarlier)

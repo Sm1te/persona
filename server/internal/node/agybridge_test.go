@@ -1,3 +1,5 @@
+//go:build !node_shard || node_agy
+
 package node
 
 import (
@@ -19,6 +21,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/noderunner"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/runtimepkg"
@@ -225,29 +228,6 @@ func TestAgyBridgeWakesOnExternalDisconnect(t *testing.T) {
 			t.Fatal("builtin agy did not resume within 100ms of external disconnect")
 		}
 	})
-}
-
-func startAgyHello(t *testing.T, ctx context.Context, host *RuntimeHost, instance string, metadata ...map[string]any) (net.Conn, <-chan error) {
-	t.Helper()
-	server, client := net.Pipe()
-	t.Cleanup(func() { _ = client.Close() })
-	go host.serve(ctx, server)
-	peer := rpc.New("test", client)
-	go peer.Serve(ctx, client)
-	hello := make(chan error, 1)
-	params := map[string]any{"runtime": "agy", "instance": instance}
-	if pkg, _ := runtimepkg.Load(agyPackage); pkg != nil {
-		params["companion_hash"] = pkg.Hash
-	}
-	for _, fields := range metadata {
-		for key, value := range fields {
-			params[key] = value
-		}
-	}
-	go func() {
-		hello <- peer.Call(ctx, "runtime.hello", params, nil)
-	}()
-	return client, hello
 }
 
 func TestAgyBridgeSupervisesAndYieldsToExternalRuntime(t *testing.T) {
@@ -742,21 +722,6 @@ func TestCustomAntigravityRuntimeCoexistsWithBuiltinAgy(t *testing.T) {
 	}
 }
 
-// writeAgy puts a new file at path the way an installer replaces one: written beside it, then renamed over it.
-func writeAgy(t *testing.T, path, body string) {
-	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	tmp := path + ".new"
-	if err := os.WriteFile(tmp, []byte(body), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		t.Fatal(err)
-	}
-}
-
 // The companion keeps the agy it started on until the node notices another (#14533): one replaced in place (an update)
 // or installed elsewhere with the old one removed restarts it on the agy found now; an unchanged one never does.
 func TestAgyBridgeRestartsOnANewAgyBinary(t *testing.T) {
@@ -1119,6 +1084,31 @@ func TestAgyChangeSettlesOnTwoProbes(t *testing.T) {
 	}
 }
 
+// A companion whose node ended mid-stop (a hub switch cuts a stdio node's ssh) keeps its record for the next node (#35545).
+func TestAgyBridgeReclaimsTheCompanionAnEarlierNodeLeft(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell child")
+	}
+	data, alive, began := agyCompanionTestDir(t), true, time.Now().Add(-agyYieldGrace)
+	r, err := launchHostedProcess(t.Context(), data, "agyc-0000aaaa", agyCompanionRuntime, noderunner.CommandSpec(exec.Command("sh", "-c", "trap '' TERM; exec sleep 600")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, host := &agyCompanion{runner: r, instance: "builtin-agy-4141-1-ab"}, NewRuntimeHost("test", data, filepath.Join(data, "runtime.sock"))
+	c.supervise(data, filepath.Join(data, "runtime.sock"))
+	go c.stop(data) // its term goes unanswered (TERM is ignored): it waits, as a stop its node never finished
+	waitFor(t, "the stop to begin", func() bool { _, ours := liveCompanions.Load(r.conv); return !ours })
+	t.Cleanup(swapProcessAlive(func(pid int, _ string) bool { return alive && pid == 4141 }))
+	if _, err := os.Stat(companionRecordPath(data, r.conv)); err != nil || host.replaceLeftAgy(t.Context(), began) != 0 {
+		t.Fatalf("record of a companion mid-stop: %v (its node still runs: kept)", err)
+	}
+	alive = false
+	host.replaceLeftAgy(t.Context(), began) // its node is gone: reclaimed now, before the stop's own kill
+	if listed, err := noderunner.List(t.Context(), data); err != nil || len(listed) != 0 {
+		t.Fatalf("runners after the reclaim: %v (%v)", listed, err)
+	}
+}
+
 // The companion is told the node's own program, which serves its chats' Persona tools (`<program> mcp`): a Persona
 // Link install calls it persona-node, and the companion's lookup by name found only personad (#14582).
 func TestAgyBridgeCommandPassesTheNodeProgram(t *testing.T) {
@@ -1332,16 +1322,6 @@ func TestAgyBridgePreemptsOutdatedExternalCompanion(t *testing.T) {
 			})
 		}
 	}
-}
-
-func dialAgyPeer(t *testing.T, ctx context.Context, host *RuntimeHost) (*rpc.Peer, net.Conn) {
-	t.Helper()
-	server, client := net.Pipe()
-	t.Cleanup(func() { _ = client.Close() })
-	go host.serve(ctx, server)
-	peer := rpc.New("test", client)
-	go peer.Serve(ctx, client)
-	return peer, client
 }
 
 func TestAgyBridgeOutdatedExternalSelfUpdate(t *testing.T) {

@@ -126,6 +126,7 @@ func (s *Service) suggestFrom(ctx context.Context, sessionID string, in suggestI
 }
 
 func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in suggestIn) (string, *DocChange, *SessionRef, bool, bool, *assistantwire.TwinTaskLinkResult, error) {
+	suggested := time.Now()
 	if err := in.check(); err != nil {
 		return "", nil, nil, false, false, nil, err
 	}
@@ -158,6 +159,13 @@ func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in 
 	}
 	owner := s.hello(ctx).Owner
 	composeMode := outboundComposeMode(s, ctx)
+	var draftSeq int64
+	var draftSeqKnown bool
+	if in.Kind == SuggestReply {
+		var seqErr error
+		draftSeq, seqErr = s.approvalDurable().CurrentGlobalSeq(ctx)
+		draftSeqKnown = seqErr == nil
+	}
 	b.mu.Lock()
 	var it *InboxItem
 	var from *SessionRef
@@ -642,6 +650,7 @@ func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in 
 			b.setHandling(it, back, "", now)
 		}
 	}
+	var timing *inboxreconcile.Timing
 	var shadowSnap outboundcomposeadapt.InboxShadowSnapshot
 	if in.Kind != "" && it.open() {
 		if from != nil {
@@ -662,9 +671,14 @@ func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in 
 				in.Handback, in.Text, in.Note, in.Mentions, resolvedLinks = true, hText, hNote, nil, hLinks
 			}
 		}
+		gDraftSeq, gDraftSeqKnown := draftSeq, draftSeqKnown
+		if in.Kind == SuggestReply && from == nil && it.Agent != nil && it.Agent.turnDraftSeqKnown &&
+			(it.Agent.turnDraftSeqFor == "" || it.Agent.turnDraftSeqFor == it.Agent.ProcessingTurn) {
+			gDraftSeq, gDraftSeqKnown = it.Agent.turnDraftSeq, true
+		}
 		g := &InboxSuggestion{Version: it.SuggestSeq + 1, Kind: in.Kind, Text: in.Text, Note: clip(strings.TrimSpace(in.Note), 600),
 			Handback: in.Handback, Due: in.Due, Mentions: slices.Clone(in.Mentions), Changes: in.Changes, Links: resolvedLinks, At: now, Cwd: strings.TrimSpace(in.Cwd), Conversation: from,
-			ReplyPolicy: cloneReplyPolicySnapshot(policySnap), ReplyInstruction: instructionID}
+			ReplyPolicy: cloneReplyPolicySnapshot(policySnap), ReplyInstruction: instructionID, DraftSeq: gDraftSeq, DraftSeqKnown: gDraftSeqKnown}
 		if policySnap != nil {
 			it.ReplyPolicy = cloneReplyPolicySnapshot(policySnap)
 		}
@@ -718,6 +732,7 @@ func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in 
 			it.Follow = nil
 		}
 		it.SuggestSeq++
+		timing = it.timing.ForWrite(it.Last, in.ProcessingTurn, it.SuggestSeq, from == nil)
 		it.Suggestion = g
 		if in.Kind == SuggestReply && !in.Handback && composeMode == outboundcompose.ModeShadow {
 			shadowSnap = s.snapshotInboxShadowLocked(it, owner, from, g.Version, g.Text, "")
@@ -792,7 +807,10 @@ suggestionKept:
 	// An undone suggestion gets no card, and the conversation hears it failed: the inbox must not promise what a
 	// restart would lose. Undone, the event is back where the turn found it, so handing it in again works. One that
 	// something else moved meanwhile stays (that move's save writes the row) and goes on as kept.
-	if s.saveWrites(ctx, []*inboxWrite{w}, "its suggestion"); w.undone {
+	receipt := timing.Writing(version, suggested)
+	s.saveInboxRows(ctx, []*InboxItem{it}, nil, nil, s.undoWrites([]*inboxWrite{w}, "its suggestion"), nil, false, receipt)
+	receipt.Report(w.undone, s.logf)
+	if w.undone {
 		return id, nil, from, titleIgnored, cwdFallback, linkRes, errInboxNotPersisted
 	}
 	if shadowSnap.Valid() {
@@ -943,4 +961,8 @@ func inboxItemOwnerInstruction(it *InboxItem, from *SessionRef) string {
 		}
 		return e.Kind, e.Via, e.Detail, "", "", ""
 	})
+}
+
+func (s *Service) observeInboxTiming(machine, session string, items []proto.Item) {
+	s.inbox.timings.Observe(machine, session, items, s.logf)
 }

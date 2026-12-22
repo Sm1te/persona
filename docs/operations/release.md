@@ -90,6 +90,15 @@ iOS crash reports carry instruction addresses and image UUIDs (#34818); the back
 - The token, address, organization and project reach `sentry-cli` through its environment (`SENTRY_*`), never its arguments; the script prints neither the address nor the token: a failed upload's last lines from `sentry-cli` lose every value the configuration gives (the token, the address, its user information, its host with and without the port, and the addresses the host resolves to), matched as those values, not by a pattern.
 - Not configured, no `sentry-cli`, or no dSYMs in the archive: one line saying so, exit 0. A failed upload exits 1; `release.sh` prints a warning and goes on, so TestFlight never waits for symbols.
 - Another release script (an unattended one with its own archive) runs the same command after its archive.
+- **The web app's source maps** (`scripts/release/upload_sourcemaps.py <maps> web/dist`), so the frames of the web app's
+  errors and profiles read as its source: `scripts/deploy/deploy.sh` and `scripts/release/publish.sh` build the web
+  client with `PERSONA_WEB_SOURCEMAPS` naming a temporary directory, where the build writes each script as served and
+  its map (never into `web/dist` or a binary, and the directory is removed afterwards), then upload them with
+  `sentry-cli releases new` and `sentry-cli sourcemaps upload --url-prefix ~/assets` under the release the page reports,
+  `persona-web@<hash>` (the hash of the entry script that the built web app's `index.html` loads). Same
+  `PERSONA_SYMBOLS_URL`, `_ORG`, token and `_CLI` as above, and `PERSONA_WEB_SYMBOLS_PROJECT`, the project the web
+  app's SDK sends to; the same rules for printing.
+  Not configured: one line, and the deploy or release goes on; a failed upload is one warning.
 
 ## Unattended default-branch releases
 
@@ -437,7 +446,7 @@ curl -fsSL <publish.site_url>/install.sh | sh   # install to ~/.persona/bin/pers
   `PERSONA_CORE_PACKAGES=0` leaves it out. A deploying run uploads it only with `PERSONA_PUBLISH_CORE=1`; the GitHub
   release workflows do not attach it yet ([core-install.md](core-install.md)). `install.sh --core` installs it.
 - `release.sh` runs this after uploading TestFlight. The version is `<commit>-<build number>`, matching that TestFlight release; `NO_PUBLISH=1` only releases TestFlight,
-  and no publish happens without `publish.site_url` in config. Standalone: `./scripts/release/publish.sh`; `NO_DEPLOY=1` only builds and checks (outputs in `build-publish/`). When the tag coordinator supplies `PERSONA_RELEASE_VERSION`, `publish.sh` instead uses that exact tag version, and the coordinator rejects a different manifest version before uploading assets.
+  and no publish happens without `publish.site_url` in config. Standalone: `./scripts/release/publish.sh`; `NO_DEPLOY=1` only builds and checks (outputs in `build-publish/`). A bare semantic version (`X.Y.Z` or `X.Y.Z-beta.N`, with or without the `v` prefix) is still a public release and requires `PERSONA_RELEASE_PLAN` even under `NO_DEPLOY=1`; only build/git-suffixed local and site versions (e.g. `v1.2.3-202612151001`) stay plan-free. The independent `cli-web-release.yml` dispatch generates that plan with `release_pr.py dispatch-plan` (reusing `publication_plan`; it reads `.github/release-prs/<version>.json` when present). Its `bridge` input defaults to `auto`: the committed descriptor's role is adopted when one exists, otherwise `none`; an explicit `none`/`self`/`required` must agree with the descriptor or the step fails closed. When the tag coordinator supplies `PERSONA_RELEASE_VERSION`, `publish.sh` instead uses that exact tag version, and the coordinator rejects a different manifest version before uploading assets.
 - Website-only changes (`site/`): `SITE_ONLY=1 ./scripts/release/publish.sh` skips a new build, fetches the small files of the currently published version (`VERSION`, `SHA256SUMS`, `latest.json`, `SLOT`, `install.sh`) and deploys them with the committed `site/`, leaving archives in R2 unchanged. Afterwards it checks the live small files are unchanged and every archive still exists (`HEAD` size). It refuses if there's no live `dl/SLOT` yet (a release from before R2); do one full publish first. **Don't run `wrangler deploy` directly in `site/`**: it makes `/dl/` and `install.sh` return 404 (`docs/lessons/server.md`).
 - Web dependencies always install from the official npm registry (`npm ci --registry=https://registry.npmjs.org/`, overridable with `PERSONA_NPM_REGISTRY`), ignoring local npm config. `package-lock.json` already points to the official registry; a locally configured mirror may lack packages (on 2026-11-06 it lacked `elkjs`, stopping release before web bundling).
 - **Release checks** run before the builds, not in every `go test ./...`: the runtime packages' size budget,
@@ -445,6 +454,15 @@ curl -fsSL <publish.site_url>/install.sh | sh   # install to ~/.persona/bin/pers
   `cd server && go test -tags releasecheck -count=1 -run '^TestDistBudget$' -v ./internal/runtimepkg`, prints the
   measured size and stops the release when the packages outgrow the budget. The budget only goes down, except by a
   deliberate raise in its own change. `scripts/release/build_hub_release.py` runs the same command after its tests.
+- **Release-policy ledger gate.** Before any build, `publish.sh` runs `cd server && go run ./cmd/personad release policy-check`
+  (the `cli-web-release` workflow runs the same command as an explicit step). It validates the append-only
+  `server/internal/upgrade/testdata/release-ledger.json` evidence (canonical snapshot SHA-256 per verified tag; older tags are
+  explicitly `missing_evidence`, never invented), requires the current compiled policy to match the HEAD projection, and runs
+  a deterministic directed-graph BFS proving every evidence-complete release reaches HEAD through legal edges that never raise
+  the client floor and the database floor/cutover in the same step. The coupled release-PR chain additionally validates the
+  immutable `--plan`; the ledger gate is the plan-free baseline every build path shares. The CI install harness
+  `scripts/ci/core-install.py` builds `v0.0.0-ci-*` packages and is not a release path, so it intentionally does not run the
+  gate.
 - Build four platforms (linux / darwin × amd64 / arm64), with `-tags "$(cat server/build-tags.txt)" -trimpath -s -w`, embedding `channel=release`, build number (UTC `YYYYMMDDHHMM`) and `updateURL`
   (a non-empty environment `PERSONA_UPDATE_URL`, then the config's `publish.update_url` as written, e.g. a GitHub repository's `releases/latest/download`, else `<publish.site_url>/dl`; the script notes when the binaries look somewhere other than the site it publishes to; a hub's `hub.json` `update.url` replaces it at run time, `docs/operations/hub-update.md` ("Update source")). `install.sh` is rendered from that same update base, so its downloads and the binaries' update checks cannot silently select different feeds. For GitHub's moving Latest base, the installer reads `latest.json` once and pins `SHA256SUMS` and every archive to that version's immutable tag:
   - **Web bundled into the binary** (`server/internal/hub/webdist`, `go:embed`): the hub uses it when the hub machine has no `~/.persona/web`; otherwise it still uses the directory.

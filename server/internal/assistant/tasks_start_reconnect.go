@@ -37,7 +37,7 @@ func (a *taskStartAttempt) KeyString() string {
 }
 
 func (s *Service) nodeCapability(m Device, cap string, fallback bool) bool {
-	if physical := s.physicalDevices(); physical != nil && physical.Has(m.ID) {
+	if physical := s.logicalHistory().PhysicalDevices(); physical != nil && physical.Has(m.ID) {
 		if d, ok := physical.(nodeAnnouncer); ok {
 			return d.NodeAnnounced(m.ID, cap)
 		}
@@ -59,7 +59,7 @@ func (t PlanTask) canWaitForReconnect() bool {
 func (s *Service) ensureStartAttempt(ctx context.Context, t *PlanTask, machine, launcher string) error {
 	existingMatches := t.startAttempt != nil && startfailure.AttemptMatchesBinding(t.startAttempt.Machine, machine, t.startAttempt.Launcher, launcher)
 	var persisted *taskStartAttempt
-	var persistedOpID string
+	var persistedOpID, persistedActionKey string
 	err := startfailure.EnsureAttempt(t.startAttempt != nil, existingMatches, func() (bool, error) {
 		candidate := &taskStartAttempt{Key: proto.NewStartIdempotencyKey(time.Now()), Machine: machine, Launcher: launcher, Since: t.startSince}
 		if t.CloseTabOnAccept {
@@ -70,15 +70,16 @@ func (s *Service) ensureStartAttempt(ctx context.Context, t *PlanTask, machine, 
 			if pt.TodoID == t.TodoID {
 				if pt.startAttempt == nil {
 					pt.startAttempt, pt.StartOpID, pt.Machine, pt.run = candidate, string(candidate.Key), machine, t.run
+					pt.dispatchActionKey = t.dispatchActionKey
 				}
-				persisted, persistedOpID = pt.startAttempt, pt.StartOpID
+				persisted, persistedOpID, persistedActionKey = pt.startAttempt, pt.StartOpID, pt.dispatchActionKey
 				saved = startfailure.AttemptMatchesBinding(pt.startAttempt.Machine, machine, pt.startAttempt.Launcher, launcher)
 			}
 		})
 		return saved, err
 	})
 	if err == nil && persisted != nil {
-		t.startAttempt, t.StartOpID = persisted, persistedOpID
+		t.startAttempt, t.StartOpID, t.dispatchActionKey = persisted, persistedOpID, persistedActionKey
 	}
 	return err
 }
@@ -160,7 +161,7 @@ func (s *Service) reconnectStartMachine(ctx context.Context, t PlanTask) (Device
 	if !ok || t.startAttempt != nil && m.ID != target {
 		return Device{}, false
 	}
-	if physical := s.physicalDevices(); physical != nil && physical.Has(m.ID) {
+	if physical := s.logicalHistory().PhysicalDevices(); physical != nil && physical.Has(m.ID) {
 		m.Reachable = slices.Contains(physical.ConnectedNodeIDs(), m.ID)
 	}
 	return m, true

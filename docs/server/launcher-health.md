@@ -54,6 +54,7 @@ runtime errors. Shell launchers, managed launchers and older runtimes keep their
   The main chat's conversations count as well (they run the computer's launcher under the same sign-in). Each turn a background task wakes meets the same limit again; it is recorded once.
 - Stored in the settings key `launchers.health` (Postgres), one entry per computer × launcher: success / failure, error text (redacted, truncated), error category,
   check time, consecutive failure count, repair log, state. It survives hub restarts.
+- **A `model_route` failure blocks its model, not the launcher** (#35897): the record keeps the model that could not be routed (`route_model`, from the result's model or the words after `Unknown model ID:`). A start that names another model (an explicit model, a preset's model) passes the health gates (`Component.LauncherUnusableFor`, `LauncherUnusableNowFor`, the launch resolver's unhealthy flags, the presets' `unavailable`), and the model's known aliases on the launcher count as that model. A start on the launcher's default, which is what a check runs, a failure that names no model, a second different model that cannot be routed, and every other kind (sign-in, the process, the channel) still block the whole launcher.
 - **Clean error text** (`internal/textfmt`): the check's output and a start's error arrive with the terminal's colour codes and prompt records (iTerm2 shell integration,
   zsh's `PROMPT_SP`) and with the shell's own startup noise (a gitstatus restart line, `Console output during zsh initialization`). The node strips the escapes before anything
   reads the text, then redacts and summarizes it to its error line, so a URL or IP that an escape wrapped is still redacted and the category is read off the error, not off a banner
@@ -409,6 +410,69 @@ remote, preventing the same path on another host from being selected. The Hub do
 target node resolves the path and the existing directory probe verifies it before selection or start. When the source
 workspace's Git remote is readable and a mapping exists, that path is tried before ordinary home re-homing for movable work.
 
+### Optional external memory signals
+
+The external signal paths belong to the **node**, not the Hub. A working computer reads its own files during the
+regular 10-second resource sample and sends a small summary in `MetricSample.external`; the Hub consumes the already
+retained in-memory sample and never opens those paths. Older nodes omit the field and keep the existing fail-open
+behavior. No path, host name or producer is built into the server.
+
+On each node, `PERSONA_EXTERNAL_SIGNAL_CONFIG` names a trusted local JSON file (version 1). Inject it through the
+node service environment, for example a systemd drop-in (`Environment=`) or launchd `EnvironmentVariables`; it is read when a sample is
+collected, so path changes do not require a node restart:
+
+```json
+{"version": 1,
+ "heavy_jobs_path": "/run/persona/heavy-jobs.json",
+ "heavy_jobs_ramp_seconds": 90,
+ "host_memory_path": "/run/persona/host-memory.json"}
+```
+
+The Hub-side `external_signals` map is keyed by computer id and carries the enable switch, freshness limits and the
+host freeze threshold:
+
+```json
+{"external_signals": {"machine-id": {
+  "enabled": true,
+  "heavy_jobs_max_age_seconds": 180,
+  "host_memory_min_available_bytes": 3221225472,
+  "host_memory_max_age_seconds": 30
+}}}
+```
+
+A heavy-jobs document has a sample timestamp and a `jobs` array:
+
+```json
+{"sample_unix": 1766078400, "jobs": [
+  {"id": "external-build-1", "state": "running", "started_unix": 1766078370,
+   "peak_bytes": 8589934592, "realized_memory_bytes": 2147483648, "ramp_seconds": 90}
+]}
+```
+
+`peak_bytes` (or `peak_memory_bytes` / `expected_peak_bytes`) is the expected peak. When a current/realized value is
+present (`realized_bytes`, `realized_memory_bytes`, `current_memory_bytes` or `used_memory_bytes`), the un-realized
+remainder `peak - realized` is reserved, capped by the same time-based ramp remainder so a static `realized_bytes: 0`
+cannot double-count memory already visible to the OS for the whole freshness window. Without a realized value, the
+reservation starts at the full peak at `started_unix` (or `started_at`, RFC3339) and decays linearly to zero over
+`ramp_seconds`; the job is ignored after that window because the ordinary resource sample should already include it. A per-job `ramp_seconds` overrides the node default. Repeated
+job ids are counted once. Only empty, `starting`, `admitted`, `active` and `running` states count; `done: true` and
+every unknown/terminal state are ignored. A start more than 60 seconds in the future (for example a millisecond
+timestamp in a seconds field) invalidates that job's reservation rather than pinning the full peak; smaller clock
+skew is clamped to age zero.
+
+The host-memory document carries `available_bytes` (or `available_memory_bytes` / `mem_available_bytes`) and the same
+sample timestamp fields. The Hub freezes new starts when a fresh node summary is strictly below
+`host_memory_min_available_bytes`, until a later sample recovers; this applies regardless of `dynamic_slots` mode.
+Equality passes and a zero threshold disables the freeze. Sample time comes from `sample_unix`, `timestamp_unix`,
+`updated_unix`, `sample_at`, `updated_at`, `timestamp`, or the file's modification time when none is present.
+
+Signal and node-config documents are capped at 1 MiB; signal files must be regular files and node-config paths must be
+absolute without `..`. Zero durations select 180 seconds for Hub heavy freshness, 90 seconds for the node ramp and 30
+seconds for Hub host freshness; configured ages may be up to 24 hours. Missing, unreadable, malformed, oversized or
+future-dated documents produce no node summary. At the Hub, stale summaries add no heavy reservation and never freeze
+admission. The admission decision resolves one external reading per fresh metric sample and reuses it for the hard
+memory and dynamic-slot lines; no file I/O or signal parsing happens under the admission lock.
+
 ### Time windows (#26889)
 
 Off by default. `windows` on the setting (every computer) or in `machines.<id>` (one computer) adds local-time
@@ -600,6 +664,18 @@ The model-list response optionally supplies `unavailable_models` (model ID to re
 Each failed model has a persisted cooldown: 5 minutes after its first quota failure, then 10, 20 and at most 30 minutes after subsequent failed probes. General health rounds skip it during cooldown and probe the earliest due model after expiry, even when general scans are disabled. The loop wakes at an earlier model cooldown boundary instead of adding another general five-minute tick. Actual completion still requires the computer to be online and the probe to finish. A successful probe or actual settled reply immediately clears that model's failure and backoff, including before an estimated reset or during cooldown. Other models' successes do not postpone it. Explicit user-requested tests remain available during cooldown.
 
 `resets_at` and per-model reset hints are estimates only: they neither hold a model until that date nor restore it at that date. Even a failure with an already-passed estimate remains evidence until a real success corrects it. Older records without cooldown metadata begin from their recorded check time; reading an old failed session does not restart its cooldown.
+
+A quota belongs to the account that used it up (#36260). The node folds the signed-in account into the native `agy` launcher's `quota_scope` (`server/internal/node/quota_scope.go`), so another OAuth account, or a switch between OAuth and a Gemini API key, changes the scope `launchers.list` reports. Each native Antigravity record remembers three things about the account:
+
+- `account_scope`: the account it last knew. This is the listed scope or, before any listing, the scope of the record's first evidence. A record stored before this field existed takes the native `quota_scope` it already carried. Evidence never moves it, because the node labels a republished old turn with the scope in force when it publishes it.
+- `account_seen_at`: the latest moment the hub knows that account was signed in. This is when the hub asked for a listing that named it, or the time of a usage-limit turn the hub read under that label.
+- `account_since`: the same moment for the account before. A turn no newer than it belongs to an earlier account, whatever scope it carries now.
+
+When the hub reads a list whose native scope differs from that account (`forgetPreviousAgyAccountQuota`), the switch happened after the previous account's `account_seen_at` and no later than this listing. The record takes the new account and scope, the old `account_seen_at` becomes `account_since`, and the record's revision advances, healthy or not, so a check that began before the switch cannot bring the previous account's answer in. A quota failure's model limits, resets and cooldowns are dropped, unless the new account met the limit itself: its evidence already carries the listed scope and is newer than `account_since`. Each model's success time is kept.
+
+A turn is an earlier account's (`earlierAgyAccountTurn`) when it is no newer than `account_since`, or when it carries another account's label and is no newer than `account_seen_at`. Such a turn neither restores a block nor counts as a live limit for automatic pulls (`QuotaRecoveredForSession`). A newer turn under the new label is the new account's own, even when the hub read it before the listing that showed the switch. A record whose account is unknown only learns the listed one, an unchanged account keeps its failures, and switching back does not bring an earlier account's failures back. Managed `agy@<id>` profiles already have a scope of their own.
+
+Two limits remain, because the node does not say which account ran a turn. When nothing dates the previous account (a record stored before `account_seen_at`, or one a check created since the last listing), `account_since` is the listing that showed the switch, and a limit the new account met before that listing is recorded only when it fails again. A turn of the previous account that the hub first reads after the switch, already relabelled and newer than `account_seen_at`, counts as the new account's.
 
 
 ### Manual quota query and recheck

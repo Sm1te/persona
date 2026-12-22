@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/textfmt"
+	"github.com/nwverse/persona/server/internal/timelinewire"
 	"github.com/nwverse/persona/server/internal/transcript"
 	"golang.org/x/sync/singleflight"
 )
@@ -225,25 +226,36 @@ func (c *Component) historyAfter(ctx context.Context, machine, sid string, after
 // Params are a session.items (and session.item, session.image, assistant.handoff) call's parameters as durable history
 // reads them.
 type Params struct {
-	SessionID          string   `json:"session_id"`
-	ItemID             string   `json:"item_id"`
-	Preview            int      `json:"preview"`
-	IncludeBeforeClear bool     `json:"include_before_clear"`
-	Before             *int     `json:"before_seq"`
-	After              *int     `json:"after_seq"`
-	From               *int     `json:"from_seq"`
-	Through            *int     `json:"through_seq"`
-	Limit              int      `json:"limit"`
-	Turns              int      `json:"turns"`
-	LazyImages         bool     `json:"lazy_images"`
-	SkipBackground     bool     `json:"skip_background"` // assistant.handoff: leave the background rounds out of the recent messages (prompts.BackgroundRounds)
-	FoldWork           bool     `json:"fold_work"`
-	Strict             bool     `json:"strict_read"`
-	UserInputs         bool     `json:"user_inputs"`
-	MetaOnly           bool     `json:"meta_only"`
-	Highlights         bool     `json:"highlights"`
-	PendingToolUseIDs  []string `json:"pending_tool_use_ids,omitempty"`
-	StarredItemIDs     []string `json:"starred_item_ids,omitempty"`
+	SessionID          string `json:"session_id"`
+	ItemID             string `json:"item_id"`
+	Preview            int    `json:"preview"`
+	IncludeBeforeClear bool   `json:"include_before_clear"`
+	Before             *int   `json:"before_seq"`
+	After              *int   `json:"after_seq"`
+	From               *int   `json:"from_seq"`
+	Through            *int   `json:"through_seq"`
+	Limit              int    `json:"limit"`
+	Turns              int    `json:"turns"`
+	LazyImages         bool   `json:"lazy_images"`
+	SkipBackground     bool   `json:"skip_background"` // assistant.handoff: leave the background rounds out of the recent messages (prompts.BackgroundRounds)
+	FoldWork           bool   `json:"fold_work"`
+	FoldBackground     bool   `json:"fold_background"`
+	// TimelineMeta opts this answer into source-authoritative display metadata. FoldClasses is an optional
+	// comma-separated selection; when present, only those independently movable rounds are compressed.
+	TimelineMeta bool   `json:"timeline_meta,omitempty"`
+	FoldClasses  string `json:"fold_classes,omitempty"`
+	// TurnRawLimit is an internal wider raw-item scan budget forwarded by the logical layer when it combines
+	// segments and folds background rounds itself. It is never an HTTP query parameter.
+	TurnRawLimit      int      `json:"turn_raw_limit,omitempty"`
+	Strict            bool     `json:"strict_read"`
+	UserInputs        bool     `json:"user_inputs"`
+	MetaOnly          bool     `json:"meta_only"`
+	Highlights        bool     `json:"highlights"`
+	PendingToolUseIDs []string `json:"pending_tool_use_ids,omitempty"`
+	// ActivePlanIDs are task_plan receipt ids whose plan is still open and awaiting the owner's Start. The manager
+	// injects them from its live plan state; a client-supplied set can only make folding more conservative.
+	ActivePlanIDs  []string `json:"active_plan_ids,omitempty"`
+	StarredItemIDs []string `json:"starred_item_ids,omitempty"`
 }
 
 // Page is a session.items page, as the source answers it and as durable history serves it.
@@ -264,6 +276,8 @@ type Page struct {
 	// Fallback marks durable history served when the machine is offline or the live source read failed.
 	// The page may lag behind live items.
 	Fallback bool `json:"fallback,omitempty"`
+	// TimelineEntries is present only for a negotiated timeline read and is computed before any display folding.
+	TimelineEntries []timelinewire.TimelineEntryMeta `json:"timeline_entries,omitempty"`
 }
 
 func (p Page) endSeq() int {
@@ -290,6 +304,35 @@ type historyHandoffAnswer struct {
 	} `json:"recent,omitempty"`
 }
 
+// backgroundPendingIDs resolves the O(1) active-card set for a background fold from the root-injected fleet
+// enumeration. applyBackgroundActiveBoundaries adds it to any caller-supplied set; with no injection the fold keeps
+// transcript-intrinsic boundaries plus the caller's IDs.
+func (s *Component) backgroundPendingIDs(machine, sid string) []string {
+	if s.pendingInteractions == nil {
+		return nil
+	}
+	return transcript.PendingToolUseIDsFromInteractions(s.pendingInteractions(machine, sid))
+}
+
+// backgroundOpenPlanIDs resolves the open plan-id set for a background fold from the root-injected plan reader. A nil
+// injection leaves the fold with transcript-intrinsic boundaries only.
+func (s *Component) backgroundOpenPlanIDs(ctx context.Context, machine, sid string) []string {
+	if s.openPlanIDs == nil {
+		return nil
+	}
+	return s.openPlanIDs(ctx, machine, sid)
+}
+
+// applyBackgroundActiveBoundaries unions the manager's authoritative live cards and open plans into the fold params.
+// Both sets use the same additive rule, so a partial caller-supplied pending list cannot hide another active card.
+func (s *Component) applyBackgroundActiveBoundaries(ctx context.Context, machine, sid string, p *Params) {
+	if !p.FoldBackground && !timelineRequested(*p) {
+		return
+	}
+	p.PendingToolUseIDs = append(p.PendingToolUseIDs, s.backgroundPendingIDs(machine, sid)...)
+	p.ActivePlanIDs = append(p.ActivePlanIDs, s.backgroundOpenPlanIDs(ctx, machine, sid)...)
+}
+
 // Answer covers both manager-internal reads and hub-proxied node calls. It
 // leaves live execution and strict source exports on the runtime, and serves
 // user-input indexes from durable history only when coverage is complete and fresh.
@@ -307,6 +350,9 @@ func (s *Component) Answer(ctx context.Context, machine, method string, raw json
 	var p Params
 	if json.Unmarshal(raw, &p) != nil || p.SessionID == "" || p.Strict {
 		return nil, false, nil
+	}
+	if p.FoldBackground || timelineRequested(p) {
+		s.applyBackgroundActiveBoundaries(ctx, machine, p.SessionID, &p)
 	}
 	defer func() {
 		if handled && err == nil {
@@ -443,6 +489,14 @@ func (s *Component) Answer(ctx context.Context, machine, method string, raw json
 			case deltaPersisted:
 				if res.updated != nil {
 					h = res.updated
+					if res.commitPending {
+						// Only the committed prefix landed; the live projection tail is not exported yet. Keep the
+						// change pending (do not noteDeltaSynced), wake the sweep for a later settle, and fall through
+						// to the live source read so the projection tail is displayed immediately at this revision.
+						s.Wake()
+						s.startDeltaUpgrade(ctx, st, machine, p.SessionID, h, res)
+						break
+					}
 					if res.summaryPending {
 						s.Wake()
 					} else {
@@ -470,7 +524,15 @@ func (s *Component) Answer(ctx context.Context, machine, method string, raw json
 	}
 	params := map[string]any{}
 	_ = json.Unmarshal(raw, &params)
-	delete(params, "fold_work") // persist source blocks, never display folds
+	delete(params, "fold_work")       // persist source blocks, never display folds
+	delete(params, "fold_background") // persist raw rounds, never display the background placeholder
+	delete(params, timelinewire.MetaQuery)
+	delete(params, timelinewire.FoldClassesQuery)
+	// The source node needs the larger internal raw scan budget to cross dozens of compressed patrol rounds in one
+	// turns request; the manager folds the raw page afterwards. Unknown to older nodes, which keep the 2000 default.
+	if (p.FoldBackground || p.FoldClasses != "") && p.Turns > 0 && p.After == nil && p.Through == nil && p.Before == nil {
+		params["turn_raw_limit"] = transcript.BackgroundRawScanLimit
+	}
 	sourceRevision := int64(0)
 	if current, known := s.host.ListedSession(ctx, machine, p.SessionID); known {
 		sourceRevision = current.Rev
@@ -499,15 +561,72 @@ func (s *Component) Answer(ctx context.Context, machine, method string, raw json
 	case <-time.After(historyStoreWait):
 	case <-ctx.Done():
 	}
-	source.Items = FinalizeItems(source.Items, p)
+	source = FinalizePage(source, p)
 	out, err := json.Marshal(source)
 	return out, true, err
 }
 
-// FinalizeItems folds the work and strips the image data of a page's items as p asks.
+// FinalizePage projects timeline metadata from the raw page and then applies the legacy display transforms. The
+// metadata is computed before folding so its anchors still describe the source round. Unnegotiated pages never gain
+// a field or change their item behavior.
+func FinalizePage(page Page, p Params) Page {
+	tailTruncated := pageTailTruncated(page, p)
+	if timelineRequested(p) {
+		opts := backgroundFoldOptions(page.Items, p).WithPageTailTruncated(tailTruncated)
+		page.TimelineEntries = transcript.TimelineEntries(page.Items, opts)
+	}
+	page.Items = finalizeItems(page.Items, p, tailTruncated)
+	return page
+}
+
+// pageTailTruncated reports that newer items beyond the loaded page were not part of this read, so its final round
+// cannot claim a stable complete range. A forward cursor is likewise not an ordinary latest-tail read.
+func pageTailTruncated(page Page, p Params) bool {
+	return page.MoreAfter || page.More || p.Before != nil && *p.Before > 0 || p.Through != nil || p.After != nil
+}
+
+func timelineRequested(p Params) bool {
+	return p.TimelineMeta || p.FoldClasses != ""
+}
+
+func backgroundFoldOptions(items []proto.Item, p Params) transcript.BackgroundFoldOptions {
+	return transcript.NewBackgroundFoldOptions(p.PendingToolUseIDs, transcript.TailRoundLive(items)).
+		WithActivePlanIDs(p.ActivePlanIDs)
+}
+
+func selectedFoldClasses(raw string) map[timelinewire.TimelineEntryClass]bool {
+	if raw == "" {
+		return nil
+	}
+	selected := map[timelinewire.TimelineEntryClass]bool{}
+	for _, part := range strings.Split(raw, ",") {
+		class := timelinewire.TimelineEntryClass(strings.TrimSpace(part))
+		if class.Valid() && class != timelinewire.TimelineEntryClassUnknown && class != timelinewire.TimelineEntryClassProtected {
+			selected[class] = true
+		}
+	}
+	return selected
+}
+
+// FinalizeItems folds the work and strips the image data of a page's items as p asks. Background folding runs first
+// across whole rounds, so a background placeholder never leaves nested in-turn folds behind; ordinary real-user
+// turns then go through the existing FoldWork rules unchanged.
 func FinalizeItems(items []proto.Item, p Params) []proto.Item {
+	return finalizeItems(items, p, pageTailTruncated(Page{}, p))
+}
+
+func finalizeItems(items []proto.Item, p Params, tailTruncated bool) []proto.Item {
+	latest := p.Before == nil || *p.Before <= 0
+	if (p.FoldBackground || p.FoldClasses != "") && p.After == nil && p.Through == nil && !p.Strict {
+		opts := backgroundFoldOptions(items, p).WithPageTailTruncated(tailTruncated)
+		if p.FoldClasses != "" {
+			items = transcript.FoldBackgroundSelected(items, opts, selectedFoldClasses(p.FoldClasses))
+		} else {
+			items = transcript.FoldBackground(items, opts)
+		}
+	}
 	if p.FoldWork && p.After == nil && p.Through == nil {
-		if p.Before == nil || *p.Before <= 0 {
+		if latest {
 			items = transcript.FoldWorkLatest(items)
 		} else {
 			items = transcript.FoldWork(items)
@@ -697,7 +816,16 @@ func (c *Component) historyPage(ctx context.Context, st PageStore, h *db.Convers
 	}
 	requestedFrom, requestedThrough := from, through
 	from, through = max(from, span.From), min(through, span.Through)
+	backgroundScan := p.FoldBackground && p.Turns > 0 && newest
 	limit := histguard.LogicalPageLimit(p.Through != nil, p.After != nil, p.Turns, p.Limit)
+	if backgroundScan {
+		// Background compression spends one output slot per whole patrol round, so the internal raw scan needs the
+		// full bounded allowance (up to the store's 10000-row cap) to cross 29+ rounds.
+		limit = transcript.BackgroundRawScanLimit
+		if p.TurnRawLimit > 0 && p.TurnRawLimit <= transcript.BackgroundRawScanLimit {
+			limit = p.TurnRawLimit
+		}
+	}
 	read, cancel := c.DurableRead(ctx)
 	rows, err := st.ConversationItems(read, h.MachineID, h.SessionID, h.History, from, through, limit, newest)
 	cancel()
@@ -708,14 +836,34 @@ func (c *Component) historyPage(ctx context.Context, st PageStore, h *db.Convers
 	windowRows := rows
 	if p.Turns > 0 && newest {
 		start, seen := len(rows), 0
-		for start > 0 && seen < min(p.Turns, 10) {
-			start--
-			if transcript.IsPagePrompt(rows[start].Item) {
-				seen++
+		if backgroundScan {
+			// ConversationItems returns the bounded newest window in ascending seq order; scan it backwards with
+			// the shared raw scanner so background rounds count as one output slot instead of consuming the budget.
+			raw := make([]proto.Item, len(rows))
+			for i := range rows {
+				raw[i] = rows[i].Item
 			}
-		}
-		for start > 0 && rows[start].Item.Seq == rows[start-1].Item.Seq {
-			start--
+			ascStart, promptSeen, capped := transcript.ScanBackgroundTurnWindow(raw, min(p.Turns, 10), transcript.BackgroundRawScanLimit)
+			seen = promptSeen
+			if capped {
+				// The raw scan cap stopped early: keep every bounded raw row as the compressed summary and mark older.
+				start = 0
+			} else {
+				start = ascStart
+			}
+			for start > 0 && rows[start].Item.Seq == rows[start-1].Item.Seq {
+				start--
+			}
+		} else {
+			for start > 0 && seen < min(p.Turns, 10) {
+				start--
+				if transcript.IsPagePrompt(rows[start].Item) {
+					seen++
+				}
+			}
+			for start > 0 && rows[start].Item.Seq == rows[start-1].Item.Seq {
+				start--
+			}
 		}
 		if !allowPartial && seen < min(p.Turns, 10) && len(rows) < limit && from > requestedFrom {
 			return nil, false, false, false
@@ -764,7 +912,7 @@ func (c *Component) historyPage(ctx context.Context, st PageStore, h *db.Convers
 		answer.More = pageTo < min(*p.Through, *h.TailSeq)
 		answer.MoreAfter = false
 	}
-	answer.Items = FinalizeItems(answer.Items, p)
+	answer = FinalizePage(answer, p)
 	out, err = json.Marshal(answer)
 	return out, coveragePartial, payloadIncomplete, err == nil
 }
@@ -1188,11 +1336,34 @@ func (c *Component) Remember(ctx context.Context, st PageStore, machine, sid str
 	}
 	tail := (p.Before == nil || *p.Before <= 0) && p.Through == nil && !page.MoreAfter && fullyCommitted
 	items := append([]proto.Item(nil), persistItems...)
-	// A watermark-bounded page with no newly committed sequence has nothing durable to write. The full live page
-	// is still shown by the caller; skip the store rather than writing an invalid empty range. Runtimes without a
-	// watermark keep the historical behavior (an empty equal-range page still confirms the tail).
+	// A watermark-bounded page with an uncommitted tail and no newly committed sequence has nothing durable to
+	// write: skip the store rather than writing an invalid empty range (the full live page is still shown by the
+	// caller). When the page's proven end is fully committed, an empty equal-range page confirms tail_seq and
+	// advances revision just as runtimes without a watermark do.
+	//
+	// A generation replacement is the exception: even with an empty committed prefix it must reach
+	// PutConversationPage so the new history atomically replaces the old generation's coverage/items/navigation
+	// (the transaction deletes the old rows). Returning early would leave the previous generation's state live.
+	generationSwitch := previous != nil && page.History != expected
 	if page.CommittedToSeq != nil && (len(items) == 0 || persistThrough <= from) {
-		return nil
+		if !generationSwitch {
+			if !fullyCommitted {
+				return nil
+			}
+		} else {
+			probeCtx, cancelProbe := context.WithTimeout(persistCtx, historyUpgradeTimeout)
+			generation, err := c.Generation(probeCtx, machine, sid, persistThrough)
+			cancelProbe()
+			if err != nil {
+				return err
+			}
+			if generation == "" {
+				return ErrGenerationUnavailable
+			}
+			if generation != page.History {
+				return db.ErrConversationHistoryChanged
+			}
+		}
 	}
 	through = persistThrough
 	upgradeCtx, cancelUpgrades := context.WithTimeout(persistCtx, historyUpgradeTimeout)

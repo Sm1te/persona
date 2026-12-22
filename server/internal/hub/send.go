@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/causaltrace"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -204,8 +205,7 @@ func (h *Hub) sendMessage(w http.ResponseWriter, r *http.Request, m *Machine) {
 		p = said
 	}
 	id, _ := p["client_msg_id"].(string)
-	timing, r := hubttft.Begin(r, h.logger, proto.SendTraceID(id), started) // a client operation's goes on (clientops.go)
-	timing.Mark("hub_received", true)
+	timing, r := hubttft.Received(r, h.logger, id, started) // a client operation's goes on (clientops.go)
 	if id == "" {
 		h.sendMessageOnce(w, r, m, p)
 		return
@@ -271,7 +271,7 @@ var reservedSendFields = []string{
 	"share_mode",
 	"share_delegation",
 	"relay_from", // who wrote a relayed message, which only a manager names (node/claudepeer.go peerVoice, #25790)
-	"relay_from_machine", "relay_from_runtime",
+	"relay_from_machine", "relay_from_runtime", "clear_content_taint", "content_taint",
 	"relay_from_session", // the conversation a held message's card tells when the owner declines it (#25941)
 }
 
@@ -319,10 +319,10 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 	if !terminal && !strict && channel.FromClientMsgID(clientMsgID, []string{"voice"}) == "voice" {
 		r = h.withVerifiedVoiceOrigin(r)
 	}
-	if isText && strings.TrimSpace(text) != "" || p["images"] != nil {
+	indirect := viaMarked(p["via"]) // Siri or the share sheet: delivered, but not the owner's own input (project review, user_spoke)
+	if !terminal && !indirect && (isText && strings.TrimSpace(text) != "" || p["images"] != nil) {
 		r = h.captureHumanSubmission(r, text)
 	}
-	indirect := viaMarked(p["via"]) // Siri or the share sheet: delivered, but not the owner's own input for project review
 	stripReservedSendFields(p)
 	var start freshStart
 	fresh := false
@@ -373,15 +373,15 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 			SessionRef: assistantwire.SessionRef{MachineID: m.cfg.ID, SessionID: sid},
 			At:         time.Now().UTC(),
 			Sender:     assistantwire.UserSpokeSenderOther,
+			Indirect:   indirect,
 		}
 		if person && !terminal {
 			spoke.Sender = assistantwire.UserSpokeSenderPerson
 		}
-		// A person's own app supplies the text for every conversation, including a supervisor / direction
-		// conversation: its needs_user decision cards are answered there too, and this event reaches the manager
-		// before the message is persisted, so the text cannot be recovered from transcript history at this point.
-		// The text carries the send's client_msg_id, the same id its session.assistant_sent names: a choice that
-		// must not settle before delivery waits for it (#13041).
+		// A person's own app supplies the text for every conversation, a supervisor or direction one too (its needs_user
+		// cards are answered there): this event reaches the manager before the message is persisted, so the text cannot
+		// be recovered from transcript history yet. It carries the send's client_msg_id, the id its
+		// session.assistant_sent names: a choice that must not settle before delivery waits for it (#13041).
 		if isText && person {
 			spoke.Text = text
 			spoke.ClientMsgID = wireids.ClientMsgID(clientMsgID)
@@ -494,6 +494,9 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), clientop.SendWait(p, row))
 	defer cancel()
+	if assistantConv {
+		ctx = context.WithValue(ctx, contentTaintAttestedKey{}, true)
+	}
 	id, _ := p["client_msg_id"].(string)
 	if ch := channel.FromClientMsgID(id, []string{"voice"}); ch != "" {
 		h.channelNoted(ch, m.cfg.ID, sid) // a voice conversation's errand (docs/extensions/channels.md "Source markers")
@@ -532,8 +535,22 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 			h.modelUsed(h.sessionOwner(m.cfg.ID, sid), m.cfg.ID, launcher, picked)
 		}
 	}
+	deliver := h.deliverOnce
+	if apply, _ := p["apply_switch"].(bool); apply { // a switch to the other engine makes a session under an id its node picks
+		end, asked := h.carrying(w, r, m, true) // an owner's start (#33523): its answer names none, so under way unless refused
+		if !asked {
+			return
+		}
+		deliver = func(ctx context.Context, m *Machine, p map[string]any) (int, []byte, string) {
+			status, body, outcome := h.deliverOnce(ctx, m, p)
+			if state, _, _ := clientop.ConvergeSendResult(status, body); state == proto.MessageSendFailed { // nothing typed: none made
+				end(false, "", nil)
+			}
+			return status, body, outcome
+		}
+	}
 	if id == "" {
-		status, body, outcome := h.deliverOnce(ctx, m, p)
+		status, body, outcome := deliver(ctx, m, p)
 		body = withLauncherNote(status, body, note)
 		if assistantConv {
 			h.conversationSent(m.cfg.ID, sid, "", status, body, outcome)
@@ -587,7 +604,7 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 		f.status, f.body = laterBody(nil)
 	default:
 		var outcome string
-		f.status, f.body, outcome = h.deliverOnce(ctx, m, p)
+		f.status, f.body, outcome = deliver(ctx, m, p)
 		if strict && f.status == http.StatusOK {
 			if outcome == sendDelivered && annotationSendConfirmed(f.body, m.cfg.ID, sid) {
 				f.body, _ = json.Marshal(map[string]string{"delivered": "yes", "machine_id": m.cfg.ID, "session_id": sid})
@@ -668,29 +685,22 @@ func (h *Hub) linkSentTodo(ctx context.Context, m *Machine, todoID, sid string, 
 // (nothing typed: refused, offline, failed before typing).
 func (h *Hub) deliverOnce(ctx context.Context, m *Machine, p map[string]any) (int, []byte, string) {
 	var out json.RawMessage
-	hubttft.TimingOf(ctx).Mark("dispatch_started", true)
 	sid, _ := p["session_id"].(string)
-	sentAt := time.Now()
-	if sid != "" {
-		// Arm before calling the node so fast streaming deltas emitted while session.send is still
-		// in flight are captured; definitive non-delivery or queued responses disarm below.
-		h.ttft.Arm(m.cfg.ID, sid, sentAt)
-	}
-	err := m.call(ctx, "session.send", p, &out)
-	hubttft.TimingOf(ctx).Mark("node_returned", err == nil)
+	turn := h.ttft.Dispatch(ctx, m.cfg.ID, sid) // definitive non-delivery or queued responses disarm below
+	tp := cmp.Or(hubttft.TimingOf(ctx).Trace(), causaltrace.TraceparentOf(ctx))
+	err := m.call(rpc.WithLineage(rpc.WithTrace(ctx, tp), rpc.LineageID(causaltrace.LineageOf(ctx))), "session.send", p, &out)
+	turn.Returned(err == nil)
 	switch outcome := sendOutcome(err); {
 	case err == nil:
 		if sid != "" && sendReturnedQueued(out) {
-			h.ttft.Disarm(m.cfg.ID, sid, sentAt)
+			turn.Disarm()
 		}
 		if len(out) == 0 {
 			out = json.RawMessage("{}")
 		}
 		return http.StatusOK, append(out, '\n'), outcome
 	case rpcCodeOf(err) == devicewire.CodeHeld && holdOf(ctx) != nil:
-		if sid != "" {
-			h.ttft.Disarm(m.cfg.ID, sid, sentAt)
-		}
+		turn.Disarm()
 		// The machine's manager holds it until the computer is back (withHold, #10661): nothing was typed, it goes by
 		// itself, and a retry of the id is answered as kept (sendLater). Only for a send that asked to be held: any other
 		// held answer is an ordinary refusal, never a kept message its client cannot draw.
@@ -702,7 +712,7 @@ func (h *Hub) deliverOnce(ctx context.Context, m *Machine, p map[string]any) (in
 		return status, body, outcome
 	default:
 		if sid != "" && outcome == "" {
-			h.ttft.Disarm(m.cfg.ID, sid, sentAt)
+			turn.Disarm()
 			err = m.withSendDialog(ctx, sid, err)
 		}
 		if outcome == "" && errors.Is(err, errManagerOffline) {

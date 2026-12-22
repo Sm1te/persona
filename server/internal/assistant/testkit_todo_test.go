@@ -843,10 +843,9 @@ func setDirectionSetting(s *Service, session, value string) chan directionSettin
 	return done
 }
 
-func answerDirectionSettingCard(t *testing.T, s *Service, id string, allow bool) {
+func answerDirectionSettingCard(t *testing.T, s *Service, id string, allow bool, want ...string) {
 	t.Helper()
-	raw, _ := json.Marshal(proto.Resolution{Allow: &allow})
-	if _, err := s.Action(context.Background(), Action{Op: "answer", InteractionID: id, Answer: raw}); err != nil {
+	if _, err := s.Action(context.Background(), Action{Op: "answer", InteractionID: id, Answer: standingJSON(t, proto.Resolution{Allow: &allow})}); !answerEnded(err, strings.Join(want, "")) {
 		t.Fatal(err)
 	}
 }
@@ -2042,28 +2041,20 @@ func setupHandoffFixture(t *testing.T, store Store, srcLauncher, srcAgent, srcPe
 	e.f.mu.Unlock()
 
 	todo, err := e.s.createTaskTodo(ctx, "Fix auth token refresh race", "Investigate and fix the refresh race.", "m1", "", "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
 	brief, err := e.s.putTaskBrief(ctx, briefRecord{
 		StartedBy: briefByOwner, Conversation: "m1", Goal: "Eliminate duplicate refresh calls under concurrent 401s",
 		Request:  &BriefRequest{Text: "Fix the refresh race and add regression tests", At: time.Now().UTC()},
 		DoneWhen: []string{"go test -race passes", "no duplicate refresh requests"}, OutOfBounds: []string{"Do not change wire schema"},
 	}, todo.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := e.s.linkTodoAgent(ctx, todo.ID, "box", srcSess.SessionID, todo.Title, "/code/app", srcAgent); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
+	mustDo(t, e.s.linkTodoAgent(ctx, todo.ID, "box", srcSess.SessionID, todo.Title, "/code/app", srcAgent))
 	if st := e.s.todoDB(); st != nil {
 		_, err := st.InsertTodoDecision(ctx, db.TodoDecisionRow{
 			ID: "dec_1", TodoID: todo.ID, Question: "How should refresh be serialized?", Choice: "Single-flight per token key",
 			Reason: "Avoids lock contention across unrelated tokens", Source: db.DecisionCard, CreatedAt: time.Now().UTC(),
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
+		mustDo(t, err)
 	}
 	srcSess.MachineID = "box"
 	srcSess.Cwd = "/code/app"
@@ -2974,9 +2965,7 @@ func seedTodos(t *testing.T, database *db.DB, rows ...db.TodoRow) {
 
 // newTodo makes a todo through the API, its id.
 func (e *todoEnv) newTodo(title string) string {
-	var created struct{ Todo Todo }
-	_ = json.Unmarshal(e.must("POST", "/api/v1/todos", `{"title":"`+title+`"}`).Body.Bytes(), &created)
-	return created.Todo.ID
+	return e.create(title).ID
 }
 
 // todoTool runs one of the todo tools from conversation conv1.
@@ -2988,12 +2977,8 @@ func (e *todoEnv) tool(name string, args map[string]any) (string, error) {
 // todoByID is the todo as the apps read it now.
 func (e *todoEnv) todo(id string) (Todo, bool) {
 	e.t.Helper()
-	var res struct{ Todos []Todo }
-	_ = json.Unmarshal(e.must("GET", "/api/v1/todos", "").Body.Bytes(), &res)
-	for _, t := range res.Todos {
-		if t.ID == id {
-			return t, true
-		}
+	if row := e.get(id); row != nil {
+		return *row, true
 	}
 	return Todo{}, false
 }
@@ -4308,4 +4293,39 @@ func useAdmissionSettings[T AdmissionSettings | string](t *testing.T, s *Service
 		}
 	}
 	s.admission.cached, s.admission.at = &cfg, time.Now()
+}
+
+func armStopAnswer(e *todoEnv, err error) {
+	e.t.Helper()
+	e.f.answerNode(deviceSessionStop, func(string, json.RawMessage) (any, error) {
+		return map[string]any{"stopped": false}, err
+	})
+}
+
+// stopCallIDs reads every session.stop target from the fake's recorded calls (custom node answers do
+// not populate f.stopped).
+func stopCallIDs(e *todoEnv) []string {
+	e.t.Helper()
+	e.f.mu.Lock()
+	defer e.f.mu.Unlock()
+	var ids []string
+	for _, c := range e.f.calls {
+		if c.Method != deviceSessionStop {
+			continue
+		}
+		var p struct {
+			SessionID string `json:"session_id"`
+		}
+		_ = json.Unmarshal(c.Params, &p)
+		ids = append(ids, p.SessionID)
+	}
+	return ids
+}
+
+func assertOneStopFor(t *testing.T, e *todoEnv, wantID string) {
+	t.Helper()
+	ids := stopCallIDs(e)
+	if len(ids) != 1 || ids[0] != wantID {
+		t.Fatalf("session.stop targets = %v, want exactly [%s]", ids, wantID)
+	}
 }

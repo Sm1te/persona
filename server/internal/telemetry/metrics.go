@@ -2,9 +2,11 @@ package telemetry
 
 import (
 	"context"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -20,9 +22,11 @@ type instruments struct {
 	extensionCalls                               metric.Int64Counter
 	extensionTime                                metric.Int64Histogram
 	webTiming, webShift                          metric.Int64Histogram
+	relayPulls                                   metric.Int64Counter
 
 	extensionMu      sync.Mutex
 	extensionMethods map[string]map[string]bool // by extension id, the methods sent apart in this run
+	busNative        atomic.Bool                // set once BusFrame records natively; suppresses totals() regex double-count
 }
 
 // An extension's methods (an HTTP relay's routes, which its callers choose) are sent apart up to extensionMostMethods
@@ -52,7 +56,8 @@ func newInstruments(m metric.Meter) *instruments {
 		extensionCalls: counter(metricExtensionCalls),
 		extensionTime:  histogram(metricExtensionTime, 1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000),
 		webTiming:      histogram(metricWebTiming, 50, 100, 200, 500, 1000, 2000, 2500, 4000, 8000, 15000, 30000),
-		webShift:       histogram(metricWebShift, 10, 50, 100, 250, 500, 1000)}
+		webShift:       histogram(metricWebShift, 10, 50, 100, 250, 500, 1000),
+		relayPulls:     counter(metricRelayPulls)}
 }
 
 // extensionMethod is method as extension id's calls send it: itself while it is one of the id's first
@@ -101,6 +106,47 @@ func ExtensionCall(id, method string, took time.Duration, failed bool) {
 	in.extensionCalls.Add(context.Background(), 1, attrs)
 	if took >= 0 {
 		in.extensionTime.Record(context.Background(), took.Milliseconds(), attrs)
+	}
+}
+
+// RelayPull records one pull of a node's spans by its manager, while metrics are on: outcome is what it got, one of
+// persona.relay.outcome's values ("ok", "empty", "refused", "error"); another is not recorded.
+func RelayPull(outcome string) {
+	if in := meterOf(); in != nil && slices.Contains(keyRelayOutcome.values, outcome) {
+		in.relayPulls.Add(context.Background(), 1, metric.WithAttributes(attribute.String(keyRelayOutcome.name, outcome)))
+	}
+}
+
+// BusFrame records one hub↔manager bus frame directly into OTel counters without PERSONA_BUS_STATS=1
+// log-line regex parsing. Once called, totals() still consumes "bus traffic minute=" lines (preventing
+// OTel log leakage) while skipping counter additions so PERSONA_BUS_STATS=1 never double-counts.
+func BusFrame(inbound bool, kind, name string, frameBytes int) {
+	in := meterOf()
+	if in == nil {
+		return
+	}
+	in.busNative.Store(true)
+	dir := "out"
+	if inbound {
+		dir = "in"
+	}
+	switch kind {
+	case "event", "method", "reply":
+	default:
+		kind = "method"
+	}
+	if name == "" {
+		name = "unknown"
+	}
+	attrs := metric.WithAttributes(
+		attribute.String(keyBusDirection.name, dir),
+		attribute.String(keyBusKind.name, kind),
+		attribute.String(keyBusName.name, name),
+	)
+	ctx := context.Background()
+	in.busFrames.Add(ctx, 1, attrs)
+	if frameBytes > 0 {
+		in.busSize.Add(ctx, int64(frameBytes), attrs)
 	}
 }
 
@@ -163,6 +209,9 @@ func (in *instruments) totals(message string) bool {
 	}
 	ctx := context.Background()
 	if bus {
+		if in.busNative.Load() {
+			return true
+		}
 		kind, name := "method", f["method"]
 		if ev, ok := f["event"]; ok {
 			kind, name = "event", ev

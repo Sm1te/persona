@@ -581,7 +581,7 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 		}
 		for i, g := range kept {
 			// Keep the matching turn end with the reply wake so they still coalesce when the sender is ready.
-			if supervisionSignalNeedsRevalidation(g) || replyTodos[g.Todo] && agentSendReplyCovered(g.Kind) {
+			if supervisionSignalNeedsRevalidation(g) || replyTodos[g.Todo] && supervisequeue.AgentSendReplyCovered(g.Kind) {
 				reval = append(reval, g)
 			} else {
 				queueableEntries = append(queueableEntries, entries[i])
@@ -797,7 +797,7 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 			s.ackSupervisePending(list)
 			return false
 		}
-		if s.refusedDirect(ctx, toMachine, to, msg, err) {
+		if s.refusedDirectRelay(ctx, toMachine, to, &msg, err) {
 			accepted = true // retire this delivery while keeping the task available for review
 			return true
 		}
@@ -855,8 +855,8 @@ func digestRelayMsg(kept []superviseSignal, now time.Time) relayMsg {
 // directRelayBlocked reports whether msg can't go into conversation to directly now and has to queue instead: c is
 // the node's session for to (listed: it has one).
 func (s *Service) directRelayBlocked(ctx context.Context, machine string, c proto.Session, listed bool, to string, msg relayMsg) bool {
-	return !listed || c.Starting || supervisequeue.HoldForSession(&c, msg.Tool == superviseTool, msg.Continuation) ||
-		s.relayReplacing(to) || s.relayHasUnresolvedSupervision(to) || s.directionClearInProgress(ctx, machine, to) ||
+	return !listed || c.Starting || s.conversationExecutionView(machine, to, c, false).SuppressDirectSend() || supervisequeue.HoldForSession(&c, msg.Tool == superviseTool, msg.Continuation) ||
+		s.relayReplacing(to) || s.relayHasUnresolvedSupervision(to) || s.logicalHistory().DirectionClearInProgress(ctx, machine, to) ||
 		!msg.Interject && (c.Status == proto.StatusWorking || s.relayWaits(to, msg))
 }
 
@@ -871,10 +871,14 @@ func (s *Service) digestDirectBlocked(ctx context.Context, machine, to string, k
 	return s.directRelayBlocked(ctx, machine, c, listed, to, msg)
 }
 
+func (g superviseSignal) deadlineWake() bool {
+	return (g.Kind == sigStuck || g.Kind == sigStuckEscalated) && supervisequeue.OverdueSignal(g.Key)
+}
+
 // supervisionSignalNeedsRevalidation reports whether an untried signal must stay in pending for delivery-time
 // revalidation rather than being persisted into a rendered queued relay.
 func supervisionSignalNeedsRevalidation(g superviseSignal) bool {
-	return g.matterWake() || g.Kind == sigAdmissionWait || g.Kind == sigParkContactDue || g.Kind == sigParkPRReviewDue || g.Kind == sigPRConflict || g.Kind == sigDraftPR || g.Kind == sigPREvent || g.Kind == sigDecisionReply || g.Kind == sigTopicFollowup ||
+	return g.deadlineWake() || g.matterWake() || g.Kind == sigAdmissionWait || g.Kind == sigParkContactDue || g.Kind == sigParkPRReviewDue || g.Kind == sigPRConflict || g.Kind == sigDraftPR || g.Kind == sigPREvent || g.Kind == sigDecisionReply || g.Kind == sigTopicFollowup ||
 		g.Kind == sigAgentSendReplies ||
 		g.Kind == sigNeedsUserExternalInfo && g.PREventID != "" ||
 		g.Kind == sigInbox && g.Inbox != nil && g.Inbox.ToAgent == "unhandled"
@@ -925,7 +929,7 @@ func (s *Service) queueDigest(to string, msg relayMsg, kept []superviseSignal, a
 			continue // a newer one of its kind went out meanwhile
 		}
 		delete(b.sent, id)
-		if !s.agentSendReplyWakeCurrent(g) {
+		if _, valid := s.agentSendReplyStillValid(g, false); !valid {
 			continue
 		}
 		if cur, ok := b.pending[id]; !ok {
@@ -1051,12 +1055,16 @@ func (s *Service) digestEntryChecked(ctx context.Context, g superviseSignal, web
 func (s *Service) digestEntryForCurrentSignal(ctx context.Context, g superviseSignal, web string) (prompts.SuperviseEntry, bool, bool) {
 	if g.matterWake() {
 		st, _ := s.store().(truth.WakeReader)
-		return truth.WakeEntry(ctx, st, g.Todo, g.Kind, g.Key, g.To, s.settings(ctx).Main, answerLanguage(s.hello(ctx).Locale), truth.WakeOptions{Web: web, Route: s.JobRoute, Name: func(id string) string { return s.originDisplayName(ctx, s.settings(ctx), id) }})
+		entry, deliver, retry := truth.WakeEntry(ctx, st, g.Todo, g.Kind, g.Key, g.To, s.settings(ctx).Main, answerLanguage(s.hello(ctx).Locale), truth.WakeOptions{Web: web, Route: s.JobRoute, Name: func(id string) string { return s.originDisplayName(ctx, s.settings(ctx), id) }})
+		if g.Kind == truth.Unattended && s.parkedMatter(g.Todo, time.Now()) {
+			return prompts.SuperviseEntry{}, false, false
+		}
+		return entry, deliver, retry
 	}
 	if g.BgJob != nil {
 		return bgjob.DigestEntry(ctx, s, *g.BgJob, g.Kind, g.To, web)
 	}
-	if g.TaskResultID != "" {
+	if g.TaskResultID != "" || g.ordinaryTaskReview() {
 		if current, err := s.taskResultSignalCurrent(ctx, g); !current || err != nil {
 			return prompts.SuperviseEntry{}, false, err != nil
 		}
@@ -1181,6 +1189,7 @@ func (s *Service) todoReadyDigestEntry(ctx context.Context, g superviseSignal, w
 		Quiet:    t.Quiet,
 		Detail:   detail,
 		TodoReady: &prompts.SuperviseTodoReady{
+			ResumeAgent:    todoHasActiveAgent(t) && (t.waitingAfter() || t.parkedAfter()),
 			PartOf:         t.PartOf,
 			Notes:          clip(strings.TrimSpace(t.Notes), 2000),
 			Satisfied:      prereqs,
@@ -1270,7 +1279,7 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 		}
 		v = &Supervision{} // a failed start or reporting conversation has no ledger and grants no acceptance authority
 	}
-	if !triedQueued && routineSupervisionSuppressed(t, g, time.Now()) {
+	if !triedQueued && s.relays.timings().routineSupervisionSuppressed(t, g, time.Now()) {
 		return prompts.SuperviseEntry{}, false, false
 	}
 	if s.ownerCardSuppressesIdle(t, g) {
@@ -1855,8 +1864,6 @@ func (s *Service) agentSendRepliesDigestEntry(ctx context.Context, g superviseSi
 	s.setEntryTaskContext(ctx, t, web, &e)
 	return e, true, false
 }
-
-func agentSendReplyCovered(kind string) bool { return supervisequeue.AgentSendReplyCovered(kind) }
 
 func coalesceAgentSendReplyEntries(list []prompts.SuperviseEntry) []prompts.SuperviseEntry {
 	return supervisequeue.CoalesceAgentSendReplyEntries(list)

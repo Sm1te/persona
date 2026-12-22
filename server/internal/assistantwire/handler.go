@@ -243,6 +243,9 @@ type UserSpokeParams struct {
 	// Sender is person for input from a person's own app, including a first message sent with a start.
 	// The hub sends other for other senders and the Agent-message route. Older hubs omit it.
 	Sender UserSpokeSender `json:"sender,omitempty"`
+	// Indirect is true when the message carried a non-empty via marker (Siri, the share sheet, a voice handover), so
+	// the manager preserves external-data-turn marks whatever order the events arrive in.
+	Indirect bool `json:"indirect,omitempty"`
 }
 
 // CountsAsPersonInput reports whether this event records session engagement. An omitted sender keeps the
@@ -432,6 +435,7 @@ type StartEnded struct {
 	Code      string            `json:"code,omitempty"`
 	Data      json.RawMessage   `json:"data,omitempty"`
 	Started   *StartedSession   `json:"started,omitempty"`
+	Start     StartKey          `json:"start,omitempty"`
 }
 
 // AgentStartResultID identifies one node dispatch, including a refusal with no session.

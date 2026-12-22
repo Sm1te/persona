@@ -260,6 +260,9 @@ type InboxThreadPageParams struct {
 // sender options across enabled CapOutboundSend connectors before showing an
 // outbound approval card or sender picker.
 type InboxOutboundPrepareParams struct {
+	// IncludeGroupBot opts message_send into the paired bot when the CLI connector is absent.
+	// Inbox replies and other callers keep their own sender sets.
+	IncludeGroupBot bool                            `json:"include_group_bot,omitempty"`
 	Connector       string                          `json:"connector,omitempty"`
 	Channel         string                          `json:"channel"`
 	Target          string                          `json:"target"`
@@ -326,6 +329,8 @@ type InboxOutboundSendParams struct {
 	Mentions       []connectorwire.OutboundMention `json:"mentions,omitempty"`
 	ReplyTo        string                          `json:"reply_to,omitempty"`
 	ReplyInThread  bool                            `json:"reply_in_thread,omitempty"`
+	AccountScope   string                          `json:"account_scope,omitempty"`
+	ChatScope      connectorwire.OutboundChatScope `json:"chat_scope,omitempty"`
 }
 
 // InboxOutboundSendResult carries the single-channel delivery outcome and
@@ -875,6 +880,13 @@ type InboxNeedsYou struct {
 	Count           int   `json:"count"`
 	Unread          *int  `json:"unread,omitempty"` // absent from older managers
 	HasOpenHandoffs *bool `json:"has_open_handoffs,omitempty"`
+}
+
+// InboxChainMessage is one message of a received batch.
+type InboxChainMessage struct {
+	Sender string     `json:"sender,omitempty"`
+	Text   string     `json:"text"`
+	At     *time.Time `json:"at,omitempty"`
 }
 
 // InboxChanged is EventInboxChanged's params: the items that changed and were stored (the extension manager tells the

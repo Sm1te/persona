@@ -35,11 +35,22 @@ func ChangedMachines(old, now map[string]assistantwire.SessionView) []string {
 // SameListView compares the fields that drive session list refreshes for a matched session ID.
 // Direction changes are published by the direction tree.
 func SameListView(a, b assistantwire.SessionView) bool {
-	return a.MachineID == b.MachineID && a.Title == b.Title && a.Archived == b.Archived &&
+	return a.MachineID == b.MachineID && a.Title == b.Title && a.Archived == b.Archived && a.ListedInAgents == b.ListedInAgents &&
 		a.Origin == b.Origin && a.OriginRef == b.OriginRef && a.OpenedBy == b.OpenedBy && a.Supervising == b.Supervising &&
 		(a.Direction != nil) == (b.Direction != nil) &&
 		slices.Equal(a.Tags, b.Tags) && slices.Equal(a.Queued, b.Queued) &&
 		slices.EqualFunc(a.Undelivered, b.Undelivered, sameUndelivered) && sameModelPick(a.ModelPick, b.ModelPick)
+}
+
+// UnreadInputsChanged reports whether a snapshot changed what the lists' Unread projection reads of it, so every list
+// is told again: the supervised tasks' quiet Unread, read with no rule on, and, only while an opt-in quiet rule is on
+// (rulesOn), the readiness, profile protection and inbox ownership AssistantProtected reads. With every rule off no
+// row reads them, and a list told again unchanged is a whole list copied for nothing.
+func UnreadInputsChanged(rulesOn, oldReady, ready bool, old, cur *assistantwire.Profile, oldInbox, inbox map[string]bool) bool {
+	if (old != nil && old.SupervisedTasksQuietUnread) != (cur != nil && cur.SupervisedTasksQuietUnread) {
+		return true
+	}
+	return rulesOn && (oldReady != ready || ProfileProtectionChanged(old, cur) || InboxChanged(oldInbox, inbox))
 }
 
 // ProfileProtectionChanged reports whether profile fields governing Unread quiet/protection rules changed.

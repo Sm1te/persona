@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
+	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
@@ -217,6 +218,7 @@ type InboxItem struct {
 	// OwnerResponse is the user's reply or reaction in the source a connector reported as evidence and the settle pass
 	// has yet to judge (inbox_owner_response.go), kept, not listed. A newer move replaces or clears it.
 	OwnerResponse *connectorwire.OwnerResponse `json:"owner_response,omitempty"`
+	timing        inboxreconcile.Stages
 	// ArrivedAt is the clock here when the item first held Last (ArrivedOf), as listed or saved: a bulk "Done" over a
 	// filter leaves what arrived after the list it acted on (inbox_bulk.go). Rows stored before have UpdatedAt.
 	ArrivedOf string    `json:"arrived_of,omitempty"`
@@ -345,7 +347,7 @@ func (it *InboxItem) listed() InboxItem {
 	c.VisibilityContentRefs = nil
 	c.ReplyInstruction, c.RejectedReplyDraft = nil, ""
 	c.RejectedReplyDrafts = nil
-	c.ArrivedAt = time.Time{}
+	c.ArrivedAt, c.timing = time.Time{}, inboxreconcile.Stages{}
 	c.Meta, c.Group, c.MailReceipts = nil, nil, nil
 	if c.Connector != nil && c.Connector.OwnerPromise != nil {
 		connector := *c.Connector
@@ -371,7 +373,7 @@ func (it *InboxItem) listed() InboxItem {
 		f := *it.Follow
 		c.Follow = &f
 	}
-	c.Chain = listedChain(it)
+	c.Chain, c.Preview = listedChain(it), it.sourcePreview()
 	c.Related = slices.Clone(it.Related)
 	c.Handoffs = listedHandoffs(it.Handoffs)
 	if it.Handling != nil {
@@ -387,7 +389,7 @@ func (it *InboxItem) listed() InboxItem {
 		g.TargetStale = !g.Handback && it.Mail == nil && g.MailTarget == nil && replySuggestionTargetChanged(it, &g)
 		g.Mentions, g.Changes, g.Links, g.Cwd = slices.Clone(g.Mentions), slices.Clone(g.Changes), slices.Clone(g.Links), ""
 		g.MailTarget = nil // the reply's internal conflict check, not a client's target to choose
-		g.Owner, g.SourceOf, g.ReplyInstruction, g.ToneCard = nil, "", "", proto.ToneCardRef{}
+		g.Owner, g.SourceOf, g.ReplyInstruction, g.ToneCard, g.DraftSeq, g.DraftSeqKnown = nil, "", "", proto.ToneCardRef{}, 0, false
 		g.OnDemand, g.ReplyPublicationPending, g.ReplyPublicationFailed, g.ComposeAnnotated = false, false, false, false
 		g.ReplyPolicy, g.TelemetryLintReport = nil, nil
 		g.InboxSuggestionOffers = suggestionOffers(&g)

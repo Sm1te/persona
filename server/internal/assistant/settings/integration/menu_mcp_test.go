@@ -307,19 +307,12 @@ func TestMCPMenuCASConflict(t *testing.T) {
 		st.beforeCAS = func() {
 			g.Put(t, st, settings.ProfileKey, assistant.Settings{PinnedDirectionsMigrated: true, UILabs: w.UILabs{MainContextMenu: w.LabOff}})
 		}
-		if args == menuBatch {
-			answerCard(t, t.Context(), s, card.ID, true)
-		} else {
-			answerCardExpectEnded(t, t.Context(), s, card.ID, true)
-		}
-		res := <-done
-		text := labResultText(res)
-		if args == menuBatch {
-			if !strings.Contains(text, "applied 1 of 2") || strings.Contains(text, "Nothing was applied") || !strings.Contains(g.ReadRow(t, st, "web.fonts.sans").JSON, "inter") {
-				t.Fatalf("partial outcome: %s", text)
-			}
-		} else if !strings.Contains(text, "fresh approval") {
+		answerCardExpectEnded(t, t.Context(), s, card.ID, true)
+		if text := labResultText(<-done); !strings.Contains(text, "fresh approval") {
 			t.Fatalf("lost comparison: %s", text)
+		}
+		if ok, err := st.Setting(t.Context(), "web.fonts.sans", new(json.RawMessage)); err != nil || ok {
+			t.Fatalf("conflict left a font change: saved=%v err=%v", ok, err)
 		}
 		st.check(t, h, 1, 0, 2, w.LabOff)
 	}
@@ -381,7 +374,11 @@ func TestMCPMenuRestartPostgres(t *testing.T) {
 			restarted.FleetUp(ctx)
 			// FleetUp also broadcasts the initial sidebar under the same event type.
 			eventsBefore := hub.events.Load()
-			answerCard(t, ctx, restarted, card.ID, true)
+			if tc.stale { // the restored apply finds the source changed and applies nothing: the answer is 410 (#35410)
+				answerCardExpectEnded(t, ctx, restarted, card.ID, true)
+			} else {
+				answerCard(t, ctx, restarted, card.ID, true)
+			}
 			if _, err := restarted.Action(ctx, assistant.Action{Op: "answer", InteractionID: card.ID, Answer: json.RawMessage(`{"allow":true}`)}); err == nil {
 				t.Fatal("duplicate approval succeeded")
 			}

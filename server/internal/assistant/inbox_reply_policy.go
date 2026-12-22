@@ -42,18 +42,13 @@ const (
 
 var errReplyPolicyDenied = errCannotReply
 
-// replyPolicyCategories and forcedReplyRoutes are the root aliases of the pure
-// legacy-schema tables that moved to inboxsend (#34788, Lanes I1/I2).
+// replyPolicyCategories is the root alias of the pure legacy-schema table that moved to inboxsend (#34788, Lanes I1/I2).
 var (
 	replyPolicyCategories = inboxsend.LegacyReplyPolicyCategories
-	forcedReplyRoutes     = inboxsend.ForcedLegacyReplyRoutes
 )
 
-// validReplyRoute is the root forwarder of inboxsend.ValidLegacyReplyRoute (#34788, Lane I1).
-func validReplyRoute(route string) bool {
-	return inboxsend.ValidLegacyReplyRoute(route)
-}
-
+// validReplyRoute was the root forwarder of inboxsend.ValidLegacyReplyRoute (#34788, Lane I1);
+// callers now use the shared rule directly.
 // validReplyPolicyConfig is the root forwarder of
 // inboxsend.ValidLegacyReplyPolicyConfig (#34788, Lane I1).
 func validReplyPolicyConfig(cfg *assistantwire.InboxReplyPolicyConfig) bool {

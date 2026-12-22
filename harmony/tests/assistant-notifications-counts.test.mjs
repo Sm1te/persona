@@ -21,11 +21,11 @@ registerHooks({
         './HubRepository', './MutationStore', './TaskRouteCompat', './Compatibility', './InteractionDecision',
         '../core/RequestSource', '../core/ClientLocale', '../core/Domain', '../core/AgentEvents', '../core/ConversationPlan',
         '../core/ScopePolicy', '../core/StorageOwnership', '../core/MessageContent',
-        '../core/MessageImageGallery', '../core/TranscriptCache', '../core/BackgroundActivity',
-        '../core/ChatSendFeedback', '../core/DictationLanguage', '../core/HubDictationWire', './AgentAttention',
+        '../core/MessageImageGallery', '../core/TranscriptCache', '../core/FeedCacheSync', '../core/BackgroundActivity',
+        '../core/ChatSendFeedback', '../core/DictationLanguage', '../core/HubDictationWire', '../core/UnreadQuietRules', './AgentAttention',
         './SessionArchive', './SessionRelations', '../core/WorkPresentation', '../core/HubModules',
         '../core/XiaoYiActions', '../core/NextSuggestions', '../core/RewindEdit',
-        '../core/CardReplyPlace', '../core/SideRequest', '../core/WithdrawnMessages',
+        '../core/CardReplyPlace', '../core/SideRequest', '../core/WithdrawnMessages', '../core/InterjectionPlacement',
         '../core/PhoneInterfaceStyle', '../core/ChatForwardWire', '../core/Markdown',
         '../core/SessionSnapshot', '../core/HubCompat', '../core/CountsView', '../core/NotificationSettings',
         '../core/TokenUsage', '../core/QuestionReads', '../core/AssistantSearch', '../core/SidebarNavigation',
@@ -33,7 +33,7 @@ registerHooks({
         '../core/MeshPairing', '../core/HubRoutePreferences', '../core/AssistantWatches', '../core/SupervisionFleet',
         '../core/OfflineArchiveSearch', '../core/OfflineOutboxQueue',
         '../core/TurnChanges', '../core/BotmuxSettings', '../core/ConversationOrder', '../core/ConversationPins',
-        '../core/FollowUpDelivery', '../core/PendingWriteSummary'
+        '../core/FollowUpDelivery', '../core/PendingWriteSummary', '../core/RuntimeMemoryBudget'
       ].includes(specifier)) {
         const base = new URL(specifier, context.parentURL);
         return { url: base.href + (existsSync(new URL(base.href + '.ts')) ? '.ts' : '.ets'), shortCircuit: true };
@@ -1212,7 +1212,7 @@ test('Localization, QuickCommandPalette, Settings search, UI wiring, and wire-sc
   assert.doesNotMatch(indexSrc, /shell\.rail\.notifications/);
   assert.match(indexSrc, /openInboxHistory/);
   assert.match(indexSrc, /shell\.menu\.notifications/);
-  assert.match(indexSrc, /action:open_notifications/);
+  assert.match(readEts('models/ShellNavigationCommands.ets'), /'action:open_notifications': host\.openInboxHistory\(\)/);
 
   const inboxSrc = readEts('components/InboxWorkspacePage.ets');
   assert.match(inboxSrc, /AssistantNotificationsPage/);

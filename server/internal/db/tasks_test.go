@@ -586,6 +586,37 @@ func TestTaskPlansMadeSince(t *testing.T) {
 			t.Fatalf("row = %+v", r)
 		}
 	}
+	windowed, err := d.TaskPlansMadeSinceWindow(ctx, base, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got = nil
+	for _, r := range windowed {
+		if r.Conversation == prefix {
+			got = append(got, strings.TrimPrefix(r.ID, prefix+"_")+":"+r.State)
+		}
+	}
+	if strings.Join(got, ",") != "3:dismissed,4:started" {
+		t.Fatalf("bounded since = %v", got)
+	}
+	recent := TaskPlanRow{ID: prefix + "_old_recent", Conversation: prefix, State: "started", CreatedAt: base.Add(-31 * 24 * time.Hour),
+		UpdatedAt: base.Add(2 * time.Hour), Tasks: json.RawMessage(`[{"title":"Recently started old plan"}]`)}
+	if err := d.CreateTaskPlan(ctx, recent); err != nil {
+		t.Fatal(err)
+	}
+	windowed, err = d.TaskPlansMadeSinceWindow(ctx, base, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got = nil
+	for _, r := range windowed {
+		if r.Conversation == prefix {
+			got = append(got, strings.TrimPrefix(r.ID, prefix+"_")+":"+r.State)
+		}
+	}
+	if strings.Join(got, ",") != "old_recent:started" {
+		t.Fatalf("activity window = %v; want the recently started old plan", got)
+	}
 
 	// The queue uses the update window plus durable queue records: the first plan was created before base but updated
 	// inside it. A stale serialized queue survives a long outage; a stale plan without one stays excluded. The open plan
@@ -611,7 +642,7 @@ func TestTaskPlansMadeSince(t *testing.T) {
 			got = append(got, strings.TrimPrefix(r.ID, prefix+"_")+":"+r.State)
 		}
 	}
-	if strings.Join(got, ",") != "stale_queued:started,0:started,1:started,3:dismissed,4:started" {
+	if strings.Join(got, ",") != "stale_queued:started,0:started,1:started,3:dismissed,4:started,old_recent:started" {
 		t.Fatalf("queue candidates = %v", got)
 	}
 }
@@ -837,4 +868,46 @@ func TestTaskPlansHasQueueAndSourceVersion(t *testing.T) {
 	if forTodo, err := d.TaskPlansQueuedForTodo(ctx, n1Todo); err != nil || len(forTodo) != 1 || forTodo[0].ID != n1ID {
 		t.Fatalf("TaskPlansQueuedForTodo missed N-1 plan: %+v, %v", forTodo, err)
 	}
+}
+
+func TestPendingTaskPlansDeferredPermissions(t *testing.T) {
+	d, ctx := open(t), t.Context()
+	at := time.Now().UTC().Truncate(time.Microsecond)
+	id := fmt.Sprintf("partial_%d", at.UnixNano())
+	task := TaskPlanRow{ID: id, Conversation: id, State: "started", Tasks: json.RawMessage(`[{"todo_id":"running"},{"permission_deferred":true}]`), CreatedAt: at, UpdatedAt: at}
+	if err := d.CreateTaskPlan(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	check := func(want bool) {
+		t.Helper()
+		plans, err := d.PendingTaskPlans(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, p := range plans {
+			if p.ID == id {
+				found = true
+			}
+		}
+		if found != want {
+			t.Fatalf("pending = %v, want %v", found, want)
+		}
+		items, err := d.FeedPending(ctx, id, at.Add(-time.Minute), at.Add(time.Minute), false, 0, "", 50)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if (len(items) == 1 && items[0].PlanID == id) != want {
+			t.Fatalf("pending feed = %+v, want %v", items, want)
+		}
+		if auto, err := d.TaskPlansForAutomaticRelease(ctx, id); err != nil || len(auto) != 0 {
+			t.Fatalf("partial enters automatic release: %v %v", auto, err)
+		}
+	}
+	check(true)
+	ok, err := d.UpdateTaskPlan(ctx, id, "started", "started", json.RawMessage(`[{"todo_id":"running"},{"todo_id":"resumed"}]`), at.Add(time.Second))
+	if err != nil || !ok {
+		t.Fatalf("resume: %v, %v", ok, err)
+	}
+	check(false)
 }

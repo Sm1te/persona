@@ -47,6 +47,8 @@ type turnMark struct {
 
 // StatusSnapshot is a point-in-time read-only copy of Book fields for self-check.
 type StatusSnapshot struct {
+	recovery             assistantwire.SelfCheckStallRecovery
+	idle                 assistantwire.SelfCheckIdleCapacity
 	firstSweepAt         time.Time
 	lastSweepAt          time.Time
 	lastSweepOutcome     assistantwire.SelfCheckAutopullOutcome
@@ -123,6 +125,9 @@ func NewDeletedTodoEvent(id, notes, directionID, supervisor, origin string, land
 // replenish state cache, sweep outcomes, and fair round-robin cursor.
 // Book.mu is a strict leaf lock: never held across store, RPC, or logging I/O.
 type Book struct {
+	recovery             assistantwire.SelfCheckStallRecovery
+	incidents            map[string]incident
+	recoveryDirty        bool
 	mu                   sync.Mutex
 	persistMu            sync.Mutex
 	lastWake             map[string]time.Time
@@ -143,6 +148,12 @@ type Book struct {
 	maxPerTick           int
 	replenishCooldown    time.Duration
 	replenishMaxPerTick  int
+
+	// Platform-idle consumption history and debounce state. Guarded by mu.
+	idleLastCheck     time.Time
+	idleQuota         []idleQuotaSample
+	idleFirstEligible time.Time
+	idle              assistantwire.SelfCheckIdleCapacity
 }
 
 // Now returns the current time using any injected clock or time.Now.
@@ -497,7 +508,9 @@ func (b *Book) EnsureReplenishLoaded(ctx context.Context, st SettingStore, logf 
 		return false
 	}
 	b.mu.Lock()
+	flushMerged := false
 	if !b.replenishLoaded {
+		flushMerged = len(b.replenishState) > 0
 		if b.replenishState == nil {
 			b.replenishState = map[string]replenishDirState{}
 		}
@@ -511,6 +524,9 @@ func (b *Book) EnsureReplenishLoaded(ctx context.Context, st SettingStore, logf 
 		b.replenishLoaded = true
 	}
 	b.mu.Unlock()
+	if flushMerged {
+		b.SaveReplenishState(ctx, st, logf)
+	}
 	return true
 }
 
@@ -703,6 +719,8 @@ func (b *Book) StatusSnapshot() StatusSnapshot {
 		cd = DirectionCooldown
 	}
 	return StatusSnapshot{
+		idle:                 b.idle,
+		recovery:             b.recovery,
 		firstSweepAt:         b.firstSweepAt,
 		lastSweepAt:          b.lastSweepAt,
 		lastSweepOutcome:     b.lastSweepOutcome,
@@ -941,6 +959,34 @@ func (b *Book) ClearReplenishTurn(canonMachine, sessionID string) {
 	deleteTurnMarks(b.replenishTurns, canonMachine, sid, key, false)
 }
 
+func turnMarkActive(m map[string]turnMark, canonMachine, sid, key string, now time.Time) bool {
+	if len(m) == 0 {
+		return false
+	}
+	if canonMachine != "" {
+		for _, k := range [2]string{key, "\x00" + sid} {
+			if mark, ok := m[k]; ok {
+				if WithinRecentWindow(mark.at, now, TurnHoldMax) {
+					return true
+				}
+				delete(m, k)
+			}
+		}
+		return false
+	}
+	suffix := "\x00" + sid
+	for k, mark := range m {
+		if !strings.HasSuffix(k, suffix) {
+			continue
+		}
+		if WithinRecentWindow(mark.at, now, TurnHoldMax) {
+			return true
+		}
+		delete(m, k)
+	}
+	return false
+}
+
 // ReplenishTurnActive reports whether (canonMachine, sessionID) has a fresh replenishment turn mark.
 func (b *Book) ReplenishTurnActive(canonMachine, sessionID string) bool {
 	sid, key := turnKey(canonMachine, sessionID)
@@ -950,29 +996,7 @@ func (b *Book) ReplenishTurnActive(canonMachine, sessionID string) bool {
 	now := b.Now()
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if len(b.replenishTurns) == 0 {
-		return false
-	}
-	if canonMachine != "" {
-		if mark, ok := b.replenishTurns[key]; ok {
-			if WithinRecentWindow(mark.at, now, TurnHoldMax) {
-				return true
-			}
-			delete(b.replenishTurns, key)
-		}
-		return false
-	}
-	suffix := "\x00" + sid
-	for k, mark := range b.replenishTurns {
-		if !strings.HasSuffix(k, suffix) {
-			continue
-		}
-		if WithinRecentWindow(mark.at, now, TurnHoldMax) {
-			return true
-		}
-		delete(b.replenishTurns, k)
-	}
-	return false
+	return turnMarkActive(b.replenishTurns, canonMachine, sid, key, now)
 }
 
 // MarkQuietTurn marks (canonMachine, sessionID) as woken during quiet hours so non-P0 notifications are suppressed.
@@ -1015,29 +1039,7 @@ func (b *Book) QuietTurnActive(canonMachine, sessionID string) bool {
 	now := b.Now()
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if len(b.quietTurns) == 0 {
-		return false
-	}
-	if canonMachine != "" {
-		if mark, ok := b.quietTurns[key]; ok {
-			if WithinRecentWindow(mark.at, now, TurnHoldMax) {
-				return true
-			}
-			delete(b.quietTurns, key)
-		}
-		return false
-	}
-	suffix := "\x00" + sid
-	for k, mark := range b.quietTurns {
-		if !strings.HasSuffix(k, suffix) {
-			continue
-		}
-		if WithinRecentWindow(mark.at, now, TurnHoldMax) {
-			return true
-		}
-		delete(b.quietTurns, k)
-	}
-	return false
+	return turnMarkActive(b.quietTurns, canonMachine, sid, key, now)
 }
 
 // ConsumeQuietTurn clears and reports whether (canonMachine, sessionID) had an active quiet-hours mark.
@@ -1054,9 +1056,11 @@ func (b *Book) ConsumeQuietTurn(canonMachine, sessionID string) bool {
 	}
 	if canonMachine != "" {
 		mark, ok := b.quietTurns[key]
+		fallback, fallbackOK := b.quietTurns["\x00"+sid]
 		delete(b.quietTurns, key)
 		delete(b.quietTurns, "\x00"+sid)
-		return ok && WithinRecentWindow(mark.at, now, TurnHoldMax)
+		return (ok && WithinRecentWindow(mark.at, now, TurnHoldMax)) ||
+			(fallbackOK && WithinRecentWindow(fallback.at, now, TurnHoldMax))
 	}
 	suffix := "\x00" + sid
 	active := false

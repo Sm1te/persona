@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -35,7 +36,6 @@ const admissionSettingsKey = "assistant.admission"
 // the tighter memory line and its own process cap; every other computer gets the generic line. All are overridable in
 // the setting, per machine, without naming any machine in code.
 const (
-	admissionMaxSwapPercent      = admissionline.DefaultMaxSwapPercent
 	admissionDarwinSwapBudgetNum = admissionline.DarwinSwapBudgetNum
 	admissionDarwinSwapBudgetDen = admissionline.DarwinSwapBudgetDen
 	recommendMinMemoryBytes      = placementrank.RecommendMinMemoryBytes
@@ -183,8 +183,7 @@ func (s *Service) admissionSettings(ctx context.Context) AdmissionSettings {
 }
 
 func (s *Service) admissionEnabled(ctx context.Context) bool {
-	v := s.admissionSettings(ctx)
-	return v.Enabled == nil || *v.Enabled
+	return admissionline.AdmissionEnabled(s.admissionSettings(ctx))
 }
 
 // limitsForAt resolves the lines for machineID and the starting task's direction and project at one instant: the
@@ -195,6 +194,9 @@ func (s *Service) limitsForAt(ctx context.Context, now time.Time, machineID, dir
 	osName, nodeTimezone, isHub := s.admissionMachineFacts(ctx, machineID)
 	eff := admissionline.EffectiveLimits(cfg, machineID, osName, isHub, nodeTimezone, now, s.location(ctx))
 	lim := eff.Limits()
+	if s.devs != nil {
+		lim.UseExternalSignals(admissionline.ResolveExternalSignals(cfg.ExternalSignals, machineID, s.devs.Canonical(machineID)))
+	}
 	return admissionLimits{Limits: lim, DirectionCap: s.directionCap(ctx, direction, project, cfg),
 		MinMemoryExplicit: eff.MinMemoryExplicit(), Dynamic: admissionline.DynamicSlotsMode(cfg)}
 }
@@ -206,9 +208,7 @@ func (s *Service) admissionMachineFacts(ctx context.Context, machineID string) (
 	if s.devs != nil {
 		if m, _, _ := s.devs.MachineResources(machineID); m != nil {
 			osName = machinePlatformOS(m)
-			if m.System != nil {
-				nodeTimezone = m.System.Timezone
-			}
+			nodeTimezone = loadadmit.MachineTimezone(m)
 		}
 	}
 	return osName, nodeTimezone, isHub
@@ -253,7 +253,7 @@ func (s *Service) machineFacts(machineID string) (facts loadadmit.ResourceFacts,
 	if sample == nil {
 		return loadadmit.ResourceFacts{}, true, admissionline.Message("assistant-tasks.admission_no_metrics")
 	}
-	if time.Since(time.Unix(sample.T, 0)) > admissionSampleFresh {
+	if obs := sample.ObservedAt(); obs.IsZero() || time.Since(obs) > admissionSampleFresh {
 		return loadadmit.ResourceFacts{}, true, admissionline.Message("assistant-tasks.admission_stale")
 	}
 	cores := 0
@@ -269,7 +269,7 @@ func (s *Service) machineFacts(machineID string) (facts loadadmit.ResourceFacts,
 }
 
 // dynamicSlots evaluates headroom from the current facts plus recent-start and claim reservations.
-func (s *Service) dynamicSlots(machineID string, facts loadadmit.ResourceFacts, lim admissionLimits, claims int) loadadmit.Result {
+func (s *Service) dynamicSlots(machineID string, facts loadadmit.ResourceFacts, lim admissionLimits, claims int, resolved ...loadadmit.ExternalReading) loadadmit.Result {
 	budget := loadadmit.SessionBudget(lim.Workload, lim.SessionMemoryBytes())
 	reserved := loadadmit.ReservedMemory(s.admission.reservations.Memory(machineID, time.Now()), claims, budget)
 	var samples []float64
@@ -277,7 +277,7 @@ func (s *Service) dynamicSlots(machineID string, facts loadadmit.ResourceFacts, 
 		samples = s.admission.loads.Observe(machineID, facts.SampleT(), *facts.Load1())
 	}
 	in := loadadmit.SlotInput(facts, lim.Workload, lim.MinMemory(), reserved, lim.MaxSwap(), samples).
-		WithSessionMemory(lim.SessionMemoryBytes())
+		WithSessionMemory(lim.SessionMemoryBytes()).WithExternalReading(loadadmit.ExternalReadingFromFacts(facts, lim.ExternalSignals(), time.Now(), resolved...))
 	return loadadmit.Evaluate(in)
 }
 
@@ -336,7 +336,7 @@ func (s *Service) machineViolationWith(p *placement, machineID string, lim admis
 	// line counts working sessions from the fleet snapshot when one exists, not idle runtime processes.
 	working, hasWorking := s.workingSessions(machineID)
 	memory := loadadmit.NewMemoryPolicy(lim.MinMemory(), lim.Workload, lim.SessionMemoryBytes(),
-		s.admission.reservations.Memory(machineID, time.Now()), claims)
+		s.admission.reservations.Memory(machineID, time.Now()), claims, loadadmit.ExternalFromFacts(facts, lim.ExternalSignals(), time.Now()))
 	for _, v := range loadadmit.CoreViolations(facts, lim.MinMemory(), lim.MaxProcs(), lim.LoadPerCore(), lim.MaxSwap(),
 		claims, working, hasWorking, memory) {
 		hit(admissionline.Message(v.Key(), v.Args()))
@@ -357,7 +357,7 @@ func (s *Service) machineViolationWith(p *placement, machineID string, lim admis
 		hit(admissionline.Message(v.Key(), v.Args()))
 	}
 	if lim.Dynamic == admissionline.DynamicSlotsOn {
-		slots := s.dynamicSlots(machineID, facts, lim, claims).Total()
+		slots := s.dynamicSlots(machineID, facts, lim, claims, memory.ExternalReading()).Total()
 		if slots < 1 {
 			hit(admissionline.Message("assistant-tasks.admission_slots", i18n.Args{
 				"workload": firstNonEmpty(lim.Workload, loadadmit.WorkloadStandard)}))
@@ -440,6 +440,7 @@ func (s *Service) rankedAdmissionCandidates(ctx context.Context, except string, 
 			continue
 		}
 		score = score.WithFreeSlots(s.dynamicSlots(d.ID, facts, lim, claims).Total())
+		score = placementrank.ApplyContextManifestBonus(ctx, s.devs, d.ID, score)
 		if p != nil {
 			c := p.candidate(d.ID)
 			loadRate, avail, ratio, act := score.LoadPerCore(), facts.Available(), score.SlotRatio(), working
@@ -531,6 +532,7 @@ func (s *Service) admissionRefused(ctx context.Context, task *PlanTask, directio
 	if reason == nil || !admissionline.SharedLimit(reason) && (task == nil || !task.noRecommendation) {
 		var suitable func(Device) bool
 		if task != nil {
+			ctx = placementrank.WithManifestConstraints(ctx, task.PlacementConstraints)
 			from, _ := s.machineByName(ctx, machineID)
 			suitable = func(alt Device) bool {
 				if verdict, ok := s.currentPlacementMachineVerdict(alt.ID, s.placementNow()); ok && verdict.Level == placementMachineVerdictBlocked && task.placementForceReason() == "" {
@@ -558,18 +560,6 @@ func (s *Service) admissionRefused(ctx context.Context, task *PlanTask, directio
 			"machine": machine, "reason": reason.Text(s.lang(ctx)), "recommend": recommend}),
 		reason: reason, recommended: recommended,
 	}
-}
-
-// checkAgentStart is the agent_start tool's machine-level and launcher-group check without a claim: run it before the
-// phone confirmation card so the user is never asked to approve a start that will be refused. launcher is the one the
-// start runs (startLauncher already applied).
-func (s *Service) checkAgentStart(ctx context.Context, machineID, launcher string) error {
-	return s.checkAgentStartInPool(ctx, machineID, launcher, "")
-}
-
-func (s *Service) checkAgentStartInPool(ctx context.Context, machineID, launcher, pool string) error {
-	_, err := s.placeStart(ctx, &PlanTask{Machine: machineID, Launcher: launcher, Pool: pool}, placementPreflight)
-	return err
 }
 
 // admitAgentStart re-checks the (possibly rerouted) target and atomically reserves its machine slot. The release runs
@@ -737,8 +727,9 @@ func (s *Service) directionCountLocked(direction string) int {
 }
 
 // groupCountLocked counts open non-idle tasks with a working linked Agent matching g's scope (every computer when
-// unscoped, or member computers when machine-scoped). Each task counts once; the fleet snapshot is read after
-// releasing the todo read lock.
+// unscoped, or member computers when machine-scoped). A pool group leaves out tasks and sessions another pool started
+// (pool_owners.go). Each task counts once; the fleet snapshot and ownership book are read after releasing the todo
+// read lock.
 func (s *Service) groupCountLocked(g admissionline.GroupCap) int {
 	m := g.Matcher(s.canonical)
 	if m.Empty() {
@@ -746,6 +737,7 @@ func (s *Service) groupCountLocked(g admissionline.GroupCap) int {
 	}
 	type linkedAgent struct{ machine, session string }
 	var tasks [][]linkedAgent
+	var taskIDs []string
 	s.todos.mu.RLock()
 	for _, t := range s.todos.todos {
 		if t.DoneAt != nil || t.Cancelled() || directionIdle(t) {
@@ -759,13 +751,21 @@ func (s *Service) groupCountLocked(g admissionline.GroupCap) int {
 		}
 		if len(agents) > 0 {
 			tasks = append(tasks, agents)
+			taskIDs = append(taskIDs, t.ID)
 		}
 	}
 	s.todos.mu.RUnlock()
 	n := 0
-	for _, agents := range tasks {
+	for i, agents := range tasks {
+		owner := ""
+		if g.Pool() != "" {
+			owner = s.todoPool(taskIDs[i])
+		}
 		for _, a := range agents {
 			if canon := s.canonical(a.machine); m.AllowsMachine(canon) {
+				if g.Pool() != "" && !m.AllowsOwner(cmp.Or(owner, s.sessionOwnerPool(canon, a.session))) {
+					continue // another pool started this work: it holds that pool's slot, not this one
+				}
 				if row := s.fleetPrevious(canon)[a.session]; row.Status == proto.StatusWorking && m.AllowsLauncher(row.Launcher) {
 					n++
 					break // one slot per task
@@ -848,7 +848,7 @@ func (s *Service) setAdmission(ctx context.Context, v json.RawMessage) (*ownChan
 		return &ownChange{summary: "assistant.admission did not change"}, nil
 	}
 	cfg := s.settings(ctx)
-	machines := s.machineApprovalNames(ctx, append(slices.Collect(maps.Keys(was.Machines)), slices.Collect(maps.Keys(in.Machines))...))
+	machines := s.machineApprovalNames(ctx, slices.Concat(slices.Collect(maps.Keys(was.Machines)), slices.Collect(maps.Keys(in.Machines)), slices.Collect(maps.Keys(was.ExternalSignals)), slices.Collect(maps.Keys(in.ExternalSignals))))
 	directions := s.directionApprovalNames(ctx, cfg, slices.Collect(maps.Keys(was.DirectionCapByDirection)), slices.Collect(maps.Keys(in.DirectionCapByDirection)))
 	projects, _ := s.projectNames(ctx, append(slices.Collect(maps.Keys(was.DirectionCapByProject)), slices.Collect(maps.Keys(in.DirectionCapByProject))...)...)
 	cardText := func(l i18n.Lang) string {

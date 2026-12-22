@@ -112,6 +112,17 @@ func RowRecord(machine string, s *proto.Session, records map[string]Record, list
 	return rec, ok
 }
 
+// Archived reads the current archive publication without exposing its map to callers.
+func (p *Publication) Archived(machine string, row proto.Session) bool {
+	if records := p.Load(); records != nil {
+		defer p.Read()()
+		if rec, ok := RowRecord(machine, &row, *records, nil); ok {
+			return rec.Archived
+		}
+	}
+	return row.Archived
+}
+
 // TailKeys are the keys of machine's records that are not among listed (MarkSessions's newline-joined keys), sorted:
 // stable inventories avoid needless delta/list revisions.
 func TailKeys(machine string, records map[string]Record, listed string) []string {
@@ -130,7 +141,7 @@ func TailKeys(machine string, records map[string]Record, listed string) []string
 }
 
 // Tail is the keys of a machine's records its node does not list, sorted: the rows its whole list appends after the
-// node's (#6836). It stays good while the record set (Records, never changed once published) and the listed keys that
+// node's (#6836). It stays good while the record set (Records, with stable membership once published) and the listed keys that
 // have a record are what it was made for: a list that changes in other rows, as on almost every push, reuses it instead
 // of going through every record of the machine and sorting their keys again. Restored and Archived are keys split by
 // the record's Archived flag, in Keys' order: the rows the apps see, and the ones a hub that takes them apart gets in
@@ -155,11 +166,12 @@ func NewTail(machine string, of *map[string]Record, records map[string]Record, l
 }
 
 // Applied is the archive applied to a machine's list: the list's own rows with the archive's marks, and, when asked
-// for, the keys of the rows only the archive has (Tail) with the records they are in. Records is never changed once
-// published (the save replaces the map), so it is read after the archive's lock is let go.
+// for, the keys of the rows only the archive has (Tail) with the records they are in. Membership is stable after publication.
+// The publication lock covers close timestamps for readers outside the writer gate.
 type Applied = applied
 
 type applied struct {
+	*Publication
 	List     []proto.Session
 	Records  map[string]Record
 	Tail     []string
@@ -172,22 +184,21 @@ type applied struct {
 }
 
 // Whole is the machine's whole list: its own rows, then the archive's rows in Tail order. It grows List once.
+// Row projections are reused only within the exact published record set.
 func (a applied) Whole() []proto.Session {
 	if len(a.Tail) == 0 {
 		return a.List
 	}
-	list := slices.Grow(a.List, len(a.Tail))
-	for _, key := range a.Tail {
-		list = append(list, Row(a.Records[key]))
-	}
-	return list
+	defer a.Read()()
+	return AppendArchiveRows(a.List, a.Of, a.Records, a.Tail, Row)
 }
 
 // Apart is the whole list told apart (Hello.ArchivedApart, #6836): the rows the apps see, in the order the whole list
 // has them (the list's own rows, then the archive's restored rows), and the archived ones (Part). The hub's
 // Hub.shown leaves exactly those out of the whole list.
 func (a applied) Apart() ([]proto.Session, Part) {
-	part := Part{Records: a.Records, Keys: a.Archived, Of: a.Of, Listed: a.Listed}
+	defer a.Read()()
+	part := Part{Publication: a.Publication, Records: a.Records, Keys: a.Archived, Of: a.Of, Listed: a.Listed}
 	shown := a.List
 	for i := range a.List {
 		if a.List[i].Archived && !a.List[i].Assistant {
@@ -215,6 +226,7 @@ func (a applied) Apart() ([]proto.Session, Part) {
 type Part = part
 
 type part struct {
+	*Publication
 	Rows    []proto.Session
 	Records map[string]Record
 	Keys    []string

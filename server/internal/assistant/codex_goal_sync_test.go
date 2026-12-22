@@ -26,7 +26,7 @@ type goalSyncDevices struct {
 }
 
 func (d *goalSyncDevices) Summary(id string) (devices.Summary, bool) {
-	return devices.Summary{ID: id, GoalSync: true}, id == "box"
+	return devices.Summary{ID: id, GoalSync: true, Online: true, Reachable: true}, id == "box"
 }
 
 func (d *goalSyncDevices) Session(machine, session string) (proto.Session, bool) {
@@ -204,8 +204,9 @@ func TestCodexGoalSyncTerminalFailureSuppressedAcrossRestart(t *testing.T) {
 		t.Fatalf("terminal failure reported %d times in first process, want 1", reports)
 	}
 	doc := storedTerminalDoc(st)
-	rec, ok := doc["box\x00thread-1"]
-	if !ok || rec["code"] != string(assistantwire.GoalSyncErrorTerminalFinished) || rec["alerted"] != true {
+	key := codexgoal.Key("box", firstRow.SessionID)
+	rec, ok := doc[key]
+	if strings.ContainsRune(key, 0) || !ok || rec["code"] != string(assistantwire.GoalSyncErrorTerminalFinished) || rec["alerted"] != true {
 		t.Fatalf("terminal suppression doc = %+v ok=%v", doc, ok)
 	}
 
@@ -228,7 +229,7 @@ func TestCodexGoalSyncTerminalFailureSuppressedAcrossRestart(t *testing.T) {
 	if got := len(d.Calls()); got != 2 {
 		t.Fatalf("reopened session sent %d calls total, want 2", got)
 	}
-	if _, ok := storedTerminalDoc(st)["box\x00thread-1"]; ok {
+	if len(storedTerminalDoc(st)) != 0 {
 		t.Fatal("successful probe did not clear terminal suppression")
 	}
 }

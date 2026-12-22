@@ -23,6 +23,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/timelinewire"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
@@ -87,6 +88,7 @@ type Page struct {
 	strictRead, partial, fallback, stale bool
 	nextBeforeSeq                        int
 	committedToSeq                       *int
+	timelineEntries                      []timelinewire.TimelineEntryMeta
 	span                                 Span
 }
 
@@ -132,24 +134,28 @@ func (p Page) ToSeq() *int { return p.span.toSeq }
 // ClearFloorSeq is the exclusive lower bound after a clear, when present.
 func (p Page) ClearFloorSeq() *int { return p.span.clearFloorSeq }
 
+// CommittedToSeq is the durable persisted watermark when a live projection extends past disk, or nil.
+func (p Page) CommittedToSeq() *int { return cloneInt(p.committedToSeq) }
+
 // UnmarshalJSON reads the hub/node items wire shape.
 func (p *Page) UnmarshalJSON(raw []byte) error {
 	var w struct {
-		Items          []proto.Item          `json:"items"`
-		TailBranches   []proto.BranchSummary `json:"tail_branches,omitempty"`
-		HasMore        bool                  `json:"has_more"`
-		NextBeforeSeq  int                   `json:"next_before_seq,omitempty"`
-		MoreAfter      bool                  `json:"more_after,omitempty"`
-		More           bool                  `json:"more,omitempty"`
-		StrictRead     bool                  `json:"strict_read,omitempty"`
-		Partial        bool                  `json:"partial,omitempty"`
-		Fallback       bool                  `json:"fallback,omitempty"`
-		Stale          bool                  `json:"stale,omitempty"`
-		CommittedToSeq *int                  `json:"committed_to_seq,omitempty"`
-		History        string                `json:"history,omitempty"`
-		FromSeq        *int                  `json:"from_seq,omitempty"`
-		ToSeq          *int                  `json:"to_seq,omitempty"`
-		ClearFloorSeq  *int                  `json:"clear_floor_seq,omitempty"`
+		Items           []proto.Item                     `json:"items"`
+		TailBranches    []proto.BranchSummary            `json:"tail_branches,omitempty"`
+		HasMore         bool                             `json:"has_more"`
+		NextBeforeSeq   int                              `json:"next_before_seq,omitempty"`
+		MoreAfter       bool                             `json:"more_after,omitempty"`
+		More            bool                             `json:"more,omitempty"`
+		StrictRead      bool                             `json:"strict_read,omitempty"`
+		Partial         bool                             `json:"partial,omitempty"`
+		Fallback        bool                             `json:"fallback,omitempty"`
+		Stale           bool                             `json:"stale,omitempty"`
+		CommittedToSeq  *int                             `json:"committed_to_seq,omitempty"`
+		History         string                           `json:"history,omitempty"`
+		FromSeq         *int                             `json:"from_seq,omitempty"`
+		ToSeq           *int                             `json:"to_seq,omitempty"`
+		ClearFloorSeq   *int                             `json:"clear_floor_seq,omitempty"`
+		TimelineEntries []timelinewire.TimelineEntryMeta `json:"timeline_entries,omitempty"`
 	}
 	if err := json.Unmarshal(raw, &w); err != nil {
 		return err
@@ -157,8 +163,9 @@ func (p *Page) UnmarshalJSON(raw []byte) error {
 	*p = Page{
 		items: w.Items, tailBranches: w.TailBranches, hasMore: w.HasMore, moreAfter: w.MoreAfter,
 		more: w.More, strictRead: w.StrictRead, partial: w.Partial, fallback: w.Fallback, stale: w.Stale, nextBeforeSeq: w.NextBeforeSeq,
-		committedToSeq: w.CommittedToSeq,
-		span:           Span{history: w.History, fromSeq: w.FromSeq, toSeq: w.ToSeq, clearFloorSeq: w.ClearFloorSeq},
+		committedToSeq:  w.CommittedToSeq,
+		timelineEntries: w.TimelineEntries,
+		span:            Span{history: w.History, fromSeq: w.FromSeq, toSeq: w.ToSeq, clearFloorSeq: w.ClearFloorSeq},
 	}
 	return nil
 }
@@ -169,26 +176,27 @@ func (p Page) MarshalJSON() ([]byte, error) {
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
 	if err := enc.Encode(struct {
-		Items          []proto.Item          `json:"items"`
-		TailBranches   []proto.BranchSummary `json:"tail_branches,omitempty"`
-		HasMore        bool                  `json:"has_more"`
-		NextBeforeSeq  int                   `json:"next_before_seq,omitempty"`
-		MoreAfter      bool                  `json:"more_after,omitempty"`
-		More           bool                  `json:"more,omitempty"`
-		StrictRead     bool                  `json:"strict_read,omitempty"`
-		Partial        bool                  `json:"partial,omitempty"`
-		Fallback       bool                  `json:"fallback,omitempty"`
-		Stale          bool                  `json:"stale,omitempty"`
-		CommittedToSeq *int                  `json:"committed_to_seq,omitempty"`
-		History        string                `json:"history,omitempty"`
-		FromSeq        *int                  `json:"from_seq,omitempty"`
-		ToSeq          *int                  `json:"to_seq,omitempty"`
-		ClearFloorSeq  *int                  `json:"clear_floor_seq,omitempty"`
+		Items           []proto.Item                     `json:"items"`
+		TailBranches    []proto.BranchSummary            `json:"tail_branches,omitempty"`
+		HasMore         bool                             `json:"has_more"`
+		NextBeforeSeq   int                              `json:"next_before_seq,omitempty"`
+		MoreAfter       bool                             `json:"more_after,omitempty"`
+		More            bool                             `json:"more,omitempty"`
+		StrictRead      bool                             `json:"strict_read,omitempty"`
+		Partial         bool                             `json:"partial,omitempty"`
+		Fallback        bool                             `json:"fallback,omitempty"`
+		Stale           bool                             `json:"stale,omitempty"`
+		CommittedToSeq  *int                             `json:"committed_to_seq,omitempty"`
+		History         string                           `json:"history,omitempty"`
+		FromSeq         *int                             `json:"from_seq,omitempty"`
+		ToSeq           *int                             `json:"to_seq,omitempty"`
+		ClearFloorSeq   *int                             `json:"clear_floor_seq,omitempty"`
+		TimelineEntries []timelinewire.TimelineEntryMeta `json:"timeline_entries,omitempty"`
 	}{
 		Items: p.items, TailBranches: p.tailBranches, HasMore: p.hasMore, MoreAfter: p.moreAfter,
 		More: p.more, StrictRead: p.strictRead, Partial: p.partial, Fallback: p.fallback, Stale: p.stale, NextBeforeSeq: p.nextBeforeSeq,
 		CommittedToSeq: p.committedToSeq, History: p.span.history, FromSeq: p.span.fromSeq, ToSeq: p.span.toSeq,
-		ClearFloorSeq: p.span.clearFloorSeq,
+		ClearFloorSeq: p.span.clearFloorSeq, TimelineEntries: p.timelineEntries,
 	}); err != nil {
 		return nil, err
 	}
@@ -207,6 +215,9 @@ type Query struct {
 	turns              int
 	limit              int
 	foldWork           bool
+	foldBackground     bool
+	timelineMeta       bool
+	foldClasses        string
 	lazyImages         bool
 }
 
@@ -223,12 +234,69 @@ func QueryFrom(q url.Values) Query {
 		turns:              atoi(q.Get("turns")),
 		limit:              atoi(q.Get("limit")),
 		foldWork:           q.Get("fold_work") == "1",
+		foldBackground:     q.Get("fold_background") == "1",
+		timelineMeta:       q.Get(timelinewire.MetaQuery) == "1",
+		foldClasses:        q.Get(timelinewire.FoldClassesQuery),
 		lazyImages:         q.Get("lazy_images") == "1",
 	}
 }
 
+// cacheable reports whether the query may be answered from or stored in the hot tail cache. A background fold is a
+// turns-only, latest-page projection with its own compressed shape, so it is cached under its own foldBackground
+// identity but never mixed with raw or fold_work entries.
 func (q Query) cacheable() bool {
-	return !q.strict && !q.userInputs && !q.includeBeforeClear && !q.foldRange
+	return !q.strict && !q.userInputs && !q.includeBeforeClear && !q.foldRange && !q.timelineMeta && q.foldClasses == ""
+}
+
+// Kind names which read q is, the way telemetry sends it as persona.items.read (navigation reads, which never reach the
+// cache, are named by their caller).
+func (q Query) Kind() string {
+	switch {
+	case q.strict:
+		return "strict"
+	case q.userInputs:
+		return "user_inputs"
+	case q.includeBeforeClear:
+		return "before_clear"
+	case q.foldRange:
+		return "fold_range"
+	case q.timelineMeta || q.foldClasses != "":
+		return "timeline"
+	case q.foldBackground:
+		return "fold_background"
+	case q.after:
+		return "after"
+	case q.beforeSeq > 0:
+		return "before"
+	}
+	return "latest"
+}
+
+// Answer is how the cache answered a read (Cache.Answer): from the cache (AnswerHit, AnswerStale), or why not. Its
+// String is what telemetry sends as persona.items.cache. The zero Answer is none of these and never returned.
+type Answer struct{ name string }
+
+var (
+	AnswerHit          = Answer{"hit"}           // a fresh page from the cache
+	AnswerStale        = Answer{"stale"}         // the computer is offline: the cached tail, marked stale
+	AnswerAbsent       = Answer{"absent"}        // nothing cached for the conversation (or it was deleted)
+	AnswerRev          = Answer{"rev"}           // cached at another transcript size (rev) than the list's now
+	AnswerImages       = Answer{"images"}        // cached without its images, and this read wants them
+	AnswerRange        = Answer{"range"}         // the cached span does not cover what this read asks
+	AnswerAssistant    = Answer{"assistant"}     // an assistant conversation, which the cache never holds
+	AnswerNotCacheable = Answer{"not_cacheable"} // a strict, user-input, before-clear or fold-range read
+)
+
+// String is the answer's name.
+func (a Answer) String() string { return a.name }
+
+// Served says whether the cache answered the read.
+func (a Answer) Served() bool { return a == AnswerHit || a == AnswerStale }
+
+// backgroundFoldQuery reports whether the query is exactly the supported background-fold shape: opt-in, latest page,
+// turn-windowed, with no after/before/range cursor and no strict read.
+func (q Query) backgroundFoldQuery() bool {
+	return q.foldBackground && q.turns > 0 && !q.after && q.beforeSeq == 0 && !q.foldRange && !q.strict
 }
 
 // atoi matches the hub's query parsing: leading decimal digits, zero when there are none.
@@ -277,6 +345,7 @@ type entry struct {
 	atEnd                 bool // coveredTo is the transcript's current end
 	imagesLazy            bool // items may carry image placeholders without the full bytes
 	folded                bool // items came from a node fold_work response
+	foldBackground        bool // items came from a node fold_background response
 	foldTurns             int  // the folded request's turn count (0 for a limit page)
 	foldLimit             int  // the folded request's normalized limit
 	rereadThrough         *int // end of the last capped page of a safe projected-tail reread
@@ -325,6 +394,7 @@ type Cache struct {
 	generation uint64
 	total      int
 	clock      int64
+	reads      readFlights
 }
 
 // BeginRead mints the ticket a remote read must carry back to StoreRead / StaleRead.
@@ -394,6 +464,11 @@ func (c *Cache) pruneFencesLocked() {
 		oldest = append(oldest, aged{k, f.at})
 	}
 	slices.SortFunc(oldest, func(a, b aged) int { return a.at.Compare(b.at) })
+	// Hard-cap eviction removes records that may still be inside a bounded read's lifetime. Dropping a key's
+	// record would make fenceEpochLocked return 0 and resurrect an epoch-0 ticket minted before its invalidation.
+	// Fail closed by advancing the cache-wide generation, which invalidates every pre-overflow ticket; tickets
+	// minted afterwards carry the new generation and behave normally.
+	c.generation++
 	for _, a := range oldest[:len(oldest)-maxFenceKeys] {
 		delete(c.fences, a.key)
 	}
@@ -707,26 +782,49 @@ func (c *Cache) recountLocked(e *entry) {
 	c.total += e.bytes - old
 }
 
+// Answer serves q from the cache the way the hub's items read asks it first: while the computer cannot be reached
+// (offline) the cached tail, marked stale; otherwise a fresh page (Lookup). It also says how it answered.
+func (c *Cache) Answer(key Key, session Session, q Query, offline bool) (Page, Answer) {
+	if offline {
+		if p, ok := c.Stale(key, session, q); ok {
+			return p, AnswerStale
+		}
+	}
+	return c.lookup(key, session, q)
+}
+
 // Lookup returns the fresh cached page for q, if the entry matches the session's current rev and fence.
 func (c *Cache) Lookup(key Key, session Session, q Query) (Page, bool) {
-	if c == nil || session.assistant || session.deleted || !q.cacheable() {
-		return Page{}, false
+	p, a := c.lookup(key, session, q)
+	return p, a == AnswerHit
+}
+
+func (c *Cache) lookup(key Key, session Session, q Query) (Page, Answer) {
+	switch {
+	case c == nil || !q.cacheable():
+		return Page{}, AnswerNotCacheable
+	case session.assistant:
+		return Page{}, AnswerAssistant
+	case session.deleted:
+		return Page{}, AnswerAbsent
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	e := c.entries[key]
-	if e == nil || e.history == "" || e.rev != session.rev {
-		return Page{}, false
-	}
-	if !q.lazyImages && e.imagesLazy {
-		return Page{}, false
+	switch {
+	case e == nil || e.history == "":
+		return Page{}, AnswerAbsent
+	case e.rev != session.rev:
+		return Page{}, AnswerRev
+	case !q.lazyImages && e.imagesLazy:
+		return Page{}, AnswerImages
 	}
 	p, ok := serveLocked(e, q)
 	if !ok {
-		return Page{}, false
+		return Page{}, AnswerRange
 	}
 	c.touchLocked(e)
-	return p, true
+	return p, AnswerHit
 }
 
 // Stale serves the cached tail when the computer is offline or asleep. The answer is marked stale, fallback and
@@ -819,6 +917,9 @@ func (c *Cache) commit(key Key, session Session, q Query, p Page, ticket *Ticket
 	if q.beforeSeq > 0 {
 		return true
 	}
+	if q.foldBackground && !q.backgroundFoldQuery() {
+		return false
+	}
 	c.storeLatestLocked(key, session, q, p, items, to, clear)
 	return true
 }
@@ -838,7 +939,7 @@ func (c *Cache) storeLatestLocked(key Key, session Session, q Query, p Page, ite
 	next := &entry{
 		key: key, history: p.span.history, rev: session.rev, clear: clear,
 		items: items, coveredFrom: from, coveredTo: to, older: older || from > 0, atEnd: true,
-		folded: q.foldWork, foldTurns: q.turns, foldLimit: limitOf(q),
+		folded: q.foldWork, foldBackground: q.foldBackground, foldTurns: q.turns, foldLimit: limitOf(q),
 		tailBranches: cloneBranches(p.tailBranches), committedToSeq: cloneInt(p.committedToSeq),
 		imagesLazy: !imagesComplete(items),
 	}
@@ -851,14 +952,14 @@ func (c *Cache) storeLatestLocked(key Key, session Session, q Query, p Page, ite
 			// authorized by its own ticket (checked in commit).
 			c.bumpFenceLocked(key)
 			c.deleteLocked(key)
-		} else if e.folded != next.folded {
-			// Folded and unfolded items cannot be mixed; keep whichever answer is newer.
+		} else if e.folded != next.folded || e.foldBackground != next.foldBackground {
+			// Folded, background-folded and unfolded items cannot be mixed; keep whichever answer is newer.
 			if e.coveredTo > next.coveredTo {
 				return
 			}
 			c.deleteLocked(key)
 		} else if e.coveredTo > next.coveredTo {
-			if e.folded {
+			if e.folded || e.foldBackground {
 				return
 			}
 			// A push advanced the cache while this read was in flight: keep the newer tail and refresh
@@ -878,7 +979,7 @@ func (c *Cache) storeLatestLocked(key Key, session Session, q Query, p Page, ite
 			// Overlapping coverage: keep the older cached items the new page did not carry and extend.
 			// Folded responses are authoritative for their exact window; replacing them avoids mixing
 			// windows folded for different pages.
-			if !e.folded && e.coveredFrom < next.coveredFrom && e.newPageCoversPendingProjection(next) {
+			if !e.folded && !e.foldBackground && e.coveredFrom < next.coveredFrom && e.newPageCoversPendingProjection(next) {
 				olderItems := make([]proto.Item, 0)
 				for _, it := range e.items {
 					if it.Seq <= next.coveredFrom {
@@ -1031,7 +1132,7 @@ func (c *Cache) storeAfterLocked(key Key, session Session, q Query, p Page, item
 		if e.history != p.span.history || e.rev != session.rev || !e.clear.same(clear) {
 			c.bumpFenceLocked(key)
 			c.deleteLocked(key)
-		} else if e.folded {
+		} else if e.folded || e.foldBackground {
 			if len(items) == 0 {
 				return
 			}
@@ -1169,6 +1270,12 @@ func (c *Cache) ApplyPushFrame(key Key, session Session, span Span, moreAfter, b
 	} else if span.fromSeq == nil {
 		from = 0
 	}
+	if e == nil && span.fromSeq != nil && *span.fromSeq == 0 {
+		// An explicit from_seq=0 replay is a structural reset even when no entry is live (it may have been evicted):
+		// fence every in-flight read ticket. The frame still seeds below; a nil from_seq is the ordinary initial seed
+		// and keeps the default semantics.
+		c.bumpFenceLocked(key)
+	}
 	if e != nil {
 		if e.history != span.history || !e.clear.same(clear) || from == 0 {
 			// A changed generation/clear floor or a from_seq=0 replay is a structural reset: fence older reads.
@@ -1176,7 +1283,7 @@ func (c *Cache) ApplyPushFrame(key Key, session Session, span Span, moreAfter, b
 			c.deleteLocked(key)
 			return
 		}
-		if e.folded {
+		if e.folded || e.foldBackground {
 			// Raw push rows cannot join a folded tail; drop it and seed an unfolded push tail.
 			c.bumpFenceLocked(key)
 			c.deleteLocked(key)
@@ -1277,18 +1384,58 @@ func serveStaleLocked(e *entry, q Query) (Page, bool) {
 	if p, ok := serveLocked(e, q); ok {
 		return p, true
 	}
-	if q.after || q.foldWork || e.folded || !q.lazyImages && e.imagesLazy {
+	if q.after || q.foldBackground || e.folded || e.foldBackground || !q.lazyImages && e.imagesLazy {
 		return Page{}, false
 	}
-	items := cloneItems(e.items)
-	if q.beforeSeq > 0 {
-		items = filterBefore(items, q.beforeSeq)
+	if q.foldWork {
+		if q.beforeSeq > 0 {
+			return Page{}, false
+		}
+		// Never refold raw cached rows on the hub: serve the bounded unfolded tail;
+		// outer stale() marks it stale=true, fallback=true, partial=true.
+		qWithoutFold := q
+		qWithoutFold.foldWork = false
+		if p, ok := servePageLocked(e, qWithoutFold); ok {
+			return p, true
+		}
+		items, truncated := sliceTailItems(e.items, qWithoutFold)
+		return entryPage(e, items, truncated || e.older || e.coveredFrom > 0, e.coveredTo), true
 	}
+	all := e.items
 	to := e.coveredTo
 	if q.beforeSeq > 0 {
+		all = filterBefore(all, q.beforeSeq)
 		to = q.beforeSeq - 1
 	}
-	return entryPage(e, items, e.older || e.coveredFrom > 0, to), true
+	items, truncated := sliceTailItems(all, q)
+	return entryPage(e, items, truncated || e.older || e.coveredFrom > 0, to), true
+}
+
+// sliceTailItems returns the bounded latest tail of all matching q.turns
+// (capped by maxTurns/maxTurnsItems) or limitOf(q), keeping complete Seq groups.
+func sliceTailItems(all []proto.Item, q Query) ([]proto.Item, bool) {
+	end := len(all)
+	if end == 0 {
+		return cloneItems(all), false
+	}
+	var start int
+	if q.turns > 0 {
+		turns := min(q.turns, maxTurns)
+		start = end
+		seen := 0
+		for start > 0 && seen < turns && end-start < maxTurnsItems {
+			start--
+			if transcript.IsPagePrompt(all[start]) {
+				seen++
+			}
+		}
+	} else {
+		start = max(end-limitOf(q), 0)
+	}
+	for start > 0 && start < end && all[start].Seq == all[start-1].Seq {
+		start--
+	}
+	return cloneItems(all[start:end]), start > 0
 }
 
 func filterBefore(items []proto.Item, before int) []proto.Item {
@@ -1319,7 +1466,7 @@ func serveAfterLocked(e *entry, q Query) (Page, bool) {
 	if n < e.coveredFrom || n > e.coveredTo {
 		return Page{}, false
 	}
-	if e.folded {
+	if e.folded || e.foldBackground {
 		for _, it := range e.items {
 			if it.Kind == proto.KindFold && (it.Seq > n || it.Fold != nil && it.Fold.ThroughSeq > n) {
 				return Page{}, false
@@ -1357,8 +1504,30 @@ func servePageLocked(e *entry, q Query) (Page, bool) {
 	if !e.atEnd {
 		return Page{}, false
 	}
+	if q.backgroundFoldQuery() {
+		if !e.foldBackground || q.turns <= 0 {
+			return Page{}, false
+		}
+		// A background page is cached with one exact fold_work identity: fold_work=0 and fold_work=1 pages must
+		// never reuse each other (the latter additionally carries nested in-turn work folds).
+		if e.folded != q.foldWork {
+			return Page{}, false
+		}
+		if e.foldTurns != q.turns {
+			return Page{}, false
+		}
+		pageItems := cloneItems(e.items)
+		if len(pageItems) == 0 {
+			return Page{}, false
+		}
+		hasMore := e.older || e.coveredFrom > 0
+		return entryPage(e, pageItems, hasMore, e.coveredTo), true
+	}
+	if q.foldBackground {
+		return Page{}, false
+	}
 	if q.foldWork {
-		if !e.folded || q.beforeSeq > 0 {
+		if !e.folded || e.foldBackground || q.beforeSeq > 0 {
 			return Page{}, false
 		}
 		if q.turns > 0 {
@@ -1403,7 +1572,7 @@ func servePageLocked(e *entry, q Query) (Page, bool) {
 		}
 		return entryPage(e, pageItems, start > 0 || e.older || e.coveredFrom > 0, e.coveredTo), true
 	}
-	if e.folded {
+	if e.folded || e.foldBackground {
 		return Page{}, false
 	}
 	all := e.items

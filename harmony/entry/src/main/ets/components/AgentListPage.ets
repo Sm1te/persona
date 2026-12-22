@@ -52,7 +52,7 @@ import {
   worktreeCleanupOffered,
   worktreeErrorKey
 } from '../core/AgentWorktree';
-import { AgentRepositoryRows } from './AgentRepositoryRows';
+import { AgentRepositoryReclaimRows, AgentRepositoryRows } from './AgentRepositoryRows';
 import { AgentTaskGrouping, agentTaskSectionsFor } from '../models/AgentTaskGrouping';
 import { AgentTaskSection } from '../models/AgentTaskSections';
 import { AgentTaskGroupRows } from './AgentTaskGroupRows';
@@ -2848,6 +2848,7 @@ export struct AgentListPage {
     const known = this.workspace.quickCountsKnown();
     // A core can return only the two pane-source counts. A missing status still has a usable filter.
     return QUICK_FILTERS.filter((key: string) => !known || key === 'all' || key === this.workspace.quickFilter ||
+      (key === 'unread' && this.workspace.agentIntroducedUnreadCount > 0) ||
       typeof counts[key] !== 'number' || Wire.number(counts,key) > 0);
   }
   private quickHeight(): number { return PhoneStyle.formSize(44,57.7,this.environment.fontScale); }
@@ -3533,7 +3534,7 @@ export struct AgentListPage {
           }
         }
         ForEach(this.railBindings, (rowBinding: BoundAgentRow) => this.railAvatar(rowBinding), (rowBinding: BoundAgentRow) => rowBinding.key + ':' + (this.dropTargetAgentKey === rowBinding.bound.value.key() ? 'd' : '0'))
-      }.cachedCount(5)
+      }.cachedCount(this.model.listCachedCount('agents', this.environment.activePaneCount))
       .width('100%')
       .height('100%')
       .alignListItem(ListItemAlign.Center)
@@ -3614,6 +3615,7 @@ export struct AgentListPage {
             pinnedRowActions:(row:ResourceRow)=>{this.pinnedAgentRowActions(row);}, rowActions:(row:ResourceRow,spaceName:string)=>{this.sessionMenu(row,spaceName);},
             onOpen:(row:ResourceRow)=>this.openRow(row),onRoute:(kind:string,key:string)=>this.onRepositoryOpen(kind,key),
             onChanged:(tree:ProjectWorktree,change:WorktreeChange)=>this.onRepositoryChanged(tree,change)})
+          AgentRepositoryReclaimRows({model:this.model,workspace:this.workspace,catalog:this.projectCatalog})
         } else if (this.workspace.groupingMode === 'todo' || this.workspace.groupingMode === 'direction') {
           if (this.activeStartDefaultsSummary()) {
             ListItem() {
@@ -3651,7 +3653,7 @@ export struct AgentListPage {
             }
           })
         }.id('agents.empty')
-      }.cachedCount(5).width('100%').height('100%').onSizeChange((_:SizeOptions,size:SizeOptions)=>{this.listWidth=Number(size.width);}).padding({ left: this.floatingStatusCards ? 0 : 12, right: this.floatingStatusCards ? 0 : 12, bottom: this.batchSelection.active ? 132 : Tokens.listTail }).backgroundColor(Colors.grouped)
+      }.cachedCount(this.model.listCachedCount('agents', this.environment.activePaneCount)).width('100%').height('100%').onSizeChange((_:SizeOptions,size:SizeOptions)=>{this.listWidth=Number(size.width);}).padding({ left: this.floatingStatusCards ? 0 : 12, right: this.floatingStatusCards ? 0 : 12, bottom: this.batchSelection.active ? 132 : Tokens.listTail }).backgroundColor(Colors.grouped)
         .onScrollStart(() => { this.listMoving = true; })
         .onScrollStop(() => this.finishListScroll())
         .onTouch((event: TouchEvent) => this.trackPull(event)).id('agents.list.'+this.workspace.groupingMode)

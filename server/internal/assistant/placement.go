@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/admissionline"
 	"github.com/nwverse/persona/server/internal/assistant/loadadmit"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	placementrank "github.com/nwverse/persona/server/internal/assistant/placement"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -75,7 +76,12 @@ type placementHit struct {
 
 type placementKey struct{}
 type placementBindKey struct{}
-type placementTaskKey struct{}
+
+// placementTaskKey is an alias of the shared wire key so the root placement
+// read and every launch writer (including the a2ahop engine) use the identical
+// context-key type. A package-local duplicate would not compare equal and the
+// task id would be lost.
+type placementTaskKey = assistantwire.PlacementTaskKey
 
 func newPlacement(machine, mode string) *placement {
 	p := &placement{ID: randomHex(16), At: time.Now().UTC(), PolicyVersion: 1, Mode: mode, Status: placementStatusPending, Requested: machine, ReasonKey: "requested_machine"}
@@ -327,7 +333,7 @@ func (s *Service) beginPlacementBind(ctx context.Context, machine string, raw js
 			Resume   string `json:"resume_session_id"`
 		}
 		_ = json.Unmarshal(raw, &target)
-		taskID, _ := ctx.Value(placementTaskKey{}).(string)
+		taskID := assistantwire.PlacementTaskFromContext(ctx)
 		p.TaskID = firstNonEmpty(taskID, p.TaskID, target.TodoID)
 		if p.TaskID == "" && target.Resume != "" {
 			if todo, ok := s.todoOfSession(ctx, machine, target.Resume); ok {
@@ -455,6 +461,14 @@ const (
 	placementPlan
 )
 
+// notePlacedPoolTask records that a pool task admitted just now owns its to-do: the pool's cap counts it from its claim
+// until the agent links, then through its to-do, and never counts it against another pool on the same launcher.
+func (s *Service) notePlacedPoolTask(ctx context.Context, t *PlanTask) {
+	if t.Pool != "" && t.TodoID != "" {
+		s.notePoolTodo(ctx, t.TodoID, t.Pool)
+	}
+}
+
 // placeStart applies the built-in group, machine and direction lines. Only a flexible
 // plan may score alternatives. Reports and approval previews never acquire a claim.
 func (s *Service) placeStart(ctx context.Context, t *PlanTask, stage placementStage) (func(), error) {
@@ -486,12 +500,13 @@ func (s *Service) placeStart(ctx context.Context, t *PlanTask, stage placementSt
 	// Keep the decision and reservation atomic, including for an alternative selected by the read-only ranking.
 	release, violation := s.claimIfAllowed(ctx, t.Machine, direction, lim)
 	if violation == nil {
+		s.notePlacedPoolTask(ctx, t)
 		return release, nil
 	}
 	if stage == placementPlan && movable && !admissionline.SharedLimit(violation) {
 		if from, ok := s.machineByName(ctx, t.Machine); ok {
 			firstBlocked := ""
-			for _, ranked := range s.rankedAdmissionCandidates(ctx, from.ID, nil, lim.Workload) {
+			for _, ranked := range s.rankedAdmissionCandidates(placementrank.WithManifestConstraints(ctx, t.PlacementConstraints), from.ID, nil, lim.Workload) {
 				alt := ranked.d
 				if !t.canReroute() && s.isHubDevice(ctx, alt) {
 					continue // spill-only movement keeps the hub excluded; ordinary flexible fallback is unchanged
@@ -514,6 +529,7 @@ func (s *Service) placeStart(ctx context.Context, t *PlanTask, stage placementSt
 					release, refused = s.claimIfAllowed(ctx, alt.ID, direction, altLimits)
 					if refused == nil {
 						s.reroutePlanTask(ctx, t, from, alt, violation.Text(s.lang(ctx)))
+						s.notePlacedPoolTask(ctx, t)
 						return release, nil
 					}
 				}

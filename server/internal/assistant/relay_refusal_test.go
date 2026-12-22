@@ -327,6 +327,7 @@ func TestRefusedForGoodPushSaysWhy(t *testing.T) {
 	}{
 		{"supervision, runtime", superviseTool, superviseTool, runtime, "assistant-conversations.supervision_delivery_failed"},
 		{"supervision, account", superviseTool, superviseTool, assistantwire.CodeSupervisionAccount, "rpc-errors.assistant_supervision_account"},
+		{"supervision, role overrides", superviseTool, superviseTool, proto.CodeOrchestratorOverrideUnsupported, "rpc-errors.orchestrator_override_unsupported"},
 		{"supervision, other", superviseTool, superviseTool, "unheard_of", "assistant-conversations.supervision_delivery_refused"},
 		{"task end, runtime", taskEndTool, "todo_1", runtime, "rpc-errors.assistant_supervision_runtime"},
 		{"task end, other", taskEndTool, "todo_1", "unheard_of", "assistant-conversations.notice_delivery_refused"},
@@ -336,6 +337,9 @@ func TestRefusedForGoodPushSaysWhy(t *testing.T) {
 			t.Run(tc.name+"/"+path, func(t *testing.T) {
 				ctx := context.Background()
 				refusal := &rpc.Error{Code: tc.code, Message: "no"}
+				if tc.code == proto.CodeOrchestratorOverrideUnsupported {
+					refusal.Data = json.RawMessage(`{"delivered":"none","retryable":false}`)
+				}
 				s, f, tries := relayRefusalEnv(t, refusal)
 				f.mu.Lock()
 				f.hello.Locale = "en"
@@ -356,11 +360,14 @@ func TestRefusedForGoodPushSaysWhy(t *testing.T) {
 				if s.queuedFor("side1") != 0 || path == "queued" && len(triesOf(f, tries)) != 1 {
 					t.Fatal("the message did not end at its one try")
 				}
+				if len(laterFor(s, "conv1"))+len(laterFor(s, "side1")) != 0 {
+					t.Fatal("a known refusal left an unconfirmed-delivery notice")
+				}
 			})
 		}
 	}
-	if len(texts) != 5 {
-		t.Fatalf("%d different texts, want the five kinds of refusal told apart", len(texts))
+	if len(texts) != 6 {
+		t.Fatalf("%d different texts, want the six kinds of refusal told apart", len(texts))
 	}
 }
 
@@ -444,7 +451,7 @@ func TestDirectRefusalForGoodEndsByKind(t *testing.T) {
 	})
 	t.Run("approval result", func(t *testing.T) {
 		s, f, tries := relayRefusalEnv(t, refusal)
-		if err := s.deliverApprovalResult(approvaldurable.JournalEntry{ID: "ix1", MachineID: "server", SessionID: "side1", Status: "resolved",
+		if err := s.deliverApprovalResult(t.Context(), approvaldurable.JournalEntry{ID: "ix1", MachineID: "server", SessionID: "side1", Status: "resolved",
 			Result: "Approval ix1 applied", UpdatedAt: time.Now().UTC()}); err != nil {
 			t.Fatal(err)
 		}

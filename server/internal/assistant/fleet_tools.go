@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/larkxdm"
+	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/mcpdedup"
 	"github.com/nwverse/persona/server/internal/assistant/meetingtools"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
@@ -246,6 +247,7 @@ func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session s
 			}
 			tools = append(tools, s.ownerConversationTools(ctx, machine, session)...)
 			tools = append(tools, s.inboxReconcileTools(ctx, machine, session)...)
+			tools = append(tools, s.inboxReadTools(ctx, machine, session, true)...)
 			tools, resultErr = s.guardTools(ctx, machine, session, tools) // a page-routine identity failure keeps the rest
 			if tools == nil && resultErr != nil {
 				return nil, resultErr
@@ -267,6 +269,7 @@ func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session s
 				}
 			}
 			tools = append(tools, s.spawnTools(ctx, machine, session)...)
+			tools = append(tools, s.inboxReadTools(ctx, machine, session, false)...)
 			tools = append(tools, s.origins.publishing.AgentDiscoveryTools(ctx, s.id, firstNonEmpty(s.canonical(machine), machine), s.machineTrust, session)...)
 		}
 		cfg := s.a2aConfig(ctx)
@@ -282,7 +285,7 @@ func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session s
 			tools = roundTools(tools)
 		}
 		tools = foldadapt.FilterBaselineIfFolding(s.ToolFoldingOn(ctx), tools, s.toolFoldingScene(ctx, machine, session, assistant, false, tools), s.ToolFoldingSensitiveMode(ctx), s.ext, visibility.Allowlist)
-		return s.origins.publishing.WithNative(ctx, tools, visibility), resultErr
+		return larkxdm.VisitorTools(s.origins.publishing.WithNative(ctx, tools, visibility), assistant, s.visitor(ctx, machine, session) != ""), resultErr // a visitor's has only its own (outward_reader.go)
 	}
 	// A plain guest's persisted allowlist names connector tools as they were when the guest was created. Intersect
 	// the listed tools with the connectors that currently offer each name, so a connector removed or a name rebound
@@ -359,6 +362,10 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 	if res, refused := s.inboxModelRefusal(ctx, machine, session, origin, name); refused {
 		return res
 	}
+	ctx, visitor, refusal, refused := larkxdm.VisitorCall(ctx, name, args, assistant, s.visitor(ctx, machine, session)) // its own alone
+	if refused {
+		return refusal
+	}
 	if meetings.OwnerOnly(name) && (origin != "" && origin != OriginUser || s.isBackgroundSession(ctx, session) || !s.ownerTurnCaller(ctx, machine, session) ||
 		(shareTurnHost{s}).Unattended(ctx, machine, session) || !s.verifiedOwnerRequestTurn(ctx, machine, session)) {
 		return proto.TextResult(string(meetings.OwnerOnlyRefusal(s.lang(ctx))), true) // it acts for the owner, unconfirmed: on their own turn only
@@ -384,7 +391,7 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 		if !assistant || name == exttools.DiscoverTool && origin != "" && origin != OriginUser {
 			return proto.TextResult("unknown tool "+name, true)
 		}
-		return s.Tool(ctx, ToolCall{Name: name, Arguments: args, MachineID: machine, SessionID: session})
+		return s.logicalHistory().Tool(ctx, ToolCall{Name: name, Arguments: args, MachineID: machine, SessionID: session})
 	}
 	if assistantwire.IsResourceLaneTool(name) {
 		if ctx.Value(verifiedLaneCallerKey{}) != session || ctx.Value(asideCallerKey{}) != nil {
@@ -405,10 +412,10 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 		return s.fileTransferToolCall(ctx, machine, session, args, assistant)
 	}
 	if name == expandEventTool {
-		return s.Tool(ctx, ToolCall{Name: name, Arguments: args, MachineID: machine, SessionID: session})
+		return s.logicalHistory().Tool(ctx, ToolCall{Name: name, Arguments: args, MachineID: machine, SessionID: session})
 	}
 	if knowledge.IsFolderTool(name) && !assistant {
-		return s.Tool(ctx, ToolCall{Name: name, Arguments: args, MachineID: machine, SessionID: session})
+		return s.logicalHistory().Tool(ctx, ToolCall{Name: name, Arguments: args, MachineID: machine, SessionID: session})
 	}
 	if slices.Contains(agentKnowledgeToolNames, name) {
 		if assistant || !s.agentKnowledgeAllowed(ctx, machine, session) {
@@ -424,7 +431,7 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 	// its own atomic offer resolution (extmgr/serve.go), so the assistant's discovery-time lookup and the manager's
 	// dispatch are not two independent authorization decisions a registry rebind can race.
 	_, callerGuest, guestErr := s.guestOf(ctx, machine, session)
-	ctx = connector.WithToolCallScope(ctx, callerSpace == "" && !callerGuest, callerGuest)
+	ctx = connector.WithToolCallScope(ctx, callerSpace == "" && !callerGuest && visitor == "", callerGuest)
 	extTool, extResult, extRefused := exttools.BeforeCall(s.ext, assistant, name, callerSpace)
 	if extRefused {
 		tooltelemetry.RecognizeTool(ctx, name)
@@ -433,7 +440,7 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 	if s.ext != nil { // the connectors', Cua's, ego's: ctx is the node's call (its caller going away withdraws a card)
 		if s.ext.ConnectorTool(name) || extTool || name == secondopinionadapt.Alias { // a connector or an extension mcp_tools call is told where it comes from (connector_context.go)
 			cc := s.connectorCallContext(ctx, session)
-			if assistant && machine != "" && session != "" && !s.isRoom(session) && guestErr == nil && !callerGuest {
+			if assistant && machine != "" && session != "" && !s.isRoom(session) && guestErr == nil && !callerGuest && visitor == "" {
 				if !s.isBackgroundSession(ctx, session) && (ctx.Value(asideCallerKey{}) == nil || connector.WorkspaceOperation(name) == "") {
 					cc.ConversationID = session
 				}
@@ -456,14 +463,16 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 			callerMachine = s.canonical(machine)
 		} else if name == "browser_fetch_download" {
 			// The file belongs on the machine running this turn. Approval still belongs to the logical conversation.
-			if caller, ok := ctx.Value(logicalAuthenticatedKey{}).(logicalAuthenticated); ok &&
-				caller.Machine == machine && caller.Session == session && caller.current() {
+			if caller, ok := ctx.Value(logicalhistory.LogicalAuthenticatedKey{}).(logicalhistory.LogicalAuthenticated); ok &&
+				caller.Machine == machine && caller.Session == session && caller.Current() {
 				callerMachine = caller.PhysicalMachine
 			}
 		}
 		binding, extArgs := takeClubAgentBinding(name, args) // Persona's to-do arguments never reach the connector
+		taint := exttools.TurnTaint(ctx, s.ext, name, s.autonomyEngine(), s.canonical(machine), session)
 		if res, ok := s.ext.CallTool(ctx, callerMachine, session, name, extArgs, assistant); ok {
 			tooltelemetry.RecognizeTool(ctx, name)
+			taint()
 			res = s.inboxVisibility().ToolResult(ctx, machine, session, origin, name, extArgs, res)
 			if assistant && isClubAgentWrite(name) && s.ext.ConnectorTool(name) {
 				return s.clubAgentTracked(context.WithoutCancel(ctx), session, name, extArgs, binding, res)
@@ -499,6 +508,24 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 			return proto.TextResult("unknown tool "+name, true)
 		}
 	}
+	if inboxreconcile.IsReadTool(name) {
+		if !s.inboxReadAllowed(ctx, machine, session, assistant) {
+			return proto.TextResult("unknown tool "+name, true)
+		}
+		if assistant {
+			return s.logicalHistory().Tool(ctx, ToolCall{Name: name, Arguments: args, MachineID: machine, SessionID: session})
+		}
+		if s.kernel != nil {
+			if out, ok, err := s.kernel.RunTool(ctx, name, args); ok {
+				tooltelemetry.RecognizeTool(ctx, name)
+				if err != nil {
+					return proto.TextResult(err.Error(), true)
+				}
+				return proto.TextResult(out, false)
+			}
+		}
+		return proto.TextResult("unknown tool "+name, true)
+	}
 	if !assistant && isDispatchTool(name) {
 		return s.dispatchTool(ctx, machine, session, name, args)
 	}
@@ -507,7 +534,7 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 		return larkxComponent(s).ReplyCallBySession(ctx, session, name, args)
 	}
 	if assistant && (name == channelroute.ReplyTool || name == spaceStateTool || name == spacereview.ToolName || name == inboxreconcile.ToolName || name == hometerm.ToolName || slices.Contains(healthToolNames, name) || s.isOwnTool(ctx, toolfold.SOTAAuthority(name))) {
-		return s.Tool(ctx, ToolCall{Name: name, Arguments: args, MachineID: machine, SessionID: session})
+		return s.logicalHistory().Tool(ctx, ToolCall{Name: name, Arguments: args, MachineID: machine, SessionID: session})
 	}
 	switch {
 	case name == runtimeCLITool:
@@ -629,7 +656,7 @@ func (s *Service) mailAttachment(ctx context.Context, machine string, req proto.
 	if _, err := s.toolVisibilityRefusal(ctx, machine, req.SessionID, saveAttachmentTool, req.Assistant); err != nil {
 		return proto.MailAttachment{}, err
 	}
-	if req.Assistant && !s.assistantCaller(ctx, machine, req.SessionID) {
+	if req.Assistant && !s.assistantCaller(ctx, machine, req.SessionID) || s.visitor(ctx, machine, req.SessionID) != "" { // a visitor's: never the owner's mail
 		return proto.MailAttachment{}, errors.New(i18n.T(s.lang(ctx), "assistant-privacy.assistant_denied"))
 	}
 	res, refused := s.guestRefuses(ctx, machine, req.SessionID, saveAttachmentTool, req.Guest)

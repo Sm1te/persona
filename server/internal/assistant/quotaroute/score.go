@@ -15,16 +15,18 @@ const (
 
 // Reasons a score carries, a fixed lower-case vocabulary.
 const (
-	ReasonUnderburn     = "underburn"     // use runs behind an even spread: work is drawn here
-	ReasonOnPace        = "on_pace"       // use follows an even spread
-	ReasonOverburn      = "overburn"      // use runs ahead of an even spread
-	ReasonHot           = "hot"           // a window is nearly used up, or the short window burns too fast
-	ReasonProtectLine   = "protect_line"  // a window reached its protection line
-	ReasonCooldown      = "cooldown"      // the account is cooling down
-	ReasonUnschedulable = "unschedulable" // the source does not send work to the account
-	ReasonUnhealthy     = "unhealthy"     // the source cannot send work to the pool
-	ReasonStale         = "stale"         // the reading is too old to route by
-	ReasonQualityHold   = "quality_hold"  // too few first-pass acceptances on this tier lately
+	ReasonUnderburn        = "underburn"         // use runs behind an even spread: work is drawn here
+	ReasonOnPace           = "on_pace"           // use follows an even spread
+	ReasonOverburn         = "overburn"          // use runs ahead of an even spread
+	ReasonHot              = "hot"               // a window is nearly used up, or the short window burns too fast
+	ReasonProtectLine      = "protect_line"      // a window reached its protection line
+	ReasonCooldown         = "cooldown"          // the account is cooling down
+	ReasonUnschedulable    = "unschedulable"     // the source does not send work to the account
+	ReasonUnhealthy        = "unhealthy"         // the source cannot send work to the pool
+	ReasonStale            = "stale"             // the reading is too old to route by
+	ReasonQualityHold      = "quality_hold"      // too few first-pass acceptances on this tier lately
+	ReasonGuardrailPaused  = "guardrail_paused"  // the pool's guardrail pauses this workload
+	ReasonGuardrailWarning = "guardrail_warning" // the pool's guardrail asks for a warning
 )
 
 // Params are the scorer's numbers. DefaultParams is what dispatch uses unless the settings say otherwise.
@@ -96,9 +98,14 @@ type Query struct {
 	stale bool
 	// sticky names the account bucket the caller is bound to, for a pool with the sticky policy.
 	sticky string
-	// match decides whether a model bucket naming these globs measures model; nil is MatchModel.
+	// match checks model globs for buckets and guardrails. It defaults to MatchModel.
 	match  func(globs []string, model string) bool
 	params Params
+	// workload is the kind of work being routed; empty behaves as interactive_main.
+	workload string
+	// A model match takes precedence over the provider-wide fallback.
+	modelGuardrails []Guardrail
+	docGuardrails   []Guardrail
 }
 
 // NewQuery is the query for a candidate on model in a tier of class, scored at now with p.
@@ -112,9 +119,28 @@ func (q Query) Aged(stale bool) Query {
 	return q
 }
 
-// MatchedBy is the query with match deciding which model buckets measure its model, in place of MatchModel.
+// MatchedBy uses match for model buckets and top-level guardrail globs in place of MatchModel.
 func (q Query) MatchedBy(match func(globs []string, model string) bool) Query {
 	q.match = match
+	return q
+}
+
+// ForWorkload is the query for a kind of work. An empty workload means WorkloadInteractiveMain, so a caller that has
+// not stated one retains the strongest protection for the main session.
+func (q Query) ForWorkload(workload string) Query {
+	q.workload = normalizeWorkload(workload)
+	return q
+}
+
+// WithGuardrails copies the snapshot's provider-wide guardrails into the query.
+func (q Query) WithGuardrails(gs []Guardrail) Query {
+	q.docGuardrails = cloneGuardrails(gs)
+	return q
+}
+
+// WithModelGuardrails copies the snapshot's model-specific guardrails into the query.
+func (q Query) WithModelGuardrails(gs []Guardrail) Query {
+	q.modelGuardrails = cloneGuardrails(gs)
 	return q
 }
 
@@ -264,7 +290,7 @@ func ScoreBucket(b AccountBucket, q Query) BucketScore {
 		out.unknown, out.r, out.reasons = true, unknownScore, []string{ReasonStale}
 		return out
 	}
-	if !b.schedulable {
+	if !b.schedulable || b.hasGuardrail && (b.guardrail.excluded || !b.guardrail.schedulable) {
 		out.state, out.reasons = StateBlocked, append(out.reasons, ReasonUnschedulable)
 	}
 	if b.cooldownUntil != nil && b.cooldownUntil.After(q.now) {
@@ -357,6 +383,9 @@ type PoolScore struct {
 	protectOnly bool
 	// autoEligible: an unlimited pool that is healthy and fresh, which an execution tier may add as a candidate.
 	autoEligible bool
+	// guardrail is the decision for the query's workload, when the pool or document supplied a guardrail.
+	guardrail    GuardrailDecision
+	hasGuardrail bool
 }
 
 // ScorePool scores a pool by its route policy:
@@ -379,9 +408,33 @@ func ScorePool(pool Pool, q Query) PoolScore {
 		out.unknown, out.r, out.reasons = true, unknownScore, []string{ReasonStale}
 		return out
 	}
+	g, hasGuardrail := q.poolGuardrail(pool)
+	decision := GuardrailDecision{}
+	if hasGuardrail {
+		decision = EvaluateGuardrail(g, q.workload, false)
+		out.guardrail, out.hasGuardrail = decision, true
+	}
+	// finish applies the guardrail after the ordinary pool path has established its state and reasons. A guardrail
+	// block clears protectOnly so a judgment tier cannot treat it as a protection-line-only hold and fall back to it.
+	finish := func() PoolScore {
+		if !hasGuardrail {
+			return out
+		}
+		if decision.Blocked() {
+			out.state, out.protectOnly, out.autoEligible = StateBlocked, false, false
+			if !slices.Contains(out.reasons, ReasonGuardrailPaused) {
+				out.reasons = append(out.reasons, ReasonGuardrailPaused)
+			}
+			return out
+		}
+		if decision.Warning() && !slices.Contains(out.reasons, ReasonGuardrailWarning) {
+			out.reasons = append(out.reasons, ReasonGuardrailWarning)
+		}
+		return out
+	}
 	if !pool.healthy {
 		out.state, out.reasons = StateBlocked, []string{ReasonUnhealthy}
-		return out
+		return finish()
 	}
 	var sched []BucketScore
 	for _, b := range out.buckets {
@@ -403,7 +456,7 @@ func ScorePool(pool Pool, q Query) PoolScore {
 				out.recoversAt = &at
 			}
 		}
-		return out
+		return finish()
 	}
 	if pool.poolKind == KindUnlimited {
 		out.r = p.unlimitedExecution
@@ -411,11 +464,11 @@ func ScorePool(pool Pool, q Query) PoolScore {
 			out.r = p.unlimitedJudgment
 		}
 		out.r, out.autoEligible = capScore(out.r, pool.routingScore), true
-		return out
+		return finish()
 	}
 	if len(sched) == 0 { // a pool that lists no bucket: nothing to read
 		out.unknown, out.r = true, unknownScore
-		return out
+		return finish()
 	}
 	policy := pool.routePolicy
 	var taken *BucketScore
@@ -444,7 +497,7 @@ func ScorePool(pool Pool, q Query) PoolScore {
 			}
 		}
 		out.r, out.unknown = capScore(sum/float64(len(sched)), pool.routingScore), unknown
-		return out
+		return finish()
 	default:
 		taken = &sched[0]
 		for i := range sched[1:] {
@@ -456,7 +509,7 @@ func ScorePool(pool Pool, q Query) PoolScore {
 	}
 	out.bucket, out.state, out.unknown, out.reasons = taken.bucket, taken.state, taken.unknown, slices.Clone(taken.reasons)
 	out.r, out.recoversAt, out.protectOnly = capScore(taken.r, pool.routingScore), taken.recoversAt, taken.state == StateBlocked && taken.protectOnly
-	return out
+	return finish()
 }
 
 // better: a is the bucket to prefer over b (a known ok one before an unknown ok one, an ok one before a hot one, then
@@ -536,6 +589,10 @@ func (s PoolScore) R() float64 { return s.r }
 
 // Reasons name what made the state and the score.
 func (s PoolScore) Reasons() []string { return slices.Clone(s.reasons) }
+
+// Guardrail is the decision for the query's workload, and whether a guardrail applied. A stale snapshot deliberately
+// returns false: stale pools are unknown rather than paused or warned.
+func (s PoolScore) Guardrail() (GuardrailDecision, bool) { return s.guardrail, s.hasGuardrail }
 
 // RecoversAt is, for a blocked pool, when it may take work again; nil when not known.
 func (s PoolScore) RecoversAt() *time.Time { return s.recoversAt }

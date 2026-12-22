@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -607,6 +608,47 @@ func TestRoundBasesMarkReadsTheTaskItself(t *testing.T) {
 			t.Fatalf("a later close was not kept: %v", closed)
 		}
 	})
+	t.Run("closed_earlier_requires_closed_unresumed_round_and_matching_base", func(t *testing.T) {
+		base := time.Now().UTC()
+		closedAt := base.Add(time.Minute)
+		earlier := RoundStart{end: "k1", base: "k1", known: true, opened: true, linked: true}
+		newer := RoundStart{end: "k2", base: "k1", known: true, opened: true, linked: true}
+		unknown := RoundStart{end: "k1", base: "k1", known: false, opened: true, linked: true}
+		if !ClosedEarlier(closedAt, false, []*time.Time{&base}, earlier) {
+			t.Fatal("expected matching base on closed round to report ClosedEarlier=true")
+		}
+		if ClosedEarlier(time.Time{}, false, []*time.Time{&base}, earlier) {
+			t.Fatal("zero closed time must not report ClosedEarlier=true")
+		}
+		if ClosedEarlier(closedAt, true, []*time.Time{&base}, earlier) {
+			t.Fatal("resumed round must not report ClosedEarlier=true")
+		}
+		laterOpen := closedAt.Add(time.Second)
+		if ClosedEarlier(closedAt, false, []*time.Time{&base, &laterOpen}, earlier) {
+			t.Fatal("round opened after close must not report ClosedEarlier=true")
+		}
+		if ClosedEarlier(closedAt, false, []*time.Time{&base}, newer) {
+			t.Fatal("new turn end must not report ClosedEarlier=true")
+		}
+		if ClosedEarlier(closedAt, false, []*time.Time{&base}, unknown) {
+			t.Fatal("unknown base must not report ClosedEarlier=true")
+		}
+		if !TurnPredatesRound(time.Time{}, &base) || !TurnPredatesRound(base, &closedAt) || TurnPredatesRound(closedAt, &base, nil) {
+			t.Fatal("TurnPredatesRound bounds check mismatch")
+		}
+		var g RecoverGate
+		if !g.Enter() {
+			t.Fatal("expected Enter before Stop to succeed")
+		}
+		g.Stop()
+		if g.Enter() {
+			t.Fatal("expected Enter after Stop to fail")
+		}
+		done := make(chan struct{})
+		go func() { g.Wait(); close(done) }()
+		g.Done()
+		<-done
+	})
 	t.Run("a_task_opened_again_while_keep_asks_keeps_its_mark_and_links", func(t *testing.T) {
 		st := &memoryRoundStore{}
 		var b RoundBases
@@ -646,6 +688,76 @@ func TestRoundBasesMarkReadsTheTaskItself(t *testing.T) {
 			}
 			if _, r := link(session("C"), "c1"); !r.Counts() {
 				t.Fatalf("the reopened round lost the start of C, started for it: known=%v base=%q", r.known, r.base)
+			}
+		}
+	})
+	t.Run("a_first_round_resumes_when_it_was_heard_to_start", func(t *testing.T) {
+		resumed, started, born := time.Now().UTC(), time.Now().UTC().Add(-time.Minute), time.Now().UTC().Add(-time.Second)
+		if got := RoundResumed(&resumed, true, started, born); !got.Equal(resumed) {
+			t.Fatalf("a resumed mark gave way to a kept start: %v", got)
+		}
+		if got := RoundResumed(nil, true, started, born); !got.Equal(started) {
+			t.Fatalf("a first round's start kept by the service before was not taken: %v", got)
+		}
+		if got := RoundResumed(nil, true, time.Time{}, born); !got.IsZero() {
+			t.Fatalf("a first round with no start kept resumed: %v", got)
+		}
+		if got := RoundResumed(nil, true, born, born); !got.IsZero() {
+			t.Fatalf("a first round's start this service heard itself was taken: %v", got)
+		}
+		if got := RoundResumed(nil, false, started, born); !got.IsZero() {
+			t.Fatalf("a reviewed round with no resumed mark took a first round's start: %v", got)
+		}
+		var times map[string]time.Time
+		KeepLater(&times, "todo", started)
+		if KeepLater(&times, "todo", started.Add(-time.Second)); !times["todo"].Equal(started) {
+			t.Fatalf("an earlier start replaced a later one: %v", times)
+		}
+	})
+	t.Run("a_task_reopened_with_a_stamp_before_keep_asks_keeps_its_mark", func(t *testing.T) {
+		// A reopening stamps ReopenedAt before its database write, so Keep can ask whether the task is open after that
+		// stamp, read it closed, and only then see the reopened round's Mark read it. Keep must not take the stamp
+		// being earlier than its question for a Mark of the round before.
+		st := &memoryRoundStore{}
+		var b RoundBases
+		var task roundTaskState
+		task.opened = time.Now().UTC().Add(-2 * time.Minute)
+		linked := task.opened.Add(time.Second)
+		task.link(&b, "todo", "P", linked, time.Time{}, false)
+		b.Mark(ctx, st, "todo", time.Time{}, task.read, online, ends(map[string]string{"P": "p0"}, new(int)))
+		_, before := b.Of(ctx, st, "todo")
+		_, markedBefore, _ := before(session("P"))
+		reopened := markedBefore.Add(time.Nanosecond) // after the round before was marked, and before Keep asks
+		marked := make(chan struct{})
+		b.Keep(ctx, st, func(string) bool {
+			task.mu.Lock()
+			task.opened = reopened
+			task.mu.Unlock()
+			read := make(chan struct{})
+			go func() {
+				defer close(marked)
+				b.Mark(ctx, st, "todo", time.Time{}, func() (time.Time, map[[2]string]time.Time, bool) {
+					defer close(read)
+					return task.read()
+				}, online, ends(map[string]string{"P": "p1"}, new(int)))
+			}()
+			<-read
+			for range 1000 { // let the reopened round's Mark go as far as it can before Keep decides
+				runtime.Gosched()
+			}
+			return false // read before the reopening was written
+		})
+		<-marked
+		for _, rb := range []*RoundBases{&b, {}} {
+			closed, base := rb.Of(ctx, st, "todo")
+			link := NewRoundLink([]*time.Time{&reopened, &closed}, func(c proto.Session) (bool, time.Time, bool) {
+				return c.SessionID == "P", linked, false
+			}, base)
+			if _, r := link(session("P"), "p2"); !r.Counts() {
+				t.Fatalf("Keep forgot the reopened round's mark: known=%v base=%q", r.known, r.base)
+			}
+			if _, r := link(session("P"), "p1"); r.Counts() {
+				t.Fatalf("the reopened round's start counted as its end: base=%q, want p1 read by its Mark", r.base)
 			}
 		}
 	})

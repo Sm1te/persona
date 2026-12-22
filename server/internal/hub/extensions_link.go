@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/buswire"
+	"github.com/nwverse/persona/server/internal/causaltrace"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/hub/extterminal"
@@ -236,7 +237,7 @@ func desktopEqual(a, b *proto.Desktop) bool {
 	return a.VNC == b.VNC &&
 		a.Port == b.Port &&
 		a.Version == b.Version &&
-		slices.Equal(a.SecurityTypes, b.SecurityTypes) &&
+		slices.Equal(a.SecurityTypes, b.SecurityTypes) && a.ScreenVideo.Equal(b.ScreenVideo) &&
 		a.Checked.Equal(b.Checked)
 }
 
@@ -284,7 +285,7 @@ func (h *Hub) features() []string {
 	if h.defaultManagerNames(assistantwire.CapabilityHealthIntake) {
 		out = append(out, assistantwire.CapabilityHealthIntake)
 	}
-	for _, capability := range []string{assistantwire.CapabilityAssistantSegments, assistantwire.CapabilityAssistantNewSegment, assistantwire.CapabilityAssistantDirectionClear, assistantwire.CapabilityExecutionPools, assistantwire.CapabilityFeatureChannels} {
+	for _, capability := range []string{assistantwire.CapabilityAssistantSegments, assistantwire.CapabilityAssistantNewSegment, assistantwire.CapabilityAssistantDirectionClear, assistantwire.CapabilityAssistantTimelineV1, assistantwire.CapabilityExecutionPools, assistantwire.CapabilityFeatureChannels} {
 		if h.defaultManagerNames(capability) {
 			out = append(out, capability)
 		}
@@ -310,6 +311,7 @@ func (h *Hub) features() []string {
 	out = append(out, h.todoListNotesFeatures()...)
 	out = append(out, h.todoRelatedConversationFeatures()...)
 	out = append(out, h.todoDecisionLaterFeatures()...)
+	out = append(out, h.allManagersFeature(assistantwire.CapabilityPlanPermissionPreview)...)
 	out = append(out, h.todoAsksFeatures()...)
 	out = append(out, h.todoTimelineFeatures()...)
 	out = append(out, h.todoImageFeatures()...)
@@ -329,7 +331,7 @@ func (h *Hub) features() []string {
 			continue // only the Hub's opt-in enables the local terminal protocol
 		case assistantwire.CapabilityUIPlacementsV1, assistantwire.CapabilityUIPlacementsEntryPresentationV1:
 			continue // only the public owner's current Manager capability enables the Hub contract
-		case assistantwire.CapabilityNavigationSidebarVisibilityV1, assistantwire.CapabilityTaskContracts, assistantwire.CapabilityTaskWriteRoutes, assistantwire.CapabilityTaskSearch, assistantwire.CapabilityTaskSummaryV2, assistantwire.CapabilityTaskRounds, assistantwire.CapabilityTaskWriteAckV2, assistantwire.CapabilityTodoListNotes, assistantwire.CapabilityTodoRelatedConversation, assistantwire.CapabilityModelRoles, assistantwire.CapabilityHandoffImages, assistantwire.CapabilityFeatureChannels:
+		case assistantwire.CapabilityNavigationSidebarVisibilityV1, assistantwire.CapabilityTaskContracts, assistantwire.CapabilityTaskWriteRoutes, assistantwire.CapabilityTaskSearch, assistantwire.CapabilityTaskSummaryV2, assistantwire.CapabilityTaskRounds, assistantwire.CapabilityTaskWriteAckV2, assistantwire.CapabilityTodoListNotes, assistantwire.CapabilityTodoRelatedConversation, assistantwire.CapabilityModelRoles, assistantwire.CapabilityHandoffImages, assistantwire.CapabilityFeatureChannels, assistantwire.CapabilityAssistantTimelineV1:
 			continue // reserved for negotiation with the live managers
 		case assistantwire.CapabilityExecutionPools, assistantwire.CapabilityEntityLinks,
 			assistantwire.CapabilityHealthTell, assistantwire.CapabilityHealthItems, assistantwire.CapabilityHealthStrength, assistantwire.CapabilityHealthIntake, assistantwire.CapabilityAssistantSegments, assistantwire.CapabilityAssistantNewSegment, assistantwire.CapabilityAssistantDirectionClear, featureAgentSessionArchives, featureAgentSessionArchiveClose, featureAgentSessionIdleArchive, featureAgentAutoname, featureMeetingAttendance, featureMeetingConversation,
@@ -557,18 +559,22 @@ const (
 // own sends (GET /api/v1/ops/{id}).
 func (h *Hub) extensionAPIs(next http.Handler, mux *http.ServeMux) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.HasPrefix(r.URL.Path, "/api/v1/") {
+		path := r.URL.EscapedPath()
+		if !strings.HasPrefix(path, "/api/v1/") || assistantwire.CoreReservedRecordingRoute(r.Method, path) {
 			next.ServeHTTP(w, r)
 			return
 		}
-		seg, under, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/api/v1/"), "/")
+		seg, under, _ := strings.Cut(strings.TrimPrefix(path, "/api/v1/"), "/")
+		named, namedErr := impliedManager(r)
+		var ownerID string
 		var api *extwire.APIPrefix
-		rep := h.extReport()
-		for i := range rep.APIs {
-			if rep.APIs[i].Prefix == seg {
-				api = &rep.APIs[i]
-				break
+		// Avoid the default-owner lookup for the many Hub routes no extension reports.
+		if named != "" || h.extPrefixOwner(seg, named, "") != "" {
+			def := ""
+			if named == "" {
+				def = h.defaultOwner(r.Context())
 			}
+			ownerID, api = h.extAPIOwner(seg, r.Method, path, named, def)
 		}
 		if api == nil {
 			if id := h.componentOwner(seg); id != "" && !hubOwns(mux, seg) {
@@ -580,24 +586,26 @@ func (h *Hub) extensionAPIs(next http.Handler, mux *http.ServeMux) http.Handler 
 			next.ServeHTTP(w, r)
 			return
 		}
-		if !slices.Contains(migratablePrefixes, seg) && hubOwns(mux, seg) {
+		if !slices.Contains(migratablePrefixes, seg) && !assistantwire.MigratableRecordingRoute(r.Method, path) && hubOwns(mux, seg) {
 			next.ServeHTTP(w, r)
 			return
 		}
-		// The manager whose extension serves the prefix answers, unless the request names another (or is an extension's:
-		// its own manager's, impliedManager). Served by several: the named one, the default, the built-in, the others
-		// by id (extPrefixOwner).
+		// The selected declaration's manager answers. A request naming another manager never crosses to the default
+		// or a manager that merely reports the same prefix.
 		relay := func(w http.ResponseWriter, r *http.Request) {
-			named, err := impliedManager(r)
-			if err != nil {
-				writeErrCode(w, http.StatusForbidden, codeOtherManager, err)
+			if namedErr != nil {
+				writeErrCode(w, http.StatusForbidden, codeOtherManager, namedErr)
 				return
 			}
-			if id := h.extPrefixOwner(seg, named, h.defaultOwner(r.Context())); id != "" && (named == "" || id == named) {
-				h.relayTo(w, r, false, id)
+			if ownerID != "" && (named == "" || ownerID == named) {
+				h.relayTo(w, r, false, ownerID)
 				return
 			}
 			h.relayToManager(w, r, false)
+		}
+		if route, ok := assistantwire.MeetingReceiptRoute(r.Method, path); ok {
+			h.withBodyIDReceipt(meetingReceiptRoutes[route], relay)(w, r)
+			return
 		}
 		for _, rc := range api.Receipts {
 			if rc.Matches(r.Method, "/"+under) {
@@ -660,6 +668,13 @@ func (h *Hub) relayTo(w http.ResponseWriter, r *http.Request, admin bool, id str
 	platform := relayedUIPlatform(r)
 	caps := extwire.ParseUICapabilities(r.Header.Values(extwire.HeaderUICapabilities))
 	key := keptAnswerKey(r, id, platform, caps)
+	if _, err := h.bus.handover.Wait(r.Context(), id); err != nil {
+		if keep && h.writeKept(w, key) {
+			return
+		}
+		h.writeHandoverHoldErr(w, r, false, err)
+		return
+	}
 	conn := h.busConnOf(id)
 	if conn == nil && (id != assistantwire.AssistantID || !h.awaitManagerFor(r.Context(), id, linkManagerWait)) {
 		if keep && h.writeKept(w, key) {
@@ -883,7 +898,7 @@ func (h *Hub) writeKept(w http.ResponseWriter, key string) bool {
 		return false
 	}
 	for name, v := range k.header {
-		if http.CanonicalHeaderKey(name) == "X-Request-Id" {
+		if ch := http.CanonicalHeaderKey(name); ch == "X-Request-Id" || ch == causaltrace.HeaderTraceID {
 			continue
 		}
 		w.Header()[name] = slices.Clone(v)
@@ -911,6 +926,7 @@ func (k *keptRecorder) captureHeader(code int) {
 	k.status = code
 	k.header = k.Header().Clone()
 	k.header.Del("X-Request-Id")
+	k.header.Del(causaltrace.HeaderTraceID)
 }
 
 func (k *keptRecorder) WriteHeader(code int) {

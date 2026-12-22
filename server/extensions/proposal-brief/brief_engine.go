@@ -21,6 +21,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/sdk/go/wire"
 )
 
@@ -55,6 +56,7 @@ type composeOutcome struct {
 }
 
 type documentBriefEngine struct {
+	drain    ext.DrainGate
 	complete modelCompleter
 }
 
@@ -78,6 +80,11 @@ func (e *documentBriefEngine) compose(
 		return composeOutcome{}
 	}
 
+	finish, ok := e.drain.Begin()
+	if !ok {
+		return composeOutcome{}
+	}
+	defer finish()
 	excerpt, truncated := BuildDocBriefExcerpt(body, docBriefMaxInputRunes)
 	title := extractDocFirstHeadingTitle(body)
 	executive := briefExecutiveRegister(p.Audience)
@@ -737,16 +744,30 @@ func hasInventedLongNumericID(candidate, rawBody, allowedContext string) bool {
 // source document or the title/ask context. The Core visiblewrite airlock runs
 // the authoritative version; this is the extension's lightweight first guard.
 func hasInventedURL(candidate, allowedContext string) bool {
-	for _, u := range extractHTTPURLs(candidate) {
-		if !strings.Contains(allowedContext, u) {
-			// Also accept the URL without a trailing slash or common punctuation.
-			trimmed := strings.TrimRight(u, ".,;:!?)")
-			if trimmed != "" && !strings.Contains(allowedContext, trimmed) {
-				return true
-			}
+	candURLs := extractHTTPURLs(candidate)
+	if len(candURLs) == 0 {
+		return false
+	}
+	allowed := make(map[string]struct{})
+	for _, u := range extractHTTPURLs(allowedContext) {
+		if norm := normalizeGroundedURL(u); norm != "" {
+			allowed[norm] = struct{}{}
+		}
+	}
+	for _, u := range candURLs {
+		norm := normalizeGroundedURL(u)
+		if norm == "" {
+			continue
+		}
+		if _, ok := allowed[norm]; !ok {
+			return true
 		}
 	}
 	return false
+}
+
+func normalizeGroundedURL(u string) string {
+	return strings.TrimRight(strings.TrimRight(u, ".,;:!?)"), "/")
 }
 
 func extractHTTPURLs(s string) []string {

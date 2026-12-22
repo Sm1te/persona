@@ -12,6 +12,12 @@ import (
 
 type AssistantSelectedFile struct{ Name, Path string }
 
+func RenderTaskConversationContext(language, id, title, notes, state string) string {
+	return render("assistant/task_conversation_context", struct {
+		Language, ID, Title, Notes, State string
+	}{language, ContextBody(id), ContextBody(title), ContextBody(notes), state})
+}
+
 func RenderAssistantSelectedFiles(files []AssistantSelectedFile, language string) string {
 	quoted := make([]AssistantSelectedFile, len(files))
 	for i, file := range files {
@@ -481,6 +487,7 @@ type Snapshot struct {
 	UnstartedHidden int                // unstarted tasks in this scope without a displayed row
 	Plans           []SnapshotPlan     // plan cards in the main conversation waiting for "Start", newest first (at most five)
 	PlansTotal      int
+	RecentPlans     []SnapshotRecentPlan // plans in this conversation recently started or dismissed (live-read)
 
 	FollowingEnabled bool                // Inbox is enabled and available; false leaves the whole section out
 	Following        []SnapshotFollowing // open inbox matters being followed, earliest check first (at most five)
@@ -1013,7 +1020,7 @@ type SuperviseEntry struct {
 	// LastReview: the task's last review, shown only in a Fresh message (#7315): a round that does not see the earlier
 	// ones does not ask or send back the same thing again. nil when it was never reviewed.
 	LastReview *SuperviseLastReview
-	// TodoReady: an open, unstarted dependent to-do whose after prerequisites are all satisfied (#12606).
+	// TodoReady: an open dependent to-do whose after prerequisites are all satisfied (#12606).
 	TodoReady *SuperviseTodoReady
 	// ExternalInfo: new external information received while a needs_user ask is still pending (#13112).
 	ExternalInfo *NeedsUserExternalInfo
@@ -1031,10 +1038,11 @@ type SuperviseEntry struct {
 	DeliveryEvidence string
 }
 
-// SuperviseTodoReady describes an open, unstarted to-do whose prerequisites are settled.
+// SuperviseTodoReady describes an open to-do whose prerequisites are settled.
 type SuperviseTodoReady struct {
-	PartOf string // parent request to-do id (when set)
-	Notes  string // saved notes / launch instructions on the ready to-do
+	ResumeAgent bool   // an existing Agent can continue after its dependency wait
+	PartOf      string // parent request to-do id (when set)
+	Notes       string // saved notes / launch instructions on the ready to-do
 	// Satisfied lists the resolved prerequisites, with any merged PR URLs. When Delivered is true, the entries are
 	// supervisor-accepted but still in owner user_check (Reason "user_check"): an advisory to prepare/advance, never
 	// proof the owner passed verification.

@@ -1,102 +1,12 @@
-import { registerSnapshotTaskpool } from './support/session-snapshot-taskpool.mjs';
+import './support/client-model-host.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { registerHooks, stripTypeScriptTypes } from 'node:module';
-import { readFileSync, existsSync } from 'node:fs';
+import { stripTypeScriptTypes } from 'node:module';
+import { readFileSync } from 'node:fs';
 import { stopClientTimers, testFixture, waitForRequest } from './support/test-resources.mjs';
 import { registerSidebarGroupHost } from './support/sidebar-group-host.mjs';
-import { resolveArkTSImport } from './support/arkts-import.mjs';
 
-registerHooks({
-  resolve(specifier, context, next) {
-    if (context.parentURL?.endsWith('/ClientModel.ets') && specifier === '../core/PhoneInterfaceStyle')
-      return {url:new URL('../core/PhoneInterfaceStyle.ts',context.parentURL).href,shortCircuit:true};
-    if ((context.parentURL?.endsWith('/Compatibility.ets') || context.parentURL?.endsWith('/ClientModel.ets')) && specifier === '../core/ChatForwardWire')
-      return {url:new URL('../core/ChatForwardWire.ts',context.parentURL).href,shortCircuit:true};
-    if (context.parentURL?.endsWith('/ClientModel.ets') && specifier === '../core/Markdown')
-      return {url:new URL('../core/Markdown.ts',context.parentURL).href,shortCircuit:true};
-    if (specifier === '@kit.ArkTS') return {url:'client-boundary:'+specifier,shortCircuit:true};
-    if (specifier === '../core/SessionSnapshot' || context.parentURL?.endsWith('/SessionSnapshot.ts') && specifier === './TranscriptCache' || context.parentURL?.endsWith('/BotmuxSettings.ts') && specifier === './BotmuxPresentation' || context.parentURL?.endsWith('/WithdrawnMessages.ts') && specifier === './WireCompatibility') return {url: new URL(specifier + '.ts', context.parentURL).href, shortCircuit: true};
-    if (specifier === '@kit.ArkTS') return {url:'client-boundary:'+specifier,shortCircuit:true};
-    if (context.parentURL?.endsWith('/ClientModel.ets')) {
-      if (['./Wire', './ClientBootstrap', './AssistantView', './DemoRepository', './NavigationContext', './ChatDraftStore', './HubRepository', './MutationStore', './TaskRouteCompat', './Compatibility', './InteractionDecision', '../core/RequestSource', '../core/ClientLocale', '../core/Domain', '../core/AgentEvents', '../core/ConversationPlan', '../core/ScopePolicy', '../core/StorageOwnership', '../core/MessageContent', '../core/MessageImageGallery', '../core/TranscriptCache', '../core/BackgroundActivity', '../core/ChatSendFeedback', '../core/DictationLanguage', '../core/HubDictationWire', './AgentAttention', './SessionArchive', './SessionRelations', '../core/WorkPresentation', '../core/HubModules', '../core/HubCompat', '../core/XiaoYiActions', '../core/NextSuggestions', '../core/RewindEdit', '../core/CardReplyPlace', '../core/SideRequest', '../core/WithdrawnMessages', '../core/CountsView', '../core/NotificationSettings', '../core/TokenUsage', '../core/QuestionReads', '../core/AssistantSearch', '../core/SidebarNavigation', '../core/IntegrationsV2', '../core/LabsSettings', '../core/MultiComputerLaunch', '../core/ClaudeTakeover', '../core/MeshPairing', '../core/HubRoutePreferences', '../core/AssistantWatches', '../core/SupervisionFleet', '../core/OfflineArchiveSearch', '../core/OfflineOutboxQueue', '../core/TurnChanges', '../core/BotmuxSettings', '../core/ConversationOrder', '../core/ConversationPins', '../core/FollowUpDelivery', '../core/PendingWriteSummary'].includes(specifier)) {
-        const base = new URL(specifier, context.parentURL);
-        return {url: base.href + (existsSync(new URL(base.href + '.ts')) ? '.ts' : '.ets'), shortCircuit: true};
-      }
-      return {url: 'client-boundary:' + specifier, shortCircuit: true};
-    }
-    if (context.parentURL?.endsWith('/AssistantView.ets')) {
-      if (specifier === '@kit.ArkTS') return {url:'client-boundary:'+specifier,shortCircuit:true};
-      if (specifier.startsWith('.')) { const base=new URL(specifier,context.parentURL); return {url:base.href+(existsSync(new URL(base.href+'.ts'))?'.ts':'.ets'),shortCircuit:true}; }
-    }
-    if (context.parentURL?.endsWith('/DemoRepository.ets') || context.parentURL?.endsWith('/DemoTransport.ets') || context.parentURL?.endsWith('/HubRepository.ets') || context.parentURL?.endsWith('/MutationStore.ets')) {
-      if (['./Wire','./TodoViewWire','./IDsWire','./HubRepository','./InteractionDecision','./MutationStore','./DemoTransport','./TaskRouteCompat'].includes(specifier)) return {url:new URL(specifier+'.ets',context.parentURL).href,shortCircuit:true};
-      if (specifier==='../core/StorageOwnership' || specifier==='../core/DemoRichMediaFixtures' || specifier==='../core/ClientLocale' || specifier==='../core/SupervisionFleet') return {url:new URL(specifier+'.ts',context.parentURL).href,shortCircuit:true};
-      return {url:'client-boundary:'+specifier,shortCircuit:true};
-    }
-    if (context.parentURL?.endsWith('/InboxWorkspace.ets') || context.parentURL?.endsWith('/TodoWorkspace.ets') || context.parentURL?.endsWith('/TodoHubView.ets') || context.parentURL?.endsWith('/TodoViewWire.ets') || context.parentURL?.endsWith('/TodoPhoneSections.ets') || context.parentURL?.endsWith('/PhoneTodoDetailEditor.ets') ||
-      context.parentURL?.endsWith('/MessageImage.ets') || context.parentURL?.endsWith('/RemoteDocument.ets')) {
-      if (specifier === '@kit.ArkTS' || specifier === '../platform/HubTransport') return {url:'client-boundary:'+specifier,shortCircuit:true};
-      if (specifier.startsWith('.')) return resolveArkTSImport(specifier, context.parentURL);
-    }
-    if((context.parentURL?.endsWith('/SessionArchive.ets') || context.parentURL?.endsWith('/SessionRelations.ets')||context.parentURL?.endsWith('/NavigationContext.ets')||context.parentURL?.endsWith('/ChatDraftStore.ets')||context.parentURL?.endsWith('/Compatibility.ets'))&&specifier==='./Wire')return {url:new URL('./Wire.ets',context.parentURL).href,shortCircuit:true};
-    if(context.parentURL?.endsWith('/QuestionWorkspace.ets') && specifier==='./Wire')return {url:new URL('./Wire.ets',context.parentURL).href,shortCircuit:true};
-    if (context.parentURL?.endsWith('.ets') && (specifier === '../core/OutboundSenders' || specifier === '../core/ItemsLoadRecovery' || specifier === '../core/SupervisionFleet' || specifier === '../core/DriverDescriptor')) return {url:new URL(specifier+'.ts',context.parentURL).href,shortCircuit:true};
-    if(context.parentURL?.endsWith('/AgentAttention.ets') || context.parentURL?.endsWith('/AgentViews.ets') || context.parentURL?.endsWith('/InteractionDecision.ets')&&specifier.startsWith('.'))return {url:new URL(specifier+'.ets',context.parentURL).href,shortCircuit:true};
-    return next(specifier, context);
-  },
-  load(url, context, next) {
-    if (url.startsWith('client-boundary:')) return {format: 'module', shortCircuit: true, source: `
-      export const hilog={info(){}};
-      export class HttpFailure extends Error { constructor(status=0,codeOrUnknown=false,unknownOrPending=false,pending=false,userMessage='') { super(typeof codeOrUnknown==='string' && codeOrUnknown ? codeOrUnknown : 'synthetic failure'); this.status=status; this.code=typeof codeOrUnknown==='string' && codeOrUnknown ? codeOrUnknown : 'request_failed'; this.userMessage=userMessage; this.resultUnknown=typeof codeOrUnknown==='string'?unknownOrPending:codeOrUnknown; this.resultPending=typeof codeOrUnknown==='string'?pending:unknownOrPending; } }
-      export class HubTransport {constructor(config){globalThis.clientTestTransports?.push(config);} async request(...args){return globalThis.clientTestRequest(...args);} close(){} } export class EndpointConfig {constructor(baseUrl='',hubId='',token='',pin='',managerId='',alternateUrls=[]){Object.assign(this,{baseUrl,hubId,token,pin,managerId,alternateUrls});}} export class CredentialVault {}
-      export class LocalStore { data=new Map(); revision(){return 0;} accepts(){return true;} async put(k,v) {this.data.set(k,v);} async get(k) { return this.data.get(k)||''; } async remove(k){this.data.delete(k);} allowHub() {} async purgeHub(hub) {for(const key of this.data.keys())if(globalThis.clientIsHubStateKey(key,hub))this.data.delete(key);} }
-      export class HubRepository {} export class TranscriptModel { async open() {} close() {} } export class SessionWorkspace {}
-      export class SshTunnel { initialize(){} stop(){} async bind(client){this.client=client;} async acquire(){if(globalThis.clientSshAcquire)return globalThis.clientSshAcquire(this.client);return undefined;} async forget(){} }
-      export class KnowledgeRecording { static async forgetProfile(){} }
-      export const dictationPreference = {choice:"auto",last:"",load(){},remember(){}};
-      export const deviceLook = {async forgetHub(){}};
-      export class Pairing {
-        static async selectRoutes(candidates, _hubId, _manual, admit) {
-          const primary = candidates[0].url;
-          const url = globalThis.clientPairingAddress ? await globalThis.clientPairingAddress(primary) : primary;
-          if (!admit()) throw new Error('request_updated');
-          return { winner: candidates.find(candidate => candidate.url === url), attempts: [] };
-        }
-      } export class PairingTarget {} export class MutationRecord {} export class MutationStore { static forgetHub() {} }
-      export class ChatAttachments { static allowHub() {} static async forgetHub() {} static suppressStoredSnapshot(...args) {globalThis.clientAttachmentSuppressed?.push(args);} static async commitStoredSnapshot(...args) {globalThis.clientAttachmentCommits?.push(args);if(globalThis.clientAttachmentCommitGate)await globalThis.clientAttachmentCommitGate();} }
-      export function clearImagePreviews() {}
-      export const common = {};
-      export const bundleManager = { BundleFlag: { GET_BUNDLE_INFO_DEFAULT: 0 }, getBundleInfoForSelfSync: () => ({ versionCode: 1000000 }) };
-      export const preferences = { async getPreferences(){ return { getSync:()=>'', putSync(){}, async flush(){} }; } };
-      export const replyTranslationStore = { pauseAll(){}, resumeAll(){}, resetAll(){}, async loadLocalPrefs(){}, toggle(){}, retry(){}, async setDefaultReplyMode(){}, async fetchRemotePrefs(){ return { enabled:false, target:'zh-Hans', mail:true }; }, async saveRemotePrefs(){ return true; } };
-      export class ReplyTranslationOwner { constructor(scopeKey='', callDirect=async()=>({}), deviceId=async()=>'') { this.scopeKey=scopeKey; this.callDirect=callDirect; this.deviceId=deviceId; } }
-      export const url = {URL:{parseURL:value=>new URL(value)}};
-      export const util = {TextEncoder:class {static create(){return new this();}encodeInto(value){return new TextEncoder().encode(value);}},generateRandomUUID:()=> 'synthetic-operation-'+(++globalThis.clientTestUUID)};
-      export const tr = key => key; export const Strings = {refresh(){}}; export const i18n = {getSystemLanguage(){return 'zh-CN';},System:{setAppPreferredLanguage(value){globalThis.clientLanguageChanges?.push(value);}}};
-      export const segment = encodeURIComponent;
-      export const withSourceContext = text => text;
-      export const messageDisplay = text => text;
-      export const nativeNotifications = {async clear(){},features(){return ['elicitation'];}};
-      export const nativeLiveView = {async initialize(){},async receiveFleetEvent(){},async syncFromModel(){},async stopNow(){},setForeground(){}};
-      export function decodeContinuationState(){return undefined;}
-      export async function clearWidgetSnapshot(){}
-      export function scheduleWidgetSnapshotSync(){}
-      export const conversationTopicsStore = { forgetHub(){}, invalidate(){}, reconnect(){} };
-      export function parseReplyTokenUsage(){ return undefined; }
-      export class IndexedArchiveStore { allowHub(){} hubEpoch(){return 0;} scopeFor(h,m,e=0){return JSON.stringify([h,m,e]);} isOpen(){return false;} isScopeCurrent(){return true;} async open(){} async close(){} async purgeHub(){} async clearOnDemo(){} async search(){return [];} async indexConversations(){} async indexMessages(){} async indexKnowledge(){} }
-      export class LocalAiBridge { allowHub(){} async initialize(){} async release(){} async purgeHub(){} async indexImage(){return false;} async searchImages(){return [];} async answerFromArchive(){return {query:'',answer:'',engine:'extractive_fallback',citations:[],promptBytes:0,redactionCount:0,rejectedCrossScopeCount:0,truncated:false};} getDiagnostics(){return {localChatModelSupported:false,ragSupported:false,retrievalSupported:false,visionSearchSupported:false,activeRagEngine:'extractive_fallback',indexedImageCount:0,lastError:''};} }
-      export class ConfidentialVault { probeCapability(){return {capability:'SystemCapability.Security.ConfidentialSpace',capabilitySupported:false,enclaveAppConfigured:false,assetStoreReady:false,mode:'asset_store_fallback',lastProbeError:''};} async remove(){} async redactForLocalInference(_h,t){return {redactedText:t,redactionCount:0,categories:[],mode:'asset_store_fallback',enclaveUsed:false,fallbackReason:''};} }
-      export const nativePushKit = { diagnosticsSnapshot(){return {status:'idle',registered:false,hasToken:false,maskedToken:'',tokenLength:0,tokenFingerprint:'',lastCheckedAtMs:0,messageCount:0};}, async inspectToken(){return {status:'unavailable',registered:false,hasToken:false,maskedToken:'',tokenLength:0,tokenFingerprint:'',lastCheckedAtMs:0,messageCount:0};}, getTokenForCopy(){return '';} };
-    `};
-    if (url.endsWith('.ets')) return {format:'module', shortCircuit:true, source:stripTypeScriptTypes(readFileSync(new URL(url),'utf8').replace(/@ObservedV2\s*/g,'').replace(/@Trace\s+/g,''))};
-    return next(url, context);
-  }
-});
-registerSnapshotTaskpool();
-const {isHubStateKey}=await import('../entry/src/main/ets/core/StorageOwnership.ts');globalThis.clientIsHubStateKey=isHubStateKey;
 const contextReference=JSON.stringify({kind:'todo',id:'source',title:'Source'});
-globalThis.clientTestUUID=0;
 const { ClientModel } = await import('../entry/src/main/ets/models/ClientModel.ets');
 const createClient = testFixture(ClientModel, stopClientTimers);
 const { HubProfile, ResourceRow, Decision, ChatMessage } = await import('../entry/src/main/ets/models/Wire.ets');
@@ -794,6 +704,19 @@ test('a cached transcript preview publishes only into the selection that request
   model.selected = first;
   await model.restoreCachedTranscript(first);
   assert.deepEqual(seen, [['Local preview']]);
+});
+
+test('only a locally staged message notifies its composer, before transport starts', async () => {
+  const {model} = fixture();
+  const events = [];
+  const staged = () => { events.push('staged'); throw new Error('view detached'); };
+  model.repository.send = async () => { events.push('transport'); return {ok:true}; };
+  model.prepareMessageText = () => 'x'.repeat(100001);
+  assert.equal(await model.send(undefined, undefined, staged), false);
+  assert.deepEqual(events, []);
+  model.prepareMessageText = text => text;
+  assert.equal(await model.send(undefined, undefined, staged), true);
+  assert.deepEqual(events, ['staged', 'transport']);
 });
 
 test('send feedback belongs to the current input and distinguishes acceptance, transcript echo and actual reply', async () => {
@@ -3390,7 +3313,7 @@ test('opening an unseen session marks it seen optimistically via WS seen frame w
   await model.select(unread);
   assert.equal(model.sessions[0].state, 'idle', 'optimistic local update clears unread immediately');
   assert.equal(unread.state, 'unread', 'caller row remains immutable');
-  assert.deepEqual(wsFrames, [{ type: 'seen', machine_id: 'm1', session_id: 's-ws' }]);
+  assert.deepEqual(wsFrames, [{ type: 'seen', machine_id: 'm1', session_id: 's-ws', observed_at: '2026-12-01T00:00:00Z' }]);
   assert.equal(httpCalls.length, 0, 'WS send avoids immediate duplicate HTTP POST');
 
   // When WS send returns false, falls back immediately to POST /api/v1/sessions/{machine}/{session}/seen.
@@ -3409,7 +3332,7 @@ test('opening an unseen session marks it seen optimistically via WS seen frame w
   model.sessions = [jf];
   await model.select(jf);
   assert.equal(model.sessions[0].data().work.just_finished, false, 'optimistic update clears just_finished');
-  assert.deepEqual(httpCalls, [{ path: '/api/v1/sessions/m1/s-http/seen', method: 'POST', body: {} }]);
+  assert.deepEqual(httpCalls, [{ path: '/api/v1/sessions/m1/s-http/seen', method: 'POST', body: { observed_at: '2026-12-01T00:00:00Z' } }]);
   model.clearPendingSeen();
 });
 
@@ -3684,4 +3607,170 @@ test('W1b operationBlocked matches an unresolved /todos journal record against t
   assert.equal(model.operationBlocked('/api/v1/tasks/t99/accept'), false);
   assert.equal(model.operationBlocked('/api/v1/sessions/m/s/other'), false);
   assert.equal(model.operationBlocked('/api/v1/todos'), false);
+});
+
+test('Wave 63 R2: quiet PUT mutual lock, missing-field ack rollback, and 404 cache invalidation', async () => {
+  const model = createClient();
+  const cache = new Map();
+  model.profile = new HubProfile('w63-hub');
+  model.profile.hubId = 'local';
+  model.profile.manager = 'work';
+  model.connected = true;
+  model.demo = false;
+  model.generation = 1;
+  model.local = {
+    get: async (k) => cache.get(k) || '',
+    put: async (k, v) => { cache.set(k, v); },
+    remove: async (k) => { cache.delete(k); }
+  };
+  let resolveQuiet;
+  let putCalls = 0;
+  let nextResp = new Promise((r) => { resolveQuiet = r; });
+  model.repository = {
+    transport: { send: () => false },
+    call: async (path, method) => {
+      if (path === '/api/v1/agents/display-settings' && method === 'PUT') {
+        putCalls++;
+        return nextResp;
+      }
+      if (path === '/api/v1/agents/display-settings') {
+        throw new HttpFailure(404, 'not_found');
+      }
+      return {};
+    }
+  };
+  model.refresh = async () => {};
+
+  // Mutual exclusion: broad-hide PUT is rejected while quiet PUT is in flight; busy flag releases cleanly.
+  const quietP = model.setHideBackgroundUnread(true);
+  assert.equal(model.unreadQuietSaving, true);
+  assert.equal(await model.setHideAgentIntroducedUnread(true), false);
+  assert.equal(putCalls, 1);
+
+  // Older Hub returns 200 OK omitting hide_background_unread -> rolls back, marks unsupported, returns false.
+  resolveQuiet({});
+  assert.equal(await quietP, false);
+  assert.equal(model.unreadQuietSaving, false);
+  assert.equal(model.hideBackgroundUnread, false);
+  assert.equal(model.hideBackgroundUnreadSupported, false);
+
+  // Supported state -> refreshAgentsDisplay 404 overwrites persisted cache with '{}'.
+  const displayKey = model.agentsDisplayKey('w63-hub');
+  model.hideBackgroundUnreadSupported = true;
+  model.hideBackgroundUnread = true;
+  await model.persistAgentsDisplayCache('w63-hub');
+  assert.ok(cache.get(displayKey)?.includes('hide_background_unread'));
+  await model.refreshAgentsDisplay(model.repository, model.connectionGeneration(), model.scope());
+  assert.equal(model.hideBackgroundUnreadSupported, false);
+  assert.equal(cache.get(displayKey), '{}');
+
+  // R3 (Astra R2-P2-05) & R4 (Astra R3-P2-02): raw wire ack rejects lossy normalized echoes & verifies cache.
+  nextResp = { unread_quiet_prefixes: [] };
+  assert.equal(await model.setUnreadQuietPrefixes(['Build:']), false);
+  assert.deepEqual(model.unreadQuietPrefixes, []);
+  assert.equal(model.unreadQuietPrefixesSupported, true);
+  assert.deepEqual(JSON.parse(cache.get(displayKey)).unread_quiet_prefixes, []);
+
+  nextResp = { unread_quiet_prefixes: ['Build:', 123] };
+  assert.equal(await model.setUnreadQuietPrefixes(['Build:']), false);
+  assert.deepEqual(model.unreadQuietPrefixes, ['Build:']);
+  assert.deepEqual(JSON.parse(cache.get(displayKey)).unread_quiet_prefixes, ['Build:']);
+
+  nextResp = { unread_settle_hours: 24.4 };
+  assert.equal(await model.setUnreadSettleHours(24), false);
+  assert.equal(model.unreadSettleHours, 24);
+  assert.equal(JSON.parse(cache.get(displayKey)).unread_settle_hours, 24);
+
+  nextResp = { unread_settle_hours: -1 };
+  assert.equal(await model.setUnreadSettleHours(0), false);
+  assert.equal(model.unreadSettleHours, 0);
+  assert.equal(JSON.parse(cache.get(displayKey)).unread_settle_hours, 0);
+
+  nextResp = { unread_quiet_origins: ['unknown_origin'] };
+  assert.equal(await model.setUnreadQuietOrigins([]), false);
+  assert.deepEqual(model.unreadQuietOrigins, []);
+  assert.deepEqual(JSON.parse(cache.get(displayKey)).unread_quiet_origins, []);
+
+  nextResp = { hide_background_unread: false };
+  assert.equal(await model.setHideBackgroundUnread(true), false);
+  assert.equal(model.hideBackgroundUnread, false);
+  assert.equal(JSON.parse(cache.get(displayKey)).hide_background_unread, false);
+
+  // Unknown origin is rejected without issuing a PUT.
+  const callsBeforeOrigin = putCalls;
+  assert.equal(await model.setUnreadQuietOrigins(['unknown_origin']), false);
+  assert.equal(putCalls, callsBeforeOrigin);
+
+  // markSessionSeenOnOpen: individually tracked fake timers assert exact 4000ms delay, cancellation, and T2 skip.
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  const fakeTimers = [];
+  let nextTimerId = 1;
+  let httpSeenCalls = 0;
+  let refreshed = 0;
+  let resolveRefreshDone;
+  let refreshDone = new Promise((r) => { resolveRefreshDone = r; });
+  globalThis.setTimeout = (fn, delay) => {
+    const id = nextTimerId++;
+    fakeTimers.push({ id, fn, delay, cleared: false });
+    return id;
+  };
+  globalThis.clearTimeout = (id) => {
+    const entry = fakeTimers.find((t) => t.id === id);
+    if (entry) entry.cleared = true;
+  };
+  try {
+    model.repository.transport = { send: () => true };
+    model.repository.call = async (path, method) => {
+      if (path.endsWith('/seen') && method === 'POST') {
+        httpSeenCalls++;
+        return { ok: true, recorded: false };
+      }
+      return {};
+    };
+    model.refresh = async () => { refreshed++; resolveRefreshDone(); };
+    const t1Row = new ResourceRow();
+    t1Row.kind = 'session';
+    t1Row.machine = 'm1';
+    t1Row.session = 's1';
+    t1Row.id = 's1';
+    t1Row.state = 'unread';
+    t1Row.raw = JSON.stringify({ machine_id: 'm1', session_id: 's1', state: 'unread', updated_at: '2026-12-19T06:00:00Z' });
+    model.sessions = [t1Row];
+    model.markSessionSeenOnOpen(t1Row);
+    const firstTimer = fakeTimers[0];
+    assert.equal(firstTimer.delay, 4000);
+
+    // Replacing open cancels prior timer.
+    model.sessions = [t1Row];
+    model.markSessionSeenOnOpen(t1Row);
+    assert.equal(firstTimer.cleared, true);
+    const secondTimer = fakeTimers[1];
+    assert.equal(secondTimer.delay, 4000);
+
+    const t2Row = new ResourceRow();
+    t2Row.kind = 'session';
+    t2Row.machine = 'm1';
+    t2Row.session = 's1';
+    t2Row.id = 's1';
+    t2Row.state = 'unread';
+    t2Row.raw = JSON.stringify({ machine_id: 'm1', session_id: 's1', state: 'unread', updated_at: '2026-12-19T06:05:00Z' });
+    model.sessions = [t2Row];
+    secondTimer.fn();
+    assert.equal(httpSeenCalls, 0, 'stale T1 HTTP fallback must be skipped after T2 arrives');
+
+    // When no T2 arrived and HTTP /seen returns recorded: false, client refreshes deterministically.
+    refreshDone = new Promise((r) => { resolveRefreshDone = r; });
+    model.sessions = [t1Row];
+    model.markSessionSeenOnOpen(t1Row);
+    const thirdTimer = fakeTimers[2];
+    assert.equal(thirdTimer.delay, 4000);
+    thirdTimer.fn();
+    await refreshDone;
+    assert.equal(httpSeenCalls, 1);
+    assert.equal(refreshed, 1);
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+  }
 });

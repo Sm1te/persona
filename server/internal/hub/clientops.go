@@ -19,7 +19,6 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/hubttft"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 var clientOpUUID = lazyre.New(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
@@ -83,10 +82,7 @@ func (h *Hub) withClientOp(kind string, next http.HandlerFunc) http.HandlerFunc 
 		valid := len(bytes.TrimSpace(raw)) == 0 || json.Valid(raw)
 		digest := devicewire.ClientOpDigest(kind, target, valid, params)
 		var timing *hubttft.Timing
-		if kind == "message" {
-			timing, r = hubttft.Begin(r, h.logger, proto.SendTraceID(id), started)
-			timing.Mark("admission_started", true)
-		}
+		timing, r = hubttft.Admitted(r, h.logger, kind == "message", id, started)
 		caller := principalOf(r.Context()).ID
 		op, claimed, err := h.store.BeginClientOp(r.Context(), db.ClientOp{
 			ID: id, DeviceID: caller, Kind: kind, Target: target, Digest: digest,
@@ -195,7 +191,7 @@ func clientOpRetry(kind string, body []byte) bool {
 	return false
 }
 
-// Match messageSendState. Only failures that reached no session let the same client_msg_id run again.
+// Match messageSendState: explicit none and legacy bodies without unknown/yes may retry; unknown stays ambiguous.
 func messageTypedNothing(status int, body []byte) bool {
 	if status >= 200 && status < 300 {
 		return false

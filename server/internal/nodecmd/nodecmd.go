@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantskills"
+	"github.com/nwverse/persona/server/internal/errreport/nodeerrors"
 	"github.com/nwverse/persona/server/internal/extension/sandbox"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/machineops"
@@ -260,17 +261,18 @@ func runNode(ctx context.Context, args []string, b Build) error {
 	// Serving itself, it starts children: whatever a parent that exec'd into it left is reaped first, as the resident
 	// node does above. A relay starts none, so it skips the scan.
 	osproc.ReapInherited()
-	n, err := node.New(b.Version, bindMachineProbes)
+	nodeerrors.Report(b.Version) // its error lines become error reports for the manager (internal/errreport/nodeerrors)
+	n, err := node.New(b.Version, node.WithCodexUsageCLI(node.SystemCodexUsageCLI), bindMachineProbes, bindTelemetryRelay, bindStopLoss)
 	if err != nil {
 		return err
 	}
 	n.Program = b.Program
 	n.Edition = b.Edition
 	// OTLP export when the environment (or a hub.json here) names a Collector; it never waits on one (internal/telemetry).
-	defer telemetry.Start("persona-node", b.Version, telemetry.HubBlock(identity.HomeDir()), nil, log.Printf).Stop()
+	defer telemetry.StartNode(b.Version, telemetry.HubBlock(identity.HomeDir()), log.Printf).Stop()
 	// A resident node that starts later (a Mac's at the desktop sign-in, or one a deploy restarted) takes the
 	// connection over once that cuts no work: this one then ends cleanly, and the hub's next is relayed there.
-	local := node.DefaultLocalConfig()
+	local := standaloneLocalConfig(log.Default(), node.StartClaudePlugin)
 	n.ResidentSocket = local.AttachPath
 	if err = node.ServeStandalone(ctx, n, local, os.Stdin, os.Stdout); stdioEndedClean(ctx, err) {
 		err = nil
@@ -279,4 +281,12 @@ func runNode(ctx context.Context, args []string, b Build) error {
 	defer cancel()
 	n.StopUnusedHerdr(stop) // a herdr it started and nobody used does not outlive it (#10114)
 	return err
+}
+
+func standaloneLocalConfig(logger *log.Logger, startPlugin func(context.Context, *log.Logger)) node.LocalConfig {
+	local := node.DefaultLocalConfig()
+	if startPlugin != nil {
+		local.OnStandaloneClaimed = func(ctx context.Context) { startPlugin(ctx, logger) }
+	}
+	return local
 }

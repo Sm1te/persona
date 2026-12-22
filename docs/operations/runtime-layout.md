@@ -166,6 +166,7 @@ older deployment paths such as `releases/`, `deps/`, and `hub.json.bak-*` on exi
 | `agent-sandbox.on` | [Node Agent sandbox](../../server/internal/node/agentsandbox.go) | No | No | Local Agent sandbox opt-in belongs to the computer. |
 | `agent-sandbox-status.json` | [Node Agent sandbox](../../server/internal/node/agentsandbox.go) | No | No | Node-local Agent sandbox status for running sessions. |
 | `agent-dirs-blocked.json` | [Node Agent visibility](../../server/internal/node/agentdirs.go) | No | No | Local policy for which Agent directories the Node exposes. |
+| `fold-grants.json` | [Node folded tool grants](../../server/internal/node/nodekit/fold_grants.go) | No | No | Node-local per-session grant cache (`0600`) for non-sensitive folded MCP tool calls; expires after 7 days, never copied across devices, and safe to delete. |
 | `herdr-sessions-blocked.json` | [Node terminal integration](../../server/internal/node/herdrsessions.go) | No | No | Local policy for which terminal sessions the Node exposes. |
 | `net-expose.json` | [Node tunnels between computers](../../server/internal/node/netdiag/net_expose.go) | No | No | Local policy for which loopback ports the user's other computers may reach through a tunnel. |
 | `claude-code-plugin/` | [Persona Link Claude integration](../../server/internal/node/claudeplugin.go) | No | No | Persona Link's local Claude Code marketplace and installation. |
@@ -259,3 +260,5 @@ Every PR that introduces a file or directory under `~/.persona/` must:
    Undeclared paths are excluded by default. Review nested exclusions when adding a subtree.
 4. Version a change to the backup scope and add a collection or exclusion case to the upgrade-backup tests.
    Keep existing snapshots recoverable without applying the new file selection policy to them.
+5. Classify the purpose key in `CLASSIFICATION` in `scripts/operations/persona_backup.py`: kept by the scheduled
+   backup, or skipped with a reason ([hub-backup.md](hub-backup.md)). Its test fails until you do.

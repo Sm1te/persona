@@ -239,8 +239,8 @@ func TestMessageSendCardEditedTextFailsClosedOnInvalidOrOversizeInput(t *testing
 		nearLimit := "@Alice " + strings.Repeat("a", outboundtext.MaxMessageBytes-10)
 		if _, err := h.Service.Action(context.Background(), Action{
 			Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &yes, EditedText: nearLimit}),
-		}); err != nil {
-			t.Fatal(err)
+		}); !answerEnded(err, "approval_not_applied") { // nothing was sent: the owner's answer is 410 (#35410)
+			t.Fatalf("oversize edited answer = %v, want approval_not_applied", err)
 		}
 		select {
 		case res := <-done:
@@ -728,8 +728,8 @@ func TestMessageSendClarifyFlows(t *testing.T) {
 		}
 		select {
 		case res := <-done:
-			if res.err != nil || res.out != approvalops.ClarifyingText {
-				t.Fatalf("clarified tool return = %q, %v; want ClarifyingText", res.out, res.err)
+			if res.err != nil || !strings.HasPrefix(res.out, approvalops.ClarifyingText+" ") || !strings.Contains(res.out, card.ID) {
+				t.Fatalf("clarified tool return = %q, %v; want ClarifyingText with %s", res.out, res.err, card.ID)
 			}
 		case <-time.After(3 * time.Second):
 			t.Fatal("message_send did not release turn on clarify")
@@ -865,11 +865,11 @@ func TestMessageSendClarifyFlows(t *testing.T) {
 		if !ok || !card.CanClarify {
 			t.Fatalf("missing clarifiable card: %+v", card)
 		}
-		// Let approvalInitialWait elapse so detachPreparedGen releases the turn.
+		// Let approvalInitialWait elapse so clarifyFlow.DetachPreparedGen releases the turn.
 		select {
 		case res := <-done:
-			if res.err != nil || res.out != approvalops.WaitingText {
-				t.Fatalf("detached tool return = %q, %v; want WaitingText", res.out, res.err)
+			if res.err != nil || !strings.HasPrefix(res.out, approvalops.WaitingText+" ") || !strings.Contains(res.out, card.ID) {
+				t.Fatalf("detached tool return = %q, %v; want WaitingText with %s", res.out, res.err, card.ID)
 			}
 		case <-time.After(3 * time.Second):
 			t.Fatal("message_send did not detach on approvalInitialWait")
@@ -1010,8 +1010,8 @@ func TestMessageSendEditedExecutionErrorPreservesEditedText(t *testing.T) {
 		}
 		select {
 		case res := <-done:
-			if res.err != nil || res.out != approvalops.WaitingText {
-				t.Fatalf("detached tool return = %q, %v; want WaitingText", res.out, res.err)
+			if res.err != nil || !strings.HasPrefix(res.out, approvalops.WaitingText+" ") || !strings.Contains(res.out, card.ID) {
+				t.Fatalf("detached tool return = %q, %v; want WaitingText with %s", res.out, res.err, card.ID)
 			}
 		case <-time.After(3 * time.Second):
 			t.Fatal("message_send did not detach on approvalInitialWait")

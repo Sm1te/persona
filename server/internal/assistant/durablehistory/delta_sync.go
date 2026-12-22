@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/histguard"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/conversationlog/logread"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -161,7 +162,7 @@ func (c *Component) runHistoryDelta(ctx context.Context, st PageStore, machine, 
 	kept, capThrough, fullyCommitted := committedPersistPrefix(items, commit, through)
 	commitPending := commit != nil && !fullyCommitted
 	fromSeq, toSeq := tail, capThrough
-	if commit != nil && (len(kept) == 0 || capThrough <= tail) {
+	if commit != nil && !fullyCommitted && (len(kept) == 0 || capThrough <= tail) {
 		// Nothing newly committed in this catch-up: do not write, and leave the conversation pending.
 		return deltaResult{kind: deltaPersisted, end: tail, commitPending: true}
 	}
@@ -231,8 +232,20 @@ func (c *Component) persistHistoryDelta(ctx context.Context, st PageStore, machi
 		c.host.Logf("assistant: read durable history after delta: %v", err)
 		return nil, deltaFallback, false, err
 	}
-	if updated == nil || updated.History != h.History || updated.TailSeq == nil || updated.Revision != revision {
+	if updated == nil || updated.History != h.History || updated.Revision != revision {
 		return nil, deltaFallback, false, nil
+	}
+	// A delta that claims the full tail must still observe a non-nil tail_seq. A partial (non-tail) delta at a
+	// higher revision is reconciled by the store: the revision advance clears the old tail proof, so TailSeq is
+	// nil even though the write landed. Accept that only when the committed span this delta added is continuously
+	// covered; otherwise the delta did not establish a trustworthy prefix and the caller falls back.
+	if updated.TailSeq == nil {
+		if tail {
+			return nil, deltaFallback, false, nil
+		}
+		if page.FromSeq == nil || page.ToSeq == nil || !logread.Covers(updated.Coverage, *page.FromSeq, *page.ToSeq) {
+			return nil, deltaFallback, false, nil
+		}
 	}
 	summaryPending := false
 	if err := c.refreshDeltaSummary(persistCtx, st, machine, sid, page); err != nil {

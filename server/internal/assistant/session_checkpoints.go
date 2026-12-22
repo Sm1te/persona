@@ -10,8 +10,16 @@ import (
 
 // The checkpoint list and worktree fork routes live in internal/assistant/checkpointfork (Labs:
 // workspace_checkpoint_rewind); *Service supplies its thin Host.
-func (s *Service) sessionCheckpointRoutes()                  { checkpointfork.Routes(s.handle, s) }
-func (s *Service) checkpointFork() *checkpointfork.Component { return checkpointfork.Shared(s) }
+type checkpointForkHost struct{ *Service }
+
+func (h checkpointForkHost) CheckStopLossStart(ctx context.Context, todoID, machine, launcher, model string) error {
+	return checkStopLossStart(h.Service, ctx, todoID, machine, launcher, model)
+}
+
+func (s *Service) sessionCheckpointRoutes() { checkpointfork.Routes(s.handle, checkpointForkHost{s}) }
+func (s *Service) checkpointFork() *checkpointfork.Component {
+	return checkpointfork.Shared(checkpointForkHost{s})
+}
 func (s *Service) LabsOn(ctx context.Context) (rewind, roles bool) {
 	v, _ := s.settingsLastGood(ctx)
 	return v.workspaceCheckpointRewindOn(), v.collaborationRolesOn()
@@ -28,7 +36,7 @@ func (s *Service) LinkTodoAgent(ctx context.Context, todoID, machine, session, t
 	return s.linkTodoAgent(ctx, todoID, machine, session, title, cwd, agent)
 }
 func (s *Service) CanonicalMachine(machine string) string { return s.canonical(machine) }
-func (s *Service) ForkToolAllowed(ctx context.Context, machine, session string) bool {
+func (s *Service) Forks(ctx context.Context, machine, session string) (bool, bool) {
 	role, ok := s.toolVisibilityRole(ctx, machine, session)
-	return ok && (role == assistantwire.ToolRoleMain || role == assistantwire.ToolRoleLeader)
+	return ok && (role == assistantwire.ToolRoleMain || role == assistantwire.ToolRoleLeader), s.visitor(ctx, machine, session) == ""
 }

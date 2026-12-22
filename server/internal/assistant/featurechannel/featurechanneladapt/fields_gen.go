@@ -11,14 +11,12 @@ func managerFields() []managerField {
 	return []managerField{
 		{name: "sidebar_keep_place", feature: featurechannel.FeatureSidebarKeepPlace()},
 		{name: "verify_drawer", feature: featurechannel.FeatureVerifyDrawer()},
-		{name: "todo_detail_layout", feature: featurechannel.FeatureTodoDetailLayout()},
 		{name: "review_report", feature: featurechannel.FeatureReviewReport()},
 		{name: "code_projects", feature: featurechannel.FeatureCodeProjects()},
 		{name: "focused_directions", feature: featurechannel.FeatureFocusedDirections()},
 		{name: "task_detail_tabs", feature: featurechannel.FeatureTaskDetailTabs()},
 		{name: "rpg_role_icons", feature: featurechannel.FeatureRPGRoleIcons()},
 		{name: "main_context_menu", feature: featurechannel.FeatureMainContextMenu()},
-		{name: "hide_leader_view_bar", feature: featurechannel.FeatureHideLeaderViewBar()},
 		{name: "health_main_chat", feature: featurechannel.FeatureHealthMainChat()},
 		{name: "timeline_highlights", feature: featurechannel.FeatureTimelineHighlights()},
 		{name: "agents_highlights", feature: featurechannel.FeatureAgentsHighlights()},
@@ -34,11 +32,20 @@ func managerFields() []managerField {
 	}
 }
 
+// labsWindows is every feature with a Labs discovery window, with its accountable owner, the UTC calendar day the
+// Labs showcase ends (YYYY-MM-DD) and the named advanced settings target it settles into. The display projection
+// rule itself lives in featurechannel.ProjectPlacement; this is the registry metadata.
+func labsWindows() []labsWindow {
+	return []labsWindow{
+		{feature: featurechannel.FeatureSidebarKeepPlace(), owner: "web", until: "2026-12-31", target: "appearance.sidebar-keep-place"},
+		{feature: featurechannel.FeatureAgentsHighlights(), owner: "agents", until: "2026-12-31", target: "agents.highlights"},
+	}
+}
+
 // deviceFeatures is every feature spec/features.yaml scopes to a device: the manager decides it only up to the
 // channel, and each device applies its own choice.
 func deviceFeatures() []featurechannel.Feature {
 	return []featurechannel.Feature{
-		featurechannel.FeatureTerminalWebGL(),
 		featurechannel.FeatureTerminalLocalOutput(),
 		featurechannel.FeatureGraphNarrow(),
 		featurechannel.FeatureKBTopicTree(),
@@ -59,5 +66,15 @@ func moduleNeeds() []moduleNeed {
 		{feature: featurechannel.FeatureHealthMainChat(), module: featurechannel.ModuleHealth()},
 		{feature: featurechannel.FeatureHealthStrengthAtlas(), module: featurechannel.ModuleHealth()},
 		{feature: featurechannel.FeatureHealthDashboard(), module: featurechannel.ModuleHealth()},
+	}
+}
+
+// modelCallers is every feature spec/features.yaml says makes model calls when it is on (cost: model): Channels
+// marks them so Labs can say so before a channel turns them on.
+func modelCallers() []featurechannel.Feature {
+	return []featurechannel.Feature{
+		featurechannel.FeatureTimelineHighlights(),
+		featurechannel.FeatureCollaborationRoles(),
+		featurechannel.FeatureMemoryDreaming(),
 	}
 }

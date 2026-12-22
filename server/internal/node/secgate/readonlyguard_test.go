@@ -23,7 +23,7 @@ func TestShouldDenyMatrix(t *testing.T) {
 		check("Bash", cmd, false)
 	}
 	for _, cmd := range []string{
-		"ls > out", "cat < input", "ls 2>out", "touch out", "sed -i s/a/b/ input", "ls | tee out",
+		"cat < .env", "cat < ~/.ssh/id_ed25519", "ls > out", "ls 2>out", "touch out", "sed -i s/a/b/ input", "ls | tee out",
 		`python -c 'open("out","w").write("x")'`, "git checkout main", "git --version && touch out", "git --help checkout",
 		"git diff --output=out", "python help run", "find . -delete", "find . -exec touch out ';'", "find . -fprint out",
 		"find . -ok touch out ';'", "find . -fls out", "find -L .", "rg --pre tool pattern .", "grep x $(touch out)",
@@ -187,6 +187,27 @@ func TestLoopPaths(t *testing.T) {
 	cwd := t.TempDir()
 	if !LoopPaths("Bash", json.RawMessage(`{"command":"for f in a b; do cat $f; done"}`), cwd) || LoopPaths("Bash", json.RawMessage(`{"command":"for f in a; do cat $f > out; done"}`), cwd) {
 		t.Fatal("unexpected loop path proof")
+	}
+}
+
+func TestReadPaths(t *testing.T) {
+	cwd := t.TempDir()
+	if err := os.Symlink(t.TempDir(), filepath.Join(cwd, "elsewhere")); err != nil {
+		t.Fatal(err)
+	}
+	loopRaw := json.RawMessage(`{"command":"for f in a b; do cat $f; done"}`)
+	if loop, read := ReadPaths("Bash", loopRaw, cwd, cwd); !loop || !read {
+		t.Fatalf("loop=%v read=%v for a workspace loop", loop, read)
+	}
+	if loop, read := ReadPaths("Bash", json.RawMessage(`{"command":"ls"}`), cwd, cwd); loop || !read {
+		t.Fatalf("loop=%v read=%v for ls", loop, read)
+	}
+	for _, c := range []struct {
+		tool, input, cardCwd string
+	}{{"Bash", `{"command":"ls elsewhere"}`, cwd}, {"Bash", `{"command":"ls"}`, filepath.Dir(cwd)}, {"Read", `{"file_path":"a"}`, cwd}} {
+		if loop, read := ReadPaths(c.tool, json.RawMessage(c.input), cwd, c.cardCwd); loop || read {
+			t.Errorf("proved %s %s from %s", c.tool, c.input, c.cardCwd)
+		}
 	}
 }
 

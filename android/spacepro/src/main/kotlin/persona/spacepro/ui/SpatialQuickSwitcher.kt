@@ -113,7 +113,7 @@ object SpatialQuickSwitcherModel {
         workbenchTitle: (HubWebDestination) -> String = { it.name },
     ): List<QuickSwitchEntry> {
         val entries = mutableListOf<QuickSwitchEntry>()
-        val machinesById = state.machines.associateBy(Machine::id)
+        val machinesById = state.machineById
         val actionable = state.actionableCountBySession
 
         val restorable = SpatialWorkspacePrefs.resolveAvailable(savedWorkspace, state)
@@ -140,9 +140,9 @@ object SpatialQuickSwitcherModel {
                 subtitle = subtitle,
                 target = QuickSwitchTarget.AgentSession(session, machineName),
                 badgeCount = actionable[session.key] ?: 0,
-                priority = when (session.foldedState) {
-                    AgentState.NeedsYou -> 1
-                    AgentState.Working -> 2
+                priority = when {
+                    state.isSessionNeedsYou(session) -> 1
+                    session.foldedState == AgentState.Working -> 2
                     else -> 4
                 },
             )
@@ -164,7 +164,7 @@ object SpatialQuickSwitcherModel {
             val count = when (dest) {
                 HubWebDestination.Inbox -> state.hubParity.openInboxCount
                 HubWebDestination.Todos -> state.hubParity.openTodosCount
-                HubWebDestination.Machines -> state.machines.count { it.online }
+                HubWebDestination.Machines -> state.onlineMachineCount
                 else -> 0
             }
             entries += QuickSwitchEntry(
@@ -177,7 +177,7 @@ object SpatialQuickSwitcherModel {
             )
         }
 
-        state.machines.filter { it.online }.forEach { machine ->
+        state.onlineMachines.forEach { machine ->
             entries += QuickSwitchEntry(
                 id = "screen:${machine.id}",
                 title = machine.displayName,
@@ -328,13 +328,14 @@ fun SpatialQuickSwitcherOverlay(
     val palette = LocalSpatialPalette.current
     val confirmHaptic = rememberSpatialConfirmHaptic()
     val playSound = rememberSpatialAudioFeedback()
-    var query by remember { mutableStateOf("") }
-    var highlightedIndex by remember { mutableIntStateOf(0) }
-    var remoteHits by remember { mutableStateOf<List<AssistantSearchResult>>(emptyList()) }
-    var remoteHitsQuery by remember { mutableStateOf("") }
+    val switcherHubGen = state.machineTelemetry.hubGeneration
+    var query by remember(switcherHubGen) { mutableStateOf("") }
+    var highlightedIndex by remember(switcherHubGen) { mutableIntStateOf(0) }
+    var remoteHits by remember(switcherHubGen) { mutableStateOf<List<AssistantSearchResult>>(emptyList()) }
+    var remoteHitsQuery by remember(switcherHubGen) { mutableStateOf("") }
     val queryFocusRequester = remember { FocusRequester() }
 
-    LaunchedEffect(query, onSearchChats) {
+    LaunchedEffect(switcherHubGen, query, onSearchChats) {
         val searchFn = onSearchChats
         val trimmed = query.trim()
         remoteHits = emptyList()
@@ -627,7 +628,7 @@ private fun QuickSwitchRow(
             .clip(RoundedCornerShape(SpatialTokens.ControlRadius))
             .background(if (selected) palette.selectedSurface else palette.readingInset)
             .spatialControlFocus()
-            .spatialHoverEffect()
+            .then(if (palette.isDark) Modifier else Modifier.spatialHoverEffect())
             .clickable(role = Role.Button, onClick = onClick)
             .clearAndSetSemantics { quickSwitchResult(entry, kind, selected) }
             .padding(horizontal = 16.dp, vertical = 12.dp),

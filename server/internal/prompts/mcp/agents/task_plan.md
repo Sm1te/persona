@@ -1,4 +1,4 @@
-Main/lead, readonly, user_requested, preapproved start now. Others/owner steps need 开始. Queued≠started. Edits: readonly=false. Honor org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. See persona-work references/task-plan.md.{{if .CollaborationRoles}} Use a worker role in `tier` or omit for default. Persona tries its ordered fallbacks on the chosen computer. Set `model`, `effort` or `speed` only on explicit request. For a review or verify stage that needs independent checks, set stages[].parallel_roles to 2-4 unique @roles; every seat checks the same commit read-only, and one merged rework returns to the writer.{{end}}
+Main/lead, readonly, user_requested, preapproved start now. Others/owner steps need 开始. Queued≠started. Edits: readonly=false. Honor org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. See persona-work task-plan.md.{{if .CollaborationRoles}} Use a worker role in `tier` or omit for default. Persona tries its ordered fallbacks on the chosen computer. Set `model`, `effort` or `speed` only on explicit request. For a review or verify stage that needs independent checks, set stages[].parallel_roles to 2-4 unique @roles; every seat checks the same commit read-only, and one merged rework returns to the writer.{{end}}
 
 wait_seconds only observes one immediate task dispatch inline ≤50s: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. 0/omit: normal receipt. Never answers questions, accepts tasks, resends/cancels. task_review still supervises. Older nodes time out, no wrong reply.{{template "shared/mcp_language" .}}
 
@@ -14,12 +14,10 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
       "minimum": 0
     },
     "supervisor": {
-      "type": "string",
-      "description": "leader; omit=self"
+      "type": "string"
     },
     "preview_parents": {
-      "type": "boolean",
-      "description": "candidates+evidence"
+      "type": "boolean"
     },
     "tasks": {
       "type": "array",
@@ -36,6 +34,11 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
           "why"
         ],
         "properties": {
+          "task_type": {
+            "type": "string",
+            "enum": ["architecture", "complex_plan", "plan", "research", "development", "frontend", "review", "visual", "diagnose", "unknown"],
+            "description": "Kind."
+          },
           "read_scopes": {{template "shared/read_scopes_schema" .}},
           "title": {
             "type": "string",
@@ -60,8 +63,7 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
           },
           "machine_policy": {
             "type": "string",
-            "enum": ["fixed", "flexible"],
-            "description": "default fixed; flexible=overflow"
+            "enum": ["fixed", "flexible"]
           },
           "placement_constraints": {
             "type": "object",
@@ -71,7 +73,11 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
               "capabilities": {"type": "array", "maxItems": 16, "items": {"type": "string"}},
               "require_hub": {"type": "boolean"},
               "workload": {"type": "string", "enum": ["light", "standard", "heavy"]},
-              "candidate_machines": {"type": "array", "maxItems": 32, "items": {"type": "string"}}
+              "candidate_machines": {"type": "array", "maxItems": 32, "items": {"type": "string"}},
+              "required_clis": {"type": "array", "maxItems": 16, "items": {"type": "string"}},
+              "required_repo_origin": {"type": "string"},
+              "required_egress_class": {"type": "string"},
+              "required_skill_fingerprint": {"type": "string"}
             }
           },
           "cwd": {
@@ -115,36 +121,30 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
           },
           "role": {
             "type": "string",
-            "enum": ["worker", "leader"],
-            "description": "leader starts/reviews workers"
+            "enum": ["worker", "leader"]
           },
 {{if .CollaborationRoles}}
           "role_pipeline": {"type": "object", "description": "Handoff on one deliverable. Use listed @roles. enabled:true, stages[{role,kind,prompt,parallel_roles?}] (parallel_roles: 2-4 unique read-only @roles for review/verify)"},
 {{end}}
           "ultracode": {
-            "type": "boolean",
-            "description": "large tasks; not in prompt"
+            "type": "boolean"
           },
           "agy_mode": {
             "type": "string",
             "enum": ["boost", "goal", "teamwork"]
           },
-          "multi_issue_report": {"type":"boolean","description":"needs findings"},
+          "multi_issue_report": {"type": "boolean"},
           "readonly": {
             "type": "boolean"
           },
-          "work_mode": {
-            "type": "string",
-            "enum": ["execute", "research", "coordinate"],
-            "description": "How the task is carried out. You MUST set \"research\" for every writable acceptance, review, investigation or research ticket testing or referencing another PR (must not report delivery_pr); \"coordinate\" for coordination. Omitted defaults to \"execute\" (only for implementation tickets producing this task's own delivery PR). The server does not infer the role from the prompt, so undeclared tickets keep execute and may be asked for delivery_pr."
-          },
+          "work_mode": {"type": "string", "enum": ["execute", "research", "coordinate"], "description": "Research only."},
           "completion_mode": {
             "type": "string",
             "enum": ["inherit", "draft", "ready", "landed", "verified"]
           },
           "user_requested": {
             "type": "boolean",
-            "description": "if user's last message asked"
+            "description": "user's last msg asked"
           },
           "owner_step": {"type": "string", "enum": ["money", "outward", "irreversible"]},
           "why": {
@@ -157,7 +157,7 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
             "items": {
               "type": "string"
             },
-            "description": "{{if eq .Lang "ja"}}検証可能な完了条件（日本語）。{{else}}Checkable ({{if eq .Lang "en"}}English{{else}}Chinese{{end}});{{end}} only guided writes require"
+            "description": "{{if eq .Lang "ja"}}検証可能な完了条件（日本語）。{{else}}Checkable ({{if eq .Lang "en"}}English{{else}}Chinese{{end}});{{end}} only guided writes need"
           },
           "goal": {
             "type": "string",
@@ -172,13 +172,9 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
             "description": "{{if eq .Lang "en"}}Forbidden (English){{else if eq .Lang "ja"}}禁止事項・対象外（日本語）。{{else}}Forbidden (Chinese){{end}}"
           },
           "due": {"type": "string", "description": "RFC3339/2h/3d"},
-          "continues": {
-            "type": "string",
-            "description": "prior todo+continues_why"
-          },
+          "continues": {"type": "string", "description": "Prior todo"},
           "scope_revision": {
-            "type": "string",
-            "description": "scope rev"
+            "type": "string"
           },
           "continues_why": {
             "type": "string"
@@ -204,10 +200,7 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
             },
             "description": "per open todo: why"
           },
-          "started_why": {
-            "type": "string",
-            "description": "why unrequested"
-          },
+          "started_why": {"type": "string", "description": "why unrequested"},
           "attachments": {
             "type": "array",
             "maxItems": 8,
@@ -221,23 +214,13 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
           },
           "project": {
             "type": "string",
-            "description": "existing kb project"
+            "description": "existing kb"
           },
-          "audience": {
-            "type": "string",
-            "description": "autonomous: caller; human: owner",
-            "enum": [
-              "human",
-              "autonomous"
-            ]
-          },
+          "audience": {"type": "string", "enum": ["human", "autonomous"], "description": "Caller/owner."},
           "direction_id": {
             "type": "string"
           },
-          "part_of": {
-            "type": "string",
-            "description": "matter root; own acceptance"
-          },
+          "part_of": {"type": "string", "description": "Matter root"},
           "after": {
             "type": "array",
             "items": {
@@ -245,23 +228,16 @@ wait_seconds only observes one immediate task dispatch inline ≤50s: completed(
             },
             "description": "start prereqs only"
           },
-          "todo_id": {
-            "type": "string",
-            "description": "own todo, no live Agent"
-          },
+          "todo_id": {"type": "string", "description": "Own todo"},
           "inbox_item": {
             "type": "string",
-            "description": "Inbox id/none"
+            "description": "id/none"
           },
           "tier": {
             "type": "string",
             "description": "{{if .CollaborationRoles}}Worker collaboration role handle. Omit to use the default role.{{else}}preset; launcher/model/effort/speed win{{end}}"
           },
-          "speed": {
-            "type": "string",
-            "enum": ["standard", "fast", "ultrafast"],
-            "description": "standard/fast/ultrafast speed"
-          },
+          "speed": {"type": "string", "enum": ["standard", "fast", "ultrafast"]},
           "effort": {
             "type": "string"
           }

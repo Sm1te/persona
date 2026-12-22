@@ -129,8 +129,7 @@ func (s *Service) postToInbox(ctx context.Context, machine, session string, a in
 	// A delayed tool call or scheduled completion must not copy a deleted
 	// transcript into a new or existing Inbox row. Keep the check and save
 	// together with respect to deletion, while preserving already saved rows.
-	s.conversationWrites.RLock()
-	defer s.conversationWrites.RUnlock()
+	defer s.conversationGuard.HoldRead()()
 	if err := s.conversationAvailable(ctx, machine, session); err != nil {
 		return inboxPosted{}, err
 	}
@@ -216,7 +215,8 @@ func (s *Service) postToInbox(ctx context.Context, machine, session string, a in
 				return
 			}
 			b.publishItem(it.ID, it)
-		} else if b.items[it.ID] == live && reflect.DeepEqual(*live, before) {
+		} else if b.items[it.ID] == live && live.timing == before.timing && reflect.DeepEqual(*live, before) {
+			// The identity check above keeps reflection out of distinct live timers.
 			*live = *it // publish the exact committed snapshot when no concurrent edit needs rebasing
 		} else if b.items[it.ID] == live {
 			// Rebase the committed post on the live item: notes added while IO
@@ -257,6 +257,7 @@ func (s *Service) postToInbox(ctx context.Context, machine, session string, a in
 // while the post's IO was pending (latest differs from before) stays the live row's; otherwise live keeps what the
 // post's apply gave it. A new unexported field of InboxItem belongs here (TestInboxPostRebaseCoversUnexportedFields).
 func rebaseInboxBookkeeping(live, before, latest *InboxItem) {
+	live.timing = latest.timing // Posting never starts a draft. The next version check retires a stale observation.
 	if !reflect.DeepEqual(latest.externalMoves, before.externalMoves) {
 		live.externalMoves = latest.externalMoves
 	}

@@ -24,6 +24,7 @@ import { ConfigurationManager } from "./ConfigurationManager";
 import { AgentAutoNaming, supportsAgentAutoNaming, type AgentAutoNamingState } from "./AgentAutoNaming";
 import { AutoCompactSettings, type AutoCompactProfile } from "./AutoCompactSettings";
 import { AutoFreshSegmentControl } from "./AutoFreshSegmentControl";
+import { AssistantMachineControl, useAssistantMachine, useAssistantMachines } from "./AssistantMachine";
 import type { AutoFreshSegmentSettings, GitHubAuthStatus, TodosV2AttentionPrefs } from "../../lib/types";
 import { DeliveryGateAuthStatus } from "../../ui/DeliveryGateAuthStatus";
 import { aboutMeSaves } from "./about-me-saves";
@@ -97,7 +98,6 @@ interface AssistantState extends AgentAutoNamingState, AutoCompactProfile, Todos
   workspace_cleanup_retention?: string;
   /** "Fold background rounds" (#4314, docs/assistant/assistant.md "Background rounds"): on by default; unset from a hub before it (on). */
   main_background_folded?: boolean;
-  fold_routine_relay_replies?: boolean;
   /** "Show scheduled task chats" in the sidebar's Recent (#8324): off by default, one value for all of the user's
    *  devices; unset from a hub before it (no switch). All chats' ⋯ menu has the same switch (lib/recent-task-chats.ts). */
   recent_task_chats?: boolean;
@@ -298,7 +298,7 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
   const persona = usePersona();
   const defaultId = useKnownDefault();
   const hasInboxSources = useInboxSourcesShown() === true;
-  const machines = useStore((s) => s.machines);
+  const machines = useAssistantMachines(manager);
   const readOnlySession = useStore((s) => s.readOnlySession);
   const [info, setInfo] = useState<AssistantState | null>(null);
   const githubAuthStatus = useDeliveryGateAuthStatus(manager, info, scopedApi);
@@ -355,7 +355,6 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
   const [open, setOpen] = useState<MemoryEntry | null>(null);
   const [quietBusy, setQuietBusy] = useState(false);
   const [foldBusy, setFoldBusy] = useState(false);
-  const [relayBusy, setRelayBusy] = useState(false);
   const [recentBusy, setRecentBusy] = useState(false);
   const settingsHash = location.hash.slice(1);
   const [advancedOpen, setAdvancedOpen] = useState(() => ADVANCED_AUTOMATION_ANCHORS.has(location.hash.slice(1))
@@ -802,18 +801,6 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
     }
   };
 
-  const setRelayReplies = async (on: boolean) => {
-    setRelayBusy(true);
-    try {
-      const r = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: { fold_routine_relay_replies: on } });
-      if (r.manager !== manager || r.fold_routine_relay_replies !== on) throw new Error(t("settings-assistantsettings.relay_unconfirmed"));
-      setInfo((i) => i ? { ...i, fold_routine_relay_replies: on } : i);
-      void refreshAssistant().catch(() => {});
-    } catch (e) {
-      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
-    } finally { setRelayBusy(false); }
-  };
-
   const setRecentTaskChats = async (on: boolean) => {
     setRecentBusy(true);
     setInfo((i) => (i ? { ...i, recent_task_chats: on } : i));
@@ -1003,6 +990,7 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
   };
   useEffect(load, []);
 
+  const machineSave = useAssistantMachine({ manager, info, setInfo, scopedApi, setError, onSaved: load });
   const machine = machines.find((m) => m.id === info?.machine_id);
   const machineName = machine?.name || info?.machine_id || "";
   // a report routed through another node than the main chat's is not this main chat's (MainRuntimeBadge's rule)
@@ -1128,14 +1116,6 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
         <Group>
           <AutoFreshSegmentControl key={manager} manager={manager} value={info.auto_fresh_segment} disabled={readOnlySession || info.manager !== manager}
             onSaved={(setting) => setInfo((current) => current && { ...current, auto_fresh_segment: setting })} />
-        </Group>
-      )}
-
-      {typeof info?.fold_routine_relay_replies === "boolean" && (
-        <Group footer={t("settings-assistantsettings.relay_replies_footer")} anchor="relay-replies">
-          <Row label={t("settings-assistantsettings.relay_replies")}>
-            <Switch on={info.fold_routine_relay_replies} onChange={(on) => void setRelayReplies(on)} disabled={relayBusy} label={t("settings-assistantsettings.relay_replies")} />
-          </Row>
         </Group>
       )}
 
@@ -1740,8 +1720,20 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
         title={t("settings-assistantsettings.runs_on_title")}
         footer={machineName ? t("settings-assistantsettings.runs_on_footer", { machine: machineName }) : t("settings-assistantsettings.runs_on_none")}
       >
-        <Row label={t("settings-assistantsettings.machine")} anchor="runs-on-machine">
-          <span className="max-w-[220px] truncate">{machineName || t("settings-assistantsettings.machine_none")}</span>
+        <Row
+          label={t("settings-assistantsettings.machine")}
+          anchor="runs-on-machine"
+          hint={machines.length > 0 ? t("settings-assistantsettings.machine_hint") : undefined}
+          wrapHint
+          stackOnNarrow={machines.length > 0}
+        >
+          <AssistantMachineControl
+            manager={manager}
+            info={info}
+            machines={machines}
+            saving={machineSave.saving}
+            onChange={(nextId) => void machineSave.save(nextId)}
+          />
         </Row>
         {runtime.place && (
           <Row label={t("settings-assistantsettings.main_place")}>

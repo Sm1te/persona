@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -49,8 +48,8 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 		}
 		messages, limit := a.Messages == nil || *a.Messages, min(a.Limit, 200)
 		var skipPath func(rel string) bool
-		if c.host.OutwardReader(ctx) {
-			skipPath = knowledge.DocSkipPath(e, knowledge.DocSensitive)
+		if c.host.OutwardReader(ctx) || meetingtools.IsRoomScope(ctx) {
+			skipPath = kb.DocSkipPath(e, knowledge.DocSensitive)
 		}
 		if meetingtools.IsRoomScope(ctx) {
 			skipPath = meetingtools.SkipKBPath(e, skipPath)
@@ -93,7 +92,7 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 			a.Limit = 30
 		}
 		items := e.ListForTool(a.Kind, a.Tag, a.IncludeUntitled, a.BodyState, a.IncludeProvenance)
-		if a.Kind == kb.KindDoc && c.host.OutwardReader(ctx) {
+		if c.host.OutwardReader(ctx) || meetingtools.IsRoomScope(ctx) {
 			filtered := items[:0]
 			for _, it := range items {
 				if !knowledge.DocSensitive(it.Sensitive, it.Category) {
@@ -157,6 +156,7 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 		var a struct {
 			Kind        string `json:"kind"`
 			ID          string `json:"id"`
+			Path        string `json:"path"` // not in the schema: a kb_search path the model sent (#36517)
 			Section     string `json:"section"`
 			From        string `json:"from"`
 			To          string `json:"to"`
@@ -165,7 +165,16 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 			MaxBytes    int    `json:"max_bytes"`
 			Offset      int    `json:"offset"`
 		}
-		_ = json.Unmarshal(args, &a)
+		const params = "kind*, id*, section, from, to, recent_chars, limit, max_bytes, offset"
+		if err := knowledge.DecodeParams(name, args, &a); err != nil {
+			return "", fmt.Errorf("%w\nparams: %s", err, params)
+		}
+		if a.Kind, a.ID, a.Section, err = kbGetRef(a.Kind, a.ID, a.Path, a.Section); err != nil {
+			return "", fmt.Errorf("%w\nparams: %s", err, params)
+		}
+		if a.ID == "" {
+			return "", fmt.Errorf("kb_get requires id\nparams: %s", params)
+		}
 		outward := c.host.OutwardReader(ctx) || meetingtools.IsRoomScope(ctx)
 		allowEntity := meetingtools.KBEntityAllow(ctx, e, a.Kind, outward, knowledge.DocSensitive)
 		keyPeople, selfPeople := relationGetPeople(ctx, e, a.Kind, a.ID, outward, allowEntity)
@@ -200,6 +209,15 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 		if err := c.host.CheckWrite(ctx, args); err != nil {
 			return "", err
 		}
+		if inspect := WriteInspectOf(ctx); inspect != nil {
+			if text := UpdateWriteText(args); text != "" {
+				cats, err := inspect(text)
+				if err != nil {
+					return "", err
+				}
+				a.SensitiveCategories = cats
+			}
+		}
 		// A conversation that writes to other people may be steered by what they wrote, and one the root marked is not
 		// the owner's at all (requestrole.NotOwner): neither can ask for a rewrite now, and their merges wait for the rewrite
 		// cooldown (kb.UserUpdate.NotOwner).
@@ -214,6 +232,12 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 		}
 		a.RetireMemory = nil // the tombstones are written above; ApplyUser handles entity fields only
 		if retireRequested && !kbUpdateHasOtherFields(args) {
+			if len(a.SensitiveCategories) > 0 {
+				if _, err := e.ApplyUser(a.Kind, a.ID, kb.UserUpdate{SensitiveCategories: a.SensitiveCategories, NotOwner: a.NotOwner}); err != nil {
+					return retireReport, &mixedRetireFieldError{retireReport: retireReport, fieldErr: err}
+				}
+				retireReport += "\nMarked sensitive categories: " + strings.Join(a.SensitiveCategories, ", ") + "."
+			}
 			return retireReport, nil
 		}
 		ignored := kb.UserUnsupported(a.Kind, a.UserUpdate)
@@ -235,6 +259,9 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 			return "Unmerged " + a.Kind + "/" + id + ".", nil
 		}
 		out := "Saved " + a.Kind + "/" + id + "."
+		if len(a.SensitiveCategories) > 0 {
+			out += "\nMarked sensitive categories: " + strings.Join(a.SensitiveCategories, ", ") + "."
+		}
 		if retireReport != "" {
 			out = retireReport + "\n" + out
 		}
@@ -422,7 +449,7 @@ func (c *Component) recordingLines(ctx context.Context, e *kb.Engine, items []kb
 		if !ok {
 			continue
 		}
-		extra := r.StartedAt.In(loc).Format("2006-01-02 15:04") + " " + strconv.Itoa(int(r.Duration/60)) + "min " + r.Device
+		extra := r.ListTime(loc) + " " + r.Device
 		switch r.MinutesState {
 		case kb.MinutesReady:
 			extra += " minutes"

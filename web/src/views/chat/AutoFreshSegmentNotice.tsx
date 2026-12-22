@@ -5,7 +5,7 @@ import { t } from "../../i18n";
 import { ApiError } from "../../lib/api";
 import { FRESH_SESSION_EVENT, type FreshSessionChange } from "../../lib/compaction";
 import { sameManager } from "../../lib/manager-choice";
-import { conversationSwitchState, type FreshSessionBoundary } from "../../lib/conversation-switch";
+import { conversationSwitchState, sharedConversationSwitchState, type FreshSessionBoundary } from "../../lib/conversation-switch";
 import type { DisplayLine } from "../../lib/feed";
 import { listenSession } from "../../lib/store";
 import type { ChatLine } from "../../lib/turns";
@@ -89,6 +89,17 @@ function firstLineSeq(line: ChatLine): number {
   return Math.min(line.seg.user?.rawInput?.[0]?.seq ?? Infinity, stepSeq ?? Infinity, line.seg.answer?.seq ?? Infinity);
 }
 
+/** The sequence before which a boundary must be inserted for this row. A server background fold is an opaque span:
+ *  when an older hub merged rounds and `afterSeq` falls inside it, the divider goes before the whole placeholder.
+ *  Collapsing earlier sessions must not drop that row (and the new section inside it) with `next === 0`. */
+function dividerBeforeSeq(line: ChatLine): number {
+  if (line.kind === "background_fold") {
+    const through = line.item.fold?.through_seq;
+    if (typeof through === "number" && Number.isSafeInteger(through) && through >= line.item.seq) return through;
+  }
+  return firstLineSeq(line);
+}
+
 // On a partial page, wait until it reaches the boundary or starts with the first possible item after it.
 // Keep the divider at the end while the new section is empty. Insert before grouping so folds respect the boundary.
 function insertDivider(
@@ -125,7 +136,7 @@ function insertDivider(
     }
   };
   for (const row of lines) {
-    if (row.kind === "chat") insertThrough(firstLineSeq(row.line));
+    if (row.kind === "chat") insertThrough(dividerBeforeSeq(row.line));
     // Feed cards have a time but no sequence. Keep new cards visible before the first message.
     if (row.kind === "feed") insertThrough(0, Date.parse(row.item.at));
     if (!collapsed || next > 0) result.push(row);
@@ -139,8 +150,8 @@ function validBoundary({ ordinal, afterSeq, kind }: SectionBoundary) {
     (kind === "auto" || kind === "reference" || kind === "summary" || kind === "none");
 }
 
-export function watchAutoFreshSegment({ mid, sid, manager, scope, tail }: {
-  mid: string; sid: string; manager?: string; scope: string; tail?: () => number;
+export function watchAutoFreshSegment({ mid, sid, manager, scope, history, tail }: {
+  mid: string; sid: string; manager?: string; scope: string; history?: string; tail?: () => number;
 }, signal: AbortSignal, set: (section?: AutoFreshSection) => void) {
   if (signal.aborted) return;
   let request: AbortController | undefined;
@@ -155,9 +166,11 @@ export function watchAutoFreshSegment({ mid, sid, manager, scope, tail }: {
       manualBoundaryKey: manual ? sectionBoundaryId(manual) : undefined,
       pending: local?.change.phase === "starting", insertDivider, shouldShowCollapseEarlierPill });
   };
-  const read = async (requestSignal: AbortSignal, attempt: number) => {
+  // the first read shares the other readers' (sharedConversationSwitchState); one after an event or a retry reads fresh
+  const read = async (requestSignal: AbortSignal, attempt: number, shared = false) => {
     try {
-      const state = await conversationSwitchState({ session_id: sid, machine_id: mid }, requestSignal, manager);
+      const session = { session_id: sid, machine_id: mid };
+      const state = await (shared ? sharedConversationSwitchState(session, history, requestSignal, manager) : conversationSwitchState(session, requestSignal, manager));
       if (requestSignal.aborted) return;
       confirmed = state.enabled ? (state.fresh_sessions ?? []).map(({ ordinal, after_seq, kind, started_at }) =>
         ({ ordinal, afterSeq: after_seq, kind, startedAt: started_at ? Date.parse(started_at) : undefined })).filter(validBoundary) : [];
@@ -181,11 +194,11 @@ export function watchAutoFreshSegment({ mid, sid, manager, scope, tail }: {
     const delay = retryDelays[attempt];
     if (delay !== undefined) retry = setTimeout(() => void read(requestSignal, attempt + 1), delay);
   };
-  const refresh = () => {
+  const refresh = (shared = false) => {
     request?.abort();
     clearTimeout(retry);
     request = new AbortController();
-    void read(request.signal, 0);
+    void read(request.signal, 0, shared);
   };
   // Fold synchronously on the click, even before activation or an empty history bridge.
   const changeSession = (event: Event) => {
@@ -209,7 +222,7 @@ export function watchAutoFreshSegment({ mid, sid, manager, scope, tail }: {
       if (event.history && event.items.length === 0 && event.from_seq !== undefined && event.from_seq === event.to_seq &&
         event.has_more === undefined && !event.fallback) refresh();
     },
-    reconnected: refresh,
+    reconnected: () => refresh(),
   });
   signal.addEventListener("abort", () => {
     request?.abort();
@@ -217,7 +230,7 @@ export function watchAutoFreshSegment({ mid, sid, manager, scope, tail }: {
     window.removeEventListener(FRESH_SESSION_EVENT, changeSession);
     unlisten();
   }, { once: true });
-  refresh();
+  refresh(true);
 }
 
 export interface EarlierCollapsePillCheck {
@@ -301,10 +314,12 @@ export function shouldShowCollapseEarlierPill({
   return false;
 }
 
-function CollapseEarlierPill({ onCollapse, topClass }: { onCollapse: () => void; topClass: string }) {
+function CollapseEarlierPill({ onCollapse, topClass, stacked = false }: { onCollapse: () => void; topClass: string; stacked?: boolean }) {
   return (
     <div
-      className={`pointer-events-none absolute inset-x-3 z-10 flex justify-center ${topClass}`}
+      className={stacked
+        ? "pointer-events-none flex max-w-full justify-center"
+        : `pointer-events-none absolute inset-x-3 z-10 flex justify-center ${topClass}`}
       style={{ animation: "fade-up 150ms ease-out both" }}
     >
       <button
@@ -333,6 +348,7 @@ export function AutoFreshSegmentNotice({
   onCollapse,
   showFloatingCollapse = false,
   floatingCollapseTop = "top-3",
+  stackedOverlay = false,
   overlayHost,
 }: {
   mid: string; sid: string; manager?: string; scope: string; history?: string; tailSeq: number;
@@ -342,13 +358,14 @@ export function AutoFreshSegmentNotice({
   onCollapse?: () => void;
   showFloatingCollapse?: boolean;
   floatingCollapseTop?: string;
+  stackedOverlay?: boolean;
   overlayHost?: HTMLElement | null;
 }) {
   const tail = useRef(tailSeq);
   tail.current = tailSeq;
   useEffect(() => {
     const controller = new AbortController();
-    watchAutoFreshSegment({ mid, sid, manager, scope, tail: () => tail.current }, controller.signal, onSection);
+    watchAutoFreshSegment({ mid, sid, manager, scope, history, tail: () => tail.current }, controller.signal, onSection);
     return () => controller.abort();
   }, [mid, sid, manager, scope, history, onSection]);
   if (expanded === undefined) return null;
@@ -370,7 +387,7 @@ export function AutoFreshSegmentNotice({
         )}
       </button>
       {expanded && showFloatingCollapse && overlayHost && onCollapse
-        ? createPortal(<CollapseEarlierPill onCollapse={onCollapse} topClass={floatingCollapseTop} />, overlayHost)
+        ? createPortal(<CollapseEarlierPill onCollapse={onCollapse} topClass={floatingCollapseTop} stacked={stackedOverlay} />, overlayHost)
         : null}
     </>
   );

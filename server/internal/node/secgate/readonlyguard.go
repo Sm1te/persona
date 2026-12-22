@@ -93,6 +93,25 @@ func EvaluateWithServer(toolName, mcpServerName string, toolInput json.RawMessag
 	return readonlycmd.Verdict{Code: "deny_tool_not_readonly", Subject: cmp.Or(toolName, "unknown")}
 }
 
+// EvaluateWithOSSandbox evaluates a tool call on a read-only dispatch that is already protected
+// by an OS-level read-only filesystem sandbox (Landlock / Seatbelt / Agy readonly_sandbox).
+// Explicit write built-ins stay denied, and Bash enforces credential path isolation and raw
+// personad JSON-RPC bypass refusal without stacking the static command allowlist on top.
+func EvaluateWithOSSandbox(toolName, mcpServerName string, toolInput json.RawMessage, cwd string, stateDirs ...string) readonlycmd.Verdict {
+	switch toolName {
+	case "Bash":
+		return readonlycmd.EvaluateOSSandboxBash(toolInput, cwd, stateDirs...)
+	case "PowerShell", "Write", "Edit", "MultiEdit", "NotebookEdit", "ExitPlanMode":
+		return readonlycmd.Verdict{Code: "write_denied", Subject: toolName}
+	case "EnterPlanMode":
+		return readonlycmd.Verdict{Code: "deny_plan_mode", Subject: toolName}
+	}
+	if AllowsWithoutState(toolName, mcpServerName) {
+		return readonlycmd.Verdict{Allowed: true}
+	}
+	return readonlycmd.Verdict{Code: "deny_tool_not_readonly", Subject: cmp.Or(toolName, "unknown")}
+}
+
 // ResolveDispatchReadonly decides whether a PreToolUse hook must be enforced as a read-only
 // dispatch. Requests carrying the read-only marker always enforce (even if hub state has not
 // loaded); ordinary sessions without the marker check loaded state and never fail closed on state
@@ -357,7 +376,7 @@ func EngineSwitchMode(to, mode string, readonly bool) string {
 	case proto.ModePlan:
 		return mode
 	case proto.ModeBypass:
-		if to == "codex" {
+		if to == "codex" || to == "claude" {
 			return mode
 		}
 	}
@@ -403,6 +422,15 @@ func WorkspaceWrite(mode, tool string, raw json.RawMessage, cwd string) bool {
 		return readonlycmd.WorkspaceTool(tool, raw, cwd)
 	}
 	return false
+}
+
+// ReadPaths proves a Bash inspection where it runs, for a card asked from
+// cardCwd: loop covers fixed loop operands, read every path the command names.
+func ReadPaths(tool string, raw json.RawMessage, cwd, cardCwd string) (loop, read bool) {
+	if tool != "Bash" || cardCwd != cwd {
+		return false, false
+	}
+	return LoopPaths(tool, raw, cwd), readonlycmd.WorkspaceRead(raw, cwd)
 }
 
 // LoopPaths proves loop operands at the execution site. Other shell commands
