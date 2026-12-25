@@ -22,6 +22,36 @@ nonisolated enum RecordingAllowance: Hashable, Sendable {
     var offersWrites: Bool { self == .on }
 }
 
+/// Whether what the phone already holds from all-day recording (transcription on the phone, then the text and audio
+/// upload) may go on. This is not a grant to record: capture, the switch and every edit keep `RecordingAllowance`.
+///
+/// A background launch (the catch-up, or WatchConnectivity waking the app for a chunk) runs before any hello, so a
+/// live grant never exists there. What the phone holds goes on with the grant this hub gave in its last hello, and
+/// the hub's HTTP answer then decides: a hub that has turned the module off refuses the request (`403`, or `404` for
+/// a route it no longer serves), and the uploads pause on that answer. A hello that explicitly leaves the module out
+/// is remembered, so it stops this too.
+nonisolated enum RecordingBacklog: Hashable, Sendable {
+    /// This connection's hello grants the module.
+    case live
+    /// No live hello yet, and the last hello of this hub granted the module.
+    case remembered
+    /// Neither: nothing heard from this hub, an older hub, or a hub that left the module out.
+    case off
+
+    init(hub: HubModules) {
+        if hub.allows(RecordingModule.descriptor) {
+            self = .live
+        } else if let feature = RecordingModule.descriptor.feature, hub.published?.contains(feature) == true {
+            self = .remembered
+        } else {
+            self = .off
+        }
+    }
+
+    /// The phone's held recordings may be transcribed and uploaded.
+    var offersCatchUp: Bool { self != .off }
+}
+
 /// The recording feature as the hub's module flags see it. Recording is not a packaged module on Apple yet (its code is
 /// in `apple/Persona/Recording`), so it is not in `Modules.builtIn`; it has the module's id, and so its flag.
 enum RecordingModule {
@@ -37,6 +67,10 @@ enum RecordingModule {
     /// are: a view that reads it draws again when a hello changes the hub's answer (at most once per hello; a set lookup,
     /// cheap in `body`: docs/apple/performance.md P4, P5).
     @MainActor static var allowance: RecordingAllowance { RecordingAllowance(hub: ModuleState.shared.registry.hub) }
+
+    /// Whether what the phone already holds may be transcribed and uploaded (`RecordingBacklog`), from the same
+    /// registry: the live grant, or before this launch's hello the one this hub last gave.
+    @MainActor static var backlog: RecordingBacklog { RecordingBacklog(hub: ModuleState.shared.registry.hub) }
 }
 
 extension RecordingAllowance {
@@ -45,6 +79,19 @@ extension RecordingAllowance {
 }
 
 extension RecordingModule {
+    /// What the iPhone should push to the Apple Watch for the hub it follows (#41329).
+    ///
+    /// - Live grant (`RecordingAllowance.on`): push `.allowed`.
+    /// - Awaiting a live hello (`awaitingHello == true`) or holding a remembered grant before a live hello
+    ///   (`RecordingBacklog.remembered`): return `nil` so transient disconnects, cold launches, hub cutovers, and
+    ///   pre-hello WatchConnectivity activation never overwrite the watch's allowance with `"off"`.
+    /// - Authoritative live hello without `module.recording`: push `.off`.
+    nonisolated static func watchAllowance(hub: HubModules, awaitingHello: Bool) -> PhoneRecordingAllowance? {
+        if RecordingAllowance(hub: hub) == .on { return .allowed }
+        if awaitingHello || RecordingBacklog(hub: hub) == .remembered { return nil }
+        return .off
+    }
+
     /// Everything outside the app's pages that draws from the allowance hears the hub's answer (#15214): the Apple
     /// Watch (`tellWatch`), and on the iPhone the Home Screen and Lock Screen widgets (a snapshot write, which reloads
     /// the Record widget when its part changed) and the Control Center control. The recording's Live Activity follows
@@ -53,7 +100,7 @@ extension RecordingModule {
     /// reloaded at the first call of a run and whenever the answer differs from the one last told.
     @MainActor static func tellSurfaces(awaitingHello: Bool = false) {
         #if canImport(WatchConnectivity)
-        tellWatch()
+        tellWatch(awaitingHello: awaitingHello)
         #endif
         #if os(iOS)
         let now = allowance
@@ -63,6 +110,10 @@ extension RecordingModule {
             let capture = RecordingCapture.shared
             if capture.state != .idle { capture.stop(reason: .user) }
         }
+        // Held audio stops only when no grant is left at all, checked on every call: before this launch's hello it goes
+        // on with the grant remembered for this hub and the hub's HTTP answer decides (`RecordingBacklog`), and a hello
+        // that leaves the module out stops it even when the allowance was already off before that hello.
+        if !backlog.offersCatchUp { RecordingDayAudioSync.shared.suspendUploads() }
         guard now != toldSurfaces else { return }
         toldSurfaces = now
         QuickAction.publish()
@@ -71,8 +122,6 @@ extension RecordingModule {
             RecordingTranscription.shared.resumePending()
             RecordingDayTranscriber.shared.foreground()
             RecordingSync.shared.kick(reconcile: true)
-        } else {
-            RecordingDayAudioSync.shared.suspendUploads()
         }
         Task {
             // After the snapshot is on disk: the control reads it.
@@ -92,10 +141,12 @@ extension RecordingModule {
 
 #if canImport(WatchConnectivity)
 extension RecordingModule {
-    /// Tells the Apple Watch what the hub the app follows says now (#15214): after each hello of that hub, when
-    /// another hub is picked, and once the watch session is up. Until hello it is off. Skipped by `WatchSync` when the watch already has the same word.
-    @MainActor static func tellWatch() {
-        WatchSync.shared.pushRecording(allowance.forWatch)
+    /// Tells the Apple Watch what the hub the app follows says now (#15214): after each live hello of that hub, when
+    /// another hub with a live hello is picked, and once the watch session is up after a live hello. Never pushes
+    /// `"off"` while awaiting a live hello (#41329). Skipped by `WatchSync` when the watch already has the same word.
+    @MainActor static func tellWatch(awaitingHello: Bool = false) {
+        guard let next = watchAllowance(hub: ModuleState.shared.registry.hub, awaitingHello: awaitingHello) else { return }
+        WatchSync.shared.pushRecording(next)
         #if os(iOS)
         MinutesRelay.shared.recordingChanged()
         #endif

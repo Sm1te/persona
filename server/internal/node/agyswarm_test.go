@@ -14,7 +14,10 @@ import (
 
 // A Swarm's working workers are its coordinator's background work (#34430) until they wait or their agy is gone.
 func TestAgySwarmWorkersKeepTheirCoordinatorAtWork(t *testing.T) {
-	const build = agyTestID + "/swarm/build"
+	const (
+		build               = agyTestID + "/swarm/build"
+		agySwarmMembersPath = ".system_generated/swarm/members.json"
+	)
 	for _, c := range []struct {
 		name, mode, status, report string // build's wake mode; the companion's row and agy_acp_active, "" for a pane
 		lock                       agyLockState
@@ -42,7 +45,7 @@ func TestAgySwarmWorkersKeepTheirCoordinatorAtWork(t *testing.T) {
 				"review":{"role":"worker","phase":"RUNNING","wake_mode":"mentions"}}}`)
 			if c.status == "" {
 				seedAgents(t, n, herdr, agyTestAgent(agyTestPane, home, agyTestID))
-				info, _ := agyTestCall(t, n, "session.info", row, nil).(map[string]any)["swarm_workers"].([]agySwarmWorker)
+				info, _ := agyTestCall(t, n, "session.info", row, nil).(map[string]any)["swarm_workers"].([]proto.SwarmWorker)
 				if want := map[bool]proto.SwarmMemberState{true: proto.SwarmMemberStateWorking, false: proto.SwarmMemberStateWaiting}[c.working]; len(info) != 2 || info[0].State != want {
 					t.Fatalf("swarm workers = %+v, want build %s", info, want)
 				}

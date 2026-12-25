@@ -1,7 +1,6 @@
 import type { TodoReadMetadata } from "./todo-board-wire";
 import type { PendingCard } from "./card-actions-wire";
 import type { AgentPhase, AgentView } from "./agent-view-wire";
-import type { PromptCache } from "./prompt-cache-wire";
 import type { PlanSnapshot } from "./plan-snapshot-wire";
 import type { SessionClearSupport } from "./session-clear-support-wire";
 import type { UsageCard } from "./tokens";
@@ -234,6 +233,8 @@ export interface SessionCapabilities {
   rewind_code?: boolean;
   /** In-place bubble editing and read-only history branches (#18238). */
   edit_in_place?: boolean;
+  /** session.rewind takes any item of the conversation, stops a running turn when asked, and previews (lib/rewind-points.ts). */
+  rewind_any_point?: boolean;
   /** A Claude outside Persona's terminals with Persona's plugin: your own messages go in as your input while it rests
    *  (docs/integrations/claude-integration.md "Owner input through the Persona plugin"). Absent from older nodes. */
   plugin_input?: boolean;
@@ -424,9 +425,6 @@ export interface Session {
   context_window?: number;
   /** Structured context window occupancy split with exact/estimated honesty marker (proto.ContextBreakdown, #12542). */
   context_breakdown?: ContextBreakdown;
-  /** When a Claude Code Agent's prompt cache most likely expires and how many tokens the next message then writes to it
-   *  again; sent only for a large context (#18249, lib/prompt-cache.ts). */
-  prompt_cache?: PromptCache;
   /** The levels `effort` may be set to when they are not Claude Code's: a Codex thread driven through its app-server (only its effort changes; docs/protocol/protocol.md). */
   efforts?: string[];
   /** Native Codex speed. Absent while the current setting is unknown. */
@@ -507,6 +505,10 @@ export interface Session {
   turn_error_resets_at?: string;
   /** The CLI continues by itself once the usage limit resets. */
   turn_error_resumes?: boolean;
+  /** Automatic deliveries (supervision, relayed messages, notices, scheduled follow-ups) are paused after a refusal. */
+  updates_paused?: boolean;
+  /** How many automatic updates are waiting while updates_paused is true. */
+  updates_paused_count?: number;
   /** Where it stands in its work (docs/assistant/agent-work.md): set by the hub once it triaged a stopped turn. */
   work?: WorkState;
   pending_interactions?: number;
@@ -603,6 +605,8 @@ export interface Session {
   /** An assistant conversation moved out of the list (docs/assistant/assistant.md "Managing its own conversations"), or
    *  an archived agent (docs/protocol/protocol.md "Agent session archives": only the Archived list has those). */
   archived?: boolean;
+  /** Client-only: hydrated from exact `/info` outside the active list (read-only history, never a list member). */
+  unlisted?: boolean;
   /** Monotonic timestamp when this Agent session's archive state last changed. */
   archive_changed_at?: string;
   /** Provenance of the last archive state change (who/what archived or restored the Agent session). */
@@ -627,6 +631,8 @@ export interface Session {
   opened_by?: string;
   /** Eligible Lark-originated assistant conversation moved from Persona chats into the Agents sidebar section (#37843). */
   listed_in_agents?: boolean;
+  /** Conversation-dispatched Agent hidden from the Agents list while remaining under its owning conversation and task (#40686). */
+  hidden_in_agents?: boolean;
   /** The channels messages came into it from, newest first (docs/extensions/channels.md "Source markers"). */
   channels?: string[];
   todo?: { id: string; title: string };
@@ -964,8 +970,9 @@ export interface Item {
   /** Out-of-band declarative UI views returned by a tool call (#14730); never sent to model runtimes. */
   tool_views?: unknown[];
   image?: { mime: string; data?: string; lazy?: boolean; size?: number; width?: number; height?: number; version?: string; source_machine?: string };
-  /** A Codex visualize marker (kind "visualization"): a self-contained HTML fragment on the node, fetched through the
-   *  session visualization route. `mode` is "wide" or absent; the bytes are never carried here. */
+  /** An HTML page the agent shows in its reply (kind "visualization"), fetched through the session visualization route:
+   *  its path on the node, or the bare file name of an Orca chat's. `mode` is "wide" or absent; the bytes are never
+   *  carried here. */
   visualization?: { path: string; mode?: string; title?: string };
   /** Sent by another Claude session (cross-session messaging), not typed by you: its name. */
   from?: string;
@@ -991,6 +998,7 @@ export interface Item {
    *  as the switch named it (proto.Item.ModelSwitch, #26534). Drawn as a marker on the next reply, never as a message;
    *  absent from older hubs, which reported a switch as a user message "/model <id>". */
   model_switch?: string;
+  turn_model?: string;
   /** The language an assistant reply is written in, "zh", "ja" or "en" (proto.Item.TextLang, #21695): set by the hub,
    *  absent when it can't tell and from older hubs. A reply already in the interface language gets no Translate button
    *  (lib/reply-translation.ts offersTranslation). */
@@ -1714,11 +1722,12 @@ export interface ConversationPin {
   machine_id: string;
 }
 
-/** Receipt returned by POST / DELETE /api/v1/assistant/conversations/{id}/pin (#31269). */
+/** Receipt returned by POST / DELETE /api/v1/assistant/conversations/{id}/pin (#31269, #40229). */
 export interface ConversationPinReceipt {
   conversation_id: string;
   pinned: boolean;
   changed: boolean;
+  ended?: boolean;
 }
 
 /** Receipt returned by POST /api/v1/assistant/directions/{id}/end-and-pin (#31269). */
@@ -1793,6 +1802,12 @@ export interface AssistantInfo extends TodoReadMetadata {
   /** Opt in to the Sorting model for complex approval explanations. Omitted by older managers. */
   approval_plain_explain?: boolean;
   auto_approve_reversible_settings?: boolean;
+  /** Unified global permission level ("default" | "acceptEdits" | "auto" | "bypassPermissions"). Omitted by older managers. */
+  permission_tier?: string;
+  /** True when permission_tier has been explicitly persisted on the manager (omitted on older 3-tier managers). */
+  permission_tier_explicit?: boolean;
+  /** Supported canonical permission tiers advertised by the manager (omitted on older 3-tier managers). */
+  permission_tiers?: string[];
   verify_drawer?: UILabChoice;
   review_report?: UILabChoice;
   health_main_chat?: UILabChoice;
@@ -1837,6 +1852,8 @@ export interface AssistantInfo extends TodoReadMetadata {
   /** The current directions' opaque ids, in hub order: a conversation-backed id indexes `conversations`; an external
    *  one has no Persona conversation and gets its target from the direction tree or `/assistant/leaders` (#8236). */
   leaders?: string[];
+  /** Active direction hard cap advertised by the manager (read-only, #40229); omitted on older hubs. */
+  direction_limit?: number;
   /** Ordinary pinned Persona conversations in hub order (newest pin first; edited via pin endpoints, read-only on PUT/PATCH, #31269). */
   pinned_conversations?: ConversationPin[];
   /** True when both the current Hub and Manager support ordinary conversation pins and end-and-pin (#31269). */

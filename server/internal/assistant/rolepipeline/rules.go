@@ -231,7 +231,7 @@ func Decide(p *assistantwire.RolePipeline, in assistantwire.RolePipelineReceipt,
 	if in.Kind == assistantwire.RoleReceiptBlocked {
 		attempt.Accepted, attempt.Reason = false, "blocked"
 		p.Attempts = appendAttempt(p.Attempts, attempt)
-		p.State = assistantwire.RolePipelineNeedsUser
+		p.State, p.BlockedAt = assistantwire.RolePipelineNeedsUser, now
 		p.UpdatedAt = now
 		decision.State, decision.Reason = p.State, "blocked"
 		return decision, nil
@@ -265,7 +265,7 @@ func Decide(p *assistantwire.RolePipeline, in assistantwire.RolePipelineReceipt,
 		if p.ReworkRounds >= p.MaxReworkRounds {
 			attempt.Reason = "rework budget exhausted"
 			p.Attempts = appendAttempt(p.Attempts, attempt)
-			p.State = assistantwire.RolePipelineNeedsUser
+			p.State, p.BlockedAt = assistantwire.RolePipelineNeedsUser, now
 			p.UpdatedAt = now
 			decision.State, decision.Reason = p.State, attempt.Reason
 			return decision, nil
@@ -287,7 +287,7 @@ func Decide(p *assistantwire.RolePipeline, in assistantwire.RolePipelineReceipt,
 		})
 		p.Current = to
 		p.State = assistantwire.RolePipelineStateRework
-		EnterParallelStage(p, to)
+		reserveParallelStage(p, to, now)
 		p.Attempts = appendAttempt(p.Attempts, attempt)
 		p.UpdatedAt = now
 		decision.Accepted, decision.Rework, decision.NextStage = true, true, to
@@ -310,7 +310,7 @@ func Decide(p *assistantwire.RolePipeline, in assistantwire.RolePipelineReceipt,
 	}
 	p.Current++
 	p.State = assistantwire.RolePipelineRunning
-	EnterParallelStage(p, p.Current)
+	reserveParallelStage(p, p.Current, now)
 	decision.NextStage, decision.State = p.Current, p.State
 	return decision, nil
 }
@@ -354,7 +354,7 @@ func LastProducedHead(p *assistantwire.RolePipeline) string {
 // PrepareHotSwap validates a hot-swap request against the pipeline and roles and applies the stage's role change.
 // It returns the stage index and previous role; changed is false for a no-op swap. The launch fields are resolved
 // by the caller because they come from the live model catalog.
-func PrepareHotSwap(p *assistantwire.RolePipeline, in assistantwire.RolePipelineHotSwapRequest, roles []assistantwire.CollaborationRole) (idx int, from assistantwire.CollaborationRoleSlug, changed bool, err error) {
+func PrepareHotSwap(p *assistantwire.RolePipeline, in assistantwire.RolePipelineHotSwapRequest, roles []assistantwire.CollaborationRole, now time.Time) (idx int, from assistantwire.CollaborationRoleSlug, changed bool, err error) {
 	in.Role = assistantwire.CollaborationRoleSlug(strings.ToLower(strings.TrimSpace(string(in.Role))))
 	if !ValidRoleSlug(string(in.Role)) {
 		return 0, "", false, fmt.Errorf("%w: role must be @name", ErrInvalid)
@@ -362,10 +362,10 @@ func PrepareHotSwap(p *assistantwire.RolePipeline, in assistantwire.RolePipeline
 	if p == nil {
 		return 0, "", false, ErrNotFound
 	}
-	if p.Delivery != nil {
+	if p.Delivery != nil || !p.ArchivedAt.IsZero() {
 		return 0, "", false, ErrConflict
 	}
-	if p.State != assistantwire.RolePipelineRunning && p.State != assistantwire.RolePipelineStateRework && p.State != assistantwire.RolePipelineReady {
+	if p.State != assistantwire.RolePipelineRunning && p.State != assistantwire.RolePipelineStateRework && p.State != assistantwire.RolePipelineReady && p.State != assistantwire.RolePipelineNeedsUser {
 		return 0, "", false, fmt.Errorf("%w: the pipeline is %s", ErrInvalid, p.State)
 	}
 	idx = p.Current
@@ -397,7 +397,99 @@ func PrepareHotSwap(p *assistantwire.RolePipeline, in assistantwire.RolePipeline
 	if role.ReadOnly {
 		stage.ReadOnly, stage.Worktree = true, false
 	}
+	if idx == p.Current {
+		// Swapping the current stage of a blocked pipeline resumes it under the new role: clear the stale needs_user
+		// block, reminder escalation and supervisor handoff so the manager redispatches the stage. A swap of a future
+		// stage leaves the current block, reminder and handoff untouched.
+		if p.State == assistantwire.RolePipelineNeedsUser {
+			p.State = stageActiveState(p)
+		}
+		p.ReceiptNudge = nil
+		p.HandedOffToSupervisor, p.HandoffPriorState, p.HandoffNote = false, "", ""
+		p.Supervisor, p.HandoffNotifiedAt = "", time.Time{}
+		p.UpdatedAt = now
+	}
 	return idx, from, true, nil
+}
+
+// PrepareResume reopens a blocked or needs_user pipeline: when the current verdict stage exhausted its rework
+// budget, it grants one extra rework round back to the previous producing stage with the latest findings;
+// otherwise it re-enters the current stage so dispatch can retry it.
+func PrepareResume(p *assistantwire.RolePipeline, now time.Time) (rework bool, err error) {
+	if p == nil {
+		return false, ErrNotFound
+	}
+	if p.Delivery != nil || !p.ArchivedAt.IsZero() {
+		return false, ErrConflict
+	}
+	if p.State != assistantwire.RolePipelineNeedsUser {
+		return false, fmt.Errorf("%w: the pipeline is %s", ErrInvalid, p.State)
+	}
+	if p.Current < 0 || p.Current >= len(p.Stages) {
+		return false, fmt.Errorf("%w: stage index out of range", ErrInvalid)
+	}
+	p.PersonalTurn = nil
+	stage := &p.Stages[p.Current]
+	exhausted := false
+	if stage.Contract.Verdict {
+		if len(stage.VerifySeats) > 0 && p.ReworkRounds >= p.MaxReworkRounds {
+			for _, seat := range stage.VerifySeats {
+				if seat.State == assistantwire.RolePipelineSeatStateChanges {
+					exhausted = true
+					break
+				}
+			}
+		} else if n := len(p.Attempts); n > 0 {
+			last := p.Attempts[n-1]
+			exhausted = last.StageIndex == p.Current && last.Accepted &&
+				last.Verdict == assistantwire.RoleVerdictChanges &&
+				(last.Reason == "rework budget exhausted" || p.ReworkRounds >= p.MaxReworkRounds)
+		}
+	}
+	if len(stage.VerifySeats) > 0 {
+		retainSeats(p, stage.VerifySeats)
+	}
+	clearBlocked(p)
+	if exhausted {
+		to := PreviousProducingStage(p, p.Current)
+		if to < 0 || to >= len(p.Stages) || p.Stages[to].ReadOnly || p.Stages[to].Contract.Verdict {
+			return false, fmt.Errorf("%w: no writable producing stage for rework", ErrInvalid)
+		}
+		var findings []string
+		var head, artifactRef, summary string
+		if len(stage.VerifySeats) > 0 {
+			findings, summary = MergeVerifyRework(stage.VerifySeats)
+			head = LastProducedHead(p)
+		} else {
+			last := p.Attempts[len(p.Attempts)-1]
+			findings = slices.Clone(last.Findings)
+			head = cmpOr(last.Head, LastProducedHead(p))
+			artifactRef, summary = last.ArtifactRef, last.Summary
+		}
+		p.ReworkRounds++
+		if p.ReworkRounds > p.MaxReworkRounds {
+			p.MaxReworkRounds = p.ReworkRounds
+		}
+		p.Reworks = append(p.Reworks, assistantwire.RolePipelineRework{
+			FromStage: p.Current, ToStage: to, Round: p.ReworkRounds,
+			Findings: findings, Head: head, ArtifactRef: artifactRef, Summary: summary, At: now,
+		})
+		p.Current = to
+		p.State = assistantwire.RolePipelineStateRework
+		reserveParallelStage(p, to, now)
+		p.UpdatedAt = now
+		return true, nil
+	}
+	reserveParallelStage(p, p.Current, now)
+	p.State = assistantwire.RolePipelineRunning
+	if n := len(p.Reworks); n > 0 && p.Reworks[n-1].ToStage == p.Current && p.Reworks[n-1].Round == p.ReworkRounds && p.ReworkRounds > 0 {
+		p.State = assistantwire.RolePipelineStateRework
+	}
+	if PersonalStage(p) && !p.Stages[p.Current].PersonalAgent.Background {
+		p.PersonalTurn = &assistantwire.RolePersonalTurn{}
+	}
+	p.UpdatedAt = now
+	return false, nil
 }
 
 // PreviousProducingStage is the stage a changes verdict returns to: the nearest earlier commit-producing stage, else

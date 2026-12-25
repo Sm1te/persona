@@ -66,6 +66,7 @@
   "hub_update": "Persona server update available",
   "by_computer": "By computer",
   "by_model": "By model",
+  "kb_counting": "Counting entries…",
   "kb_total_one": "{count} entry",
   "kb_total_other": "{count} entries",
   "kb_indexed": "indexed {time}",
@@ -109,5 +110,9 @@
   "recap_today": "Today",
   "recap_yesterday": "Yesterday",
   "recap_routine_off": "This routine is off now; kept here as history.",
+  "recap_routine_recovered": "Ran successfully later; kept here as history.",
+  "recap_dismiss": "Dismiss",
+  "recap_dismiss_aria": "Dismiss {title}",
+  "recap_dismissed": "Dismissed; kept here as history.",
   "act_now": "Needs your action now"
 }

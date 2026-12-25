@@ -24,6 +24,8 @@ type fakeStore struct {
 	listOrder []kbdoc.DomainID
 	// commitCount counts Commit calls.
 	commitCount int
+	// refuse, when set, is asked before a commit is applied: its error is the store's answer.
+	refuse func(kbdoc.Commit) error
 }
 
 func newFakeStore() *fakeStore {
@@ -39,6 +41,11 @@ func (s *fakeStore) Commit(ctx context.Context, c kbdoc.Commit) (kbdoc.CommitRec
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.commitCount++
+	if s.refuse != nil {
+		if err := s.refuse(c); err != nil {
+			return kbdoc.CommitReceipt{}, err
+		}
+	}
 	d, exists := s.domains[c.DomainID]
 	if !exists {
 		if c.BaseRevision != 0 {

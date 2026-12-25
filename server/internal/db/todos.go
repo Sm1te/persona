@@ -758,6 +758,13 @@ func (d *DB) EditTodo(ctx context.Context, id string, e TodoEdit, updatedAt time
 
 // EditTodoTx makes the ordinary to-do edit in a caller's transaction.
 func EditTodoTx(ctx context.Context, tx pgx.Tx, id string, e TodoEdit, updatedAt time.Time, machine TodoStateMachine) (*TodoRow, error) {
+	return editTodoTx(ctx, tx, id, e, updatedAt, machine, nil)
+}
+
+// editTodoTx is EditTodoTx with the integration's hooks (EditTodoWith, project_todos.go): hooks.Before runs after the
+// appointment lock and the parent row FOR UPDATE, before any business write; hooks.After runs once, after the last
+// business write of whichever exit is taken. nil hooks is EditTodoTx exactly.
+func editTodoTx(ctx context.Context, tx pgx.Tx, id string, e TodoEdit, updatedAt time.Time, machine TodoStateMachine, hooks *TodoEditHooks) (*TodoRow, error) {
 	if e.Audience != nil {
 		if err := ValidateTodoAudience(*e.Audience); err != nil {
 			return nil, err
@@ -796,6 +803,11 @@ func EditTodoTx(ctx context.Context, tx pgx.Tx, id string, e TodoEdit, updatedAt
 	if cur.Kind == KindConcern && cur.DoneAt == nil && e.Done != nil && *e.Done {
 		return nil, ErrConcernUnreported // only ReportConcern closes it
 	}
+	if hooks != nil && hooks.Before != nil {
+		if err := hooks.Before(ctx, tx, cur); err != nil {
+			return nil, err
+		}
+	}
 	reopening := e.Done != nil && !*e.Done && (cur.DoneAt != nil || e.RestartWorkAt != nil)
 	e.Apply(cur, updatedAt)
 	if err := ValidateTodoWaiting(cur.WaitingKind, cur.WaitingOn); err != nil {
@@ -829,6 +841,9 @@ func EditTodoTx(ctx context.Context, tx pgx.Tx, id string, e TodoEdit, updatedAt
 	if err != nil {
 		return nil, err
 	}
+	if err := trackTodoWriteTx(ctx, tx, id); err != nil {
+		return nil, err
+	}
 	if e.PartOf != nil || e.ItemType != nil || e.Origin != nil || e.Done != nil || e.After != nil || e.WaitingKind != nil {
 		if err := projectMatterTx(ctx, tx, *cur, false); err != nil {
 			return nil, err
@@ -844,11 +859,20 @@ func EditTodoTx(ctx context.Context, tx pgx.Tx, id string, e TodoEdit, updatedAt
 			return nil, err
 		}
 	}
-	if linked && (cur.ItemType != ItemTypePersonal || cur.Origin != "") {
-		return cur, cancelTodoAppointmentTx(ctx, tx, id)
+	var exit error
+	switch {
+	case linked && (cur.ItemType != ItemTypePersonal || cur.Origin != ""):
+		exit = cancelTodoAppointmentTx(ctx, tx, id)
+	case linked:
+		exit = syncTodoAppointmentTx(ctx, tx, cur)
 	}
-	if linked {
-		return cur, syncTodoAppointmentTx(ctx, tx, cur)
+	if exit != nil {
+		return cur, exit
+	}
+	if hooks != nil && hooks.After != nil { // the three exits' last business write is behind
+		if err := hooks.After(ctx, tx, cur); err != nil {
+			return cur, err
+		}
 	}
 	return cur, nil
 }
@@ -878,7 +902,11 @@ func writeTodoDoneEdit(ctx context.Context, tx pgx.Tx, row *TodoRow, done, reope
 			change.ExecutionState = "running"
 		}
 	}
-	return edit.write(ctx, tx, change, "", TodoStateProjection{Todo: legacyTodo(row), resetUserCheck: resetUserCheck})
+	if err := edit.write(ctx, tx, change, "", TodoStateProjection{Todo: legacyTodo(row), resetUserCheck: resetUserCheck}); err != nil {
+		return err
+	}
+	row.StateRevision = edit.row.revision
+	return nil
 }
 
 // SeeTodo sets or undoes the owner's acknowledgement. Seen does not change updated_at.
@@ -971,6 +999,9 @@ func (d *DB) SetTodoSomeday(ctx context.Context, id string, until *time.Time) (r
 		case !active && edit.record.Lifecycle == "someday":
 			change.Lifecycle = "open"
 		}
+		if active && edit.record.ExecutionState == "queued" {
+			change.ExecutionState = "idle" // a put-off start is cancelled: it must not read queued while in Someday
+		}
 		cur.SomedayUntil = until
 		setOwnerOverride := until != nil && cur.OwnerRequested && !cur.OwnerPriorityOverride
 		if setOwnerOverride {
@@ -987,10 +1018,45 @@ func (d *DB) SetTodoSomeday(ctx context.Context, id string, until *time.Time) (r
 				return err
 			}
 		}
+		if active {
+			if err := clearTodoQueuedPlansTx(ctx, tx, id); err != nil {
+				return err
+			}
+		}
 		row = cur
 		return nil
 	})
 	return row, err
+}
+
+// clearTodoQueuedPlansTx removes the queued start of a put-off to-do from its started task plans in the same
+// transaction as the mark: the plan queue and the mark change together or not at all (#39660). The affected
+// plans are locked in id order before they are read and rewritten, so a sibling task another transaction edits
+// and commits while this one waits on the row lock is kept rather than overwritten by a stale snapshot.
+func clearTodoQueuedPlansTx(ctx context.Context, tx pgx.Tx, todoID string) error {
+	rows, err := tx.Query(ctx, `SELECT id FROM task_plans
+		WHERE state = 'started' AND has_queue IS NOT FALSE AND jsonb_typeof(tasks) = 'array'
+		  AND tasks @> jsonb_build_array(jsonb_build_object('todo_id', $1::text))
+		  AND jsonb_path_exists(tasks, '$[*] ? (@.todo_id == $id && @.queue.type() == "object")', jsonb_build_object('id', $1::text))
+		ORDER BY id FOR UPDATE`, todoID)
+	if err != nil {
+		return err
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil || len(ids) == 0 {
+		return err
+	}
+	_, err = tx.Exec(ctx, `UPDATE task_plans p SET tasks = next.tasks,
+			has_queue = COALESCE(jsonb_path_exists(next.tasks, '$[*].queue ? (@.type() == "object")'), false),
+			updated_at = clock_timestamp()
+		FROM (
+			SELECT p2.id, jsonb_agg(CASE WHEN e->>'todo_id' = $1 AND jsonb_typeof(e->'queue') = 'object' THEN e - 'queue' ELSE e END ORDER BY o) AS tasks
+			FROM task_plans p2
+			JOIN LATERAL jsonb_array_elements(p2.tasks) WITH ORDINALITY AS a(e, o) ON true
+			WHERE p2.id = ANY($2::text[])
+			GROUP BY p2.id
+		) next WHERE p.id = next.id`, todoID, ids)
+	return err
 }
 
 // ClaimTodoReminder marks todo id reminded at now, but only while its reminder is still the one at remindAt, not yet
@@ -1016,6 +1082,9 @@ func (d *DB) RetitleTodo(ctx context.Context, id, from, to string, at time.Time)
 		}
 		err = tx.QueryRow(ctx, `UPDATE todos SET title = $3, updated_at = $4 WHERE id = $1 AND title = $2
 			RETURNING `+todoColumns, id, from, to, at).Scan(todoDest(&r)...)
+		if err == nil {
+			err = trackTodoWriteTx(ctx, tx, id)
+		}
 		if err != nil || !linked {
 			return err
 		}
@@ -1129,7 +1198,8 @@ func (d *DB) failTodoTx(ctx context.Context, tx pgx.Tx, id, startError string, a
 		if edit.record.Lifecycle == "someday" {
 			change.Lifecycle = "open"
 		}
-		if err := edit.write(ctx, tx, change, "", TodoStateProjection{Todo: legacyTodo(cur)}); err != nil {
+		// The failure answers no question: name the one the to-do waits on, if any, so the write may leave it.
+		if err := edit.write(ctx, tx, change, edit.record.AskID, TodoStateProjection{Todo: legacyTodo(cur)}); err != nil {
 			return nil, err
 		}
 		cur.StateRevision = edit.row.revision
@@ -1140,6 +1210,30 @@ func (d *DB) failTodoTx(ctx context.Context, tx pgx.Tx, id, startError string, a
 	return cur, nil
 }
 
+// EndExternalWait drops a wait on something outside Persona that was recorded before the to-do was dispatched, and
+// reports whether there was one. Left in place, it would park the to-do again while its Agent starts.
+func (r *TodoRow) EndExternalWait() bool {
+	if r.WaitingKind != WaitingKindExternal {
+		return false
+	}
+	r.WaitingKind, r.WaitingOn = "", ""
+	return true
+}
+
+// endExternalWaitTx is EndExternalWait on the stored row, in the transaction that dispatches the to-do. It follows the
+// state write, whose guard holds the row's version. counted: that write already advanced the revision for this dispatch.
+func endExternalWaitTx(ctx context.Context, tx pgx.Tx, cur *TodoRow, counted bool) error {
+	if !cur.EndExternalWait() {
+		return nil
+	}
+	if err := tx.QueryRow(ctx, `UPDATE todos SET waiting_kind = '', waiting_on = '',
+		state_revision = state_revision + CASE WHEN $2 THEN 0 ELSE 1 END
+		WHERE id = $1 RETURNING state_revision`, cur.ID, counted).Scan(&cur.StateRevision); err != nil {
+		return err
+	}
+	return projectMatterTx(ctx, tx, *cur, false)
+}
+
 // ProjectStartFailure supplies the v1 timestamp for a failed launch.
 func (r *TodoRow) ProjectStartFailure(reason string, at time.Time) {
 	done := r.DoneAt
@@ -1148,13 +1242,15 @@ func (r *TodoRow) ProjectStartFailure(reason string, at time.Time) {
 	}
 	r.projectCompletion(done, "", "", reason)
 	r.UpdatedAt = at
+	r.StateRevision++
 }
 
 func (r *TodoRow) projectCompletion(at *time.Time, by, reason, startError string) {
 	r.DoneAt, r.DoneBy, r.DoneReason, r.StartError = at, by, reason, startError
 }
 
-// RetryTodo clears the v1 failure and returns the queued run. A nil row means the failure no longer matches.
+// RetryTodo clears the v1 failure, ends an older external wait and returns the queued run. A nil row means the failure
+// no longer matches.
 func (d *DB) RetryTodo(ctx context.Context, id string, at time.Time, failureAt ...time.Time) (row *TodoRow, run *TodoRun, err error) {
 	err = d.Transaction(ctx, func(tx pgx.Tx) error {
 		cur, edit, err := lockTodoStateEdit(ctx, tx, id, d.todoState)
@@ -1178,6 +1274,9 @@ func (d *DB) RetryTodo(ctx context.Context, id string, at time.Time, failureAt .
 		queued := edit.run()
 		run = &queued
 		row = cur
+		if err := endExternalWaitTx(ctx, tx, cur, true); err != nil {
+			return err
+		}
 		return syncTodoAppointmentTx(ctx, tx, cur)
 	})
 	if err != nil {
@@ -1284,10 +1383,16 @@ func writeTodoCompletion(ctx context.Context, tx pgx.Tx, cur *TodoRow, edit todo
 // CancelTodo transitions a to-do directly into the FSM cancelled lifecycle state with an optional reason and
 // expected_version optimistic concurrency guard (#39867). Concerns still close only via ReportConcern.
 func (d *DB) CancelTodo(ctx context.Context, id, reason string, expectedVersion *int64, updatedAt time.Time) (*TodoRow, error) {
+	return d.CancelTodoGuarded(ctx, id, reason, expectedVersion, updatedAt, nil)
+}
+
+// CancelTodoGuarded cancels id inside a transaction and runs guard after locking the todo row and checking
+// expectedVersion and concern state, passing the locked row, its live supervision row, and its live decisions.
+func (d *DB) CancelTodoGuarded(ctx context.Context, id, reason string, expectedVersion *int64, updatedAt time.Time, guard func(ctx context.Context, cur TodoRow, sup *TodoSupervisionRow, decisions []TodoDecisionRow) error) (*TodoRow, error) {
 	var row *TodoRow
 	err := d.Transaction(ctx, func(tx pgx.Tx) error {
 		var err error
-		row, err = CancelTodoTx(ctx, tx, id, reason, expectedVersion, updatedAt, d.todoState)
+		row, err = CancelTodoTxGuarded(ctx, tx, id, reason, expectedVersion, updatedAt, d.todoState, guard)
 		return err
 	})
 	if err != nil {
@@ -1298,6 +1403,11 @@ func (d *DB) CancelTodo(ctx context.Context, id, reason string, expectedVersion 
 
 // CancelTodoTx performs a guarded FSM cancellation inside the caller's transaction.
 func CancelTodoTx(ctx context.Context, tx pgx.Tx, id, reason string, expectedVersion *int64, updatedAt time.Time, machine TodoStateMachine) (*TodoRow, error) {
+	return CancelTodoTxGuarded(ctx, tx, id, reason, expectedVersion, updatedAt, machine, nil)
+}
+
+// CancelTodoTxGuarded performs a guarded FSM cancellation inside tx, invoking guard after the row lock and CAS check.
+func CancelTodoTxGuarded(ctx context.Context, tx pgx.Tx, id, reason string, expectedVersion *int64, updatedAt time.Time, machine TodoStateMachine, guard func(ctx context.Context, cur TodoRow, sup *TodoSupervisionRow, decisions []TodoDecisionRow) error) (*TodoRow, error) {
 	reason = strings.TrimSpace(reason)
 	if utf8.RuneCountInString(reason) > MaxTodoWaitingOnLen {
 		return nil, assistantwire.ErrTodoCancelReasonTooLong
@@ -1323,6 +1433,26 @@ func CancelTodoTx(ctx context.Context, tx pgx.Tx, id, reason string, expectedVer
 	if err != nil {
 		return nil, err
 	}
+	if guard != nil {
+		supRow, hasSup, supXmin, err := getTodoSupervisionLockedTx(ctx, tx, id)
+		if err != nil {
+			return nil, err
+		}
+		if supXmin != edit.row.supervisionVersion {
+			return nil, ErrTodoStateConflict
+		}
+		decisions, err := ListTodoDecisionsTx(ctx, tx, id)
+		if err != nil {
+			return nil, err
+		}
+		var sup *TodoSupervisionRow
+		if hasSup {
+			sup = &supRow
+		}
+		if err := guard(ctx, *cur, sup, decisions); err != nil {
+			return nil, err
+		}
+	}
 	if err := writeTodoCompletion(ctx, tx, cur, edit, DoneByCancelled, reason, updatedAt, nil); err != nil {
 		return nil, err
 	}
@@ -1339,14 +1469,46 @@ func CancelTodoTx(ctx context.Context, tx pgx.Tx, id, reason string, expectedVer
 // It only updates the relation column and timestamp; it never closes or topology-merges the source, unlike
 // ProjectMerged. The caller validates the target and the feature gate.
 func (d *DB) SetTodoCoveredBy(ctx context.Context, id, target string, at time.Time) (*TodoRow, error) {
+	return d.SetTodoCoveredByGuarded(ctx, id, target, at, "", false)
+}
+
+// SetTodoCoveredByGuarded is SetTodoCoveredBy with the same in-transaction scope fingerprint and active-agent
+// re-check used by ReviewTodo, so a target that drifted after the assistant precheck cannot absorb the edge.
+func (d *DB) SetTodoCoveredByGuarded(ctx context.Context, id, target string, at time.Time, fingerprint string, requireActiveAgent bool) (*TodoRow, error) {
 	at = at.UTC()
+	id = strings.TrimSpace(id)
+	target = strings.TrimSpace(target)
 	var row TodoRow
-	err := d.pool.QueryRow(ctx, `UPDATE todos SET covered_by = $2, updated_at = $3 WHERE id = $1 RETURNING `+todoColumns,
-		id, strings.TrimSpace(target), at).Scan(todoDest(&row)...)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, ErrTodoNotFound
+	err := d.Transaction(ctx, func(tx pgx.Tx) error {
+		if target != "" {
+			if target == id {
+				return fmt.Errorf("%w: task %q cannot cover itself", ErrTodoCoveredByInvalid, target)
+			}
+			coveredTarget, err := lockReviewTodos(ctx, tx, id, target)
+			if err != nil {
+				return err
+			}
+			if err := reviewCoveredByTargetError(coveredTarget, target); err != nil {
+				return err
+			}
+			if err := checkCoveredByScopeTx(ctx, tx, coveredTarget, &CoveredByScopeGuard{
+				Fingerprint: fingerprint, RequireActiveAgent: requireActiveAgent,
+			}); err != nil {
+				return err
+			}
+		} else if _, err := LockTodoTx(ctx, tx, id); err != nil {
+			return err
 		}
+		if err := tx.QueryRow(ctx, `UPDATE todos SET covered_by = $2, updated_at = $3 WHERE id = $1 RETURNING `+todoColumns,
+			id, target, at).Scan(todoDest(&row)...); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrTodoNotFound
+			}
+			return err
+		}
+		return nil
+	})
+	if err != nil {
 		return nil, err
 	}
 	return &row, nil
@@ -1400,6 +1562,9 @@ func (d *DB) DeleteTodo(ctx context.Context, id string) error {
 			}
 		}
 		if err := cancelTodoAppointmentTx(ctx, tx, id); err != nil {
+			return err
+		}
+		if err := d.closeTrackedTodoTx(ctx, tx, id); err != nil {
 			return err
 		}
 		var deleted bool

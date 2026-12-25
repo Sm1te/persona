@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -46,7 +47,7 @@ func TestAgyExitedConversationsListOffline(t *testing.T) {
 		{"aaaaaaaa-0000-4000-8000-000000000007", project, `"agy_native":true`, "left", proto.StatusOffline},      // the user closed it
 	}
 	// The user closed the seventh from Persona: its pane's row went, and its own row is the companion's now (agystopped.go).
-	n.agyStopped = map[string]agyStop{convs[6].id: {row: "agy-w1-p7", at: time.Now()}}
+	n.agyStopped = map[string]agyStop{convs[6].id: agy.NewStopMark("agy-w1-p7", time.Now())}
 	causes := map[string]proto.StopCause{convs[6].id: proto.StopUser} // the others offline: unknown
 	rows := make([]string, 0, len(convs))
 	for _, c := range convs {

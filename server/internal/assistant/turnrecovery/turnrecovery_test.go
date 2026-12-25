@@ -303,3 +303,49 @@ func TestWakeAfterOverflowAndNegativeWakes(t *testing.T) {
 		}
 	}
 }
+
+func TestTriageRulesUnconfirmedForegroundWaitsOnBackgroundOrSkips(t *testing.T) {
+	base := proto.Session{Status: proto.StatusDone,
+		TurnError:     "Result unconfirmed. Check the conversation before retrying.",
+		TurnErrorKind: proto.TurnErrorUser, TurnErrorCode: proto.TurnErrorForegroundUnconfirmed,
+		Background: []proto.BackgroundTask{{ID: "c/task-1", Kind: proto.BackgroundTaskKindShell}}}
+	w, by, skip := TriageRules(base, time.UTC, i18n.En, time.Unix(1760000000, 0), proto.TurnErrorForegroundUnconfirmed,
+		false, false, false, false, false, time.Time{}, false, "", "", "")
+	if skip || w == nil || w.On != proto.WaitExternal || by != "rule" {
+		t.Fatalf("with live background: %+v %s skip=%v", w, by, skip)
+	}
+	none := base
+	none.Background = nil
+	if w, _, skip := TriageRules(none, time.UTC, i18n.En, time.Unix(1760000000, 0), proto.TurnErrorForegroundUnconfirmed,
+		false, false, false, false, false, time.Time{}, false, "", "", ""); w != nil || !skip {
+		t.Fatalf("without background: %+v skip=%v, want skipped triage without a model-error card", w, skip)
+	}
+	// A real model failure keeps its model-error card.
+	failed := proto.Session{Status: proto.StatusDone, TurnError: "Result unconfirmed. Check the conversation before retrying.",
+		TurnErrorKind: proto.TurnErrorUser, TurnErrorCode: proto.TurnErrorContextStalled}
+	if w, _, _ := TriageRules(failed, time.UTC, i18n.En, time.Unix(1760000000, 0), proto.TurnErrorContextStalled,
+		false, false, false, false, false, time.Time{}, false, "", "", ""); w == nil || w.On != proto.WaitUser || len(w.Questions) != 1 {
+		t.Fatalf("context_stalled: %+v, want model-error card", w)
+	}
+}
+
+// A turn that ended with nothing to say is not triaged: what the Agent asked before is on its row, and a model has
+// nothing to read. Work it left running is still waited for.
+func TestTriageRulesQuietEnd(t *testing.T) {
+	rules := func(c proto.Session) (*proto.WorkState, bool) {
+		w, _, skip := TriageRules(c, time.UTC, i18n.En, time.Unix(1760000000, 0), "", false, false, false, false, false, time.Time{}, false, "", "", "")
+		return w, skip
+	}
+	c := proto.Session{Status: proto.StatusDone, LastText: "Ship it on Friday?", Asks: "Ship it on Friday?"}
+	if w, skip := rules(c); w != nil || skip {
+		t.Fatalf("an answer: %+v skip=%v, want it triaged", w, skip)
+	}
+	c.SetQuietEnd(true, time.Unix(1760000000, 0))
+	if w, skip := rules(c); w != nil || !skip {
+		t.Fatalf("nothing to say: %+v skip=%v, want it skipped", w, skip)
+	}
+	c.Background = []proto.BackgroundTask{{ID: "b1", Kind: proto.BackgroundTaskKindShell}}
+	if w, skip := rules(c); w == nil || w.On != proto.WaitExternal || skip {
+		t.Fatalf("with work running: %+v skip=%v", w, skip)
+	}
+}

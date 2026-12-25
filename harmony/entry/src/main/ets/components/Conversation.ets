@@ -34,6 +34,7 @@ import { util } from '@kit.ArkTS';
 import type { AgentReadingHeader } from '../models/AgentReadingHeader';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
+import { nativeTemplateStore, NativeTemplateStore } from '../platform/NativeTemplateStore';
 import { DeviceLook, deviceLook } from '../models/DeviceLook';
 import type { JsonObject, ToolTurnProjection } from '../core/Domain';
 import { SessionLinks } from './SessionLinks';
@@ -91,7 +92,7 @@ import { ConversationDesktopWaitCard } from './ConversationDesktopWaitCard';
 import { ConversationDocScannerSheet } from './ConversationDocScannerSheet';
 import { ConversationArchivedBanner } from './ConversationArchivedBanner';
 import { ConversationAsideProvenanceBanner } from './ConversationAsideProvenanceBanner';
-import { BackgroundTasksBlockerBanner, ConversationFallbackSlot, PromptCacheExpiryBanner } from './ConversationFallbackSlot';
+import { BackgroundTasksBlockerBanner, ConversationFallbackSlot } from './ConversationFallbackSlot';
 import { CardReplyAttachedList } from './CardReplyNote';
 import { isHandoverTaskFeedItem } from '../core/PinnedProgressModel';
 import type { CardReplyPlacementItem, CardReplyPlacementPlan } from '../core/CardReplyPlace';
@@ -277,6 +278,10 @@ export struct Conversation {
   @Event onOpenResource: (row: ResourceRow) => void = () => {};
   @Local feed: AssistantFeedModel = new AssistantFeedModel();
   @Local look: DeviceLook = deviceLook;
+  @Local private templateStore: NativeTemplateStore = nativeTemplateStore;
+  @Monitor('templateStore.enabled') private nativeTemplateChanged(): void {
+    this.syncTimeline();
+  }
   @Local attachments: ChatAttachments = new ChatAttachments();
   @Local takingOver: boolean = false;
   @Local private dropHighlighted: boolean = false;
@@ -977,7 +982,7 @@ export struct Conversation {
   }
   private refreshFeed(): void {
     if (!this.active || !this.feedKey || this.feedTimer !== -1) return;
-    this.feedTimer = setTimeout(() => { this.feedTimer = -1; if (this.active && this.feedKey) this.feed.refresh(); }, 200);
+    this.feedTimer = setTimeout(() => { this.feedTimer = -1; if (this.active && this.feedKey) this.feed.refresh(true); }, 200);
   }
   @Monitor('active', 'model.selected', 'model.profile', 'model.connected', 'model.decision')
   draftEditorContextChanged(): void { this.dock.draftEditorContextChanged(); }
@@ -3076,7 +3081,7 @@ export struct Conversation {
   }
 
   @LocalBuilder taskDock() {
-    if (this.isAssistantConversationRow() && this.model.connected) {
+    if (this.isAssistantConversationRow() && this.model.connected && !this.templateStore.plainMainChat) {
       AssistantCards({
         model: this.model, feed: this.feed, active: this.active && this.model.connected, dockOnly: true,
         decisionPager: this.decisionPager, dockRoom: this.dock.availableHeight, composerHeight: this.dock.assistantFooterHeight,
@@ -3144,7 +3149,6 @@ export struct Conversation {
         })
         if (!this.model.demo) ConversationCompactionPill({ model: this.model, active: this.active && this.mounted })
         if (!this.model.demo) BackgroundTasksBlockerBanner({ model: this.model, active: this.active && this.mounted })
-        if (!this.model.demo) PromptCacheExpiryBanner({ model: this.model, sessionData: this.currentSessionData as Object as Record<string, Object> | undefined, catalogPrices: this.messages.replyCostPrices, pricesRevision: this.messages.replyCostPricesRevision, canCompact: this.sendCurrent() && this.model.canSend(), active: this.active && this.mounted, onCompact: async (): Promise<boolean> => await this.model.send((): boolean => this.sendCurrent(), '/compact') })
         this.composer()
       } else if (!this.model.canSend() && !this.model.decision) {
         if (this.model.takeoverOffered()) Row({space:Tokens.gap}) {

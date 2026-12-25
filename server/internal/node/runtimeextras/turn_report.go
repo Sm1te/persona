@@ -128,3 +128,11 @@ func (r TurnReport) Send(peer *rpc.Peer) {
 		_ = peer.Notify(nodeproto.EventSessionTurn, r)
 	}
 }
+
+// WithInput puts in's names back on ctx, for a message sent again as the one it was: withClientMsgID is the node's own.
+func WithInput(ctx context.Context, in TurnInput, withClientMsgID func(context.Context, string) context.Context) context.Context {
+	if in.clientMsgID != "" {
+		ctx = withClientMsgID(ctx, in.clientMsgID)
+	}
+	return WithOnceID(ctx, in.onceID)
+}

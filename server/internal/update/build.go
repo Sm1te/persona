@@ -30,6 +30,8 @@ type Build struct {
 	// Commit is the commit it was built from (full hex id), with "-dirty" after it when the tree had changes not
 	// committed; empty when the build did not say (Hold).
 	Commit string
+	// CommitTime is the Git committer time of that commit in RFC3339, empty when the build did not inject it.
+	CommitTime string
 	// Edition is the edition it was built as (ThisEdition, which Make records): the only release feed it reads and the
 	// only edition it installs or sends. The zero value is the full build (Edition.OrFull).
 	Edition nodeproto.Edition
@@ -113,6 +115,9 @@ func (b Build) Hold(m *Manifest) string {
 	case err != nil:
 		return "新版本的清单里的提交记录读不出来"
 	case !ok:
+		if b.pinContinuityAllows(m, commit) {
+			return ""
+		}
 		return fmt.Sprintf("新版本（提交 %.8s）不包含这个 Persona 服务器正在运行的提交 %.8s：发布用的代码比这里的旧，或在另一条分支上，自动装了会退回", m.Commit, commit)
 	}
 	return ""

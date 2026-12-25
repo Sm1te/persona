@@ -72,6 +72,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistant/reviews"
 	"github.com/nwverse/persona/server/internal/assistant/reworkescalation"
+	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
+	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistant/saved"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/screencard"
@@ -544,7 +546,7 @@ type Service struct {
 	live               contextState                 // context.go
 	rulebooksComponent rulebooksRef                 // settings_tool.go: the managed rulebooks and tone cards (internal/assistant/rulebooks, tonecards)
 	todos              todoBook                     // todos.go
-	rolePipelines      rolePipelineBook             // role_pipeline.go: the collaboration role stages of a task
+	rolePipelines      rolepipeline.Book            // role_pipeline.go: the collaboration role stages of a task
 	personalHandoffs   singleflight.Group           // concurrent retries of the same personal to-do hand-off
 	work               workBook                     // agents_work.go: the Agents business
 	reply              replyBook                    // agents_reply.go: the reminders of questions left unanswered
@@ -934,7 +936,7 @@ func New(o Options) *Service {
 	s.sessionReviewComp().Routes()
 	s.workspaceBoardRoutes()
 	s.navigationRoutes()
-	uiplacementshttp.Routes(s.handle, s.managerIdentity(), s.uiPlacementsStore, s.publishPlacements, uiplacementshttp.UpgradeBaseline, uiplacementshttp.WithBackgroundActivityBridge(uiplacementshttp.NewStoreBackgroundActivityBridge(s.uiPlacementsStore, s.settingsChanged)))
+	uiplacementshttp.Routes(s.handle, s.managerIdentity(), s.uiPlacementsStore, s.publishPlacements, uiplacementshttp.UpgradeBaseline, uiplacementshttp.WithUsagePool(db.Background), uiplacementshttp.WithBackgroundActivityBridge(uiplacementshttp.NewStoreBackgroundActivityBridge(s.uiPlacementsStore, s.settingsChanged)))
 	webfonts.Routes(s.handle, func() webfonts.Store { return s.store() })
 	s.channelRoutes()
 	// The recording module's layer, before its routes (kbRoutes) and its hello capabilities (recording.go).
@@ -1098,6 +1100,16 @@ func (s *Service) lang(ctx context.Context) i18n.Lang {
 
 // call is a DeviceCall whose answer is read into out (nil: not read).
 func (s *Service) call(ctx context.Context, device, method string, params, out any) error {
+	var pass *safetyrefusal.Pass
+	if method == DeviceAssistantSend || a2aDeliveryMethod(method) { // first, so that a message that has to wait leaves nothing written
+		var err error
+		if pass, err = s.relays.refusals.Admit(ctx, params, func(id string) bool { return s.refused(ctx, device, id) }); err != nil {
+			return err
+		}
+		defer pass.Close()
+	}
+	wireMethod := method
+	method = devicewire.SessionPolicyMethod(method)
 	if !dispatchguard.WakeBypassed(ctx) {
 		if err := s.goalWakeBeforeSend(ctx, device, method, params); err != nil {
 			return beforeNodeWrite(method, rpc.NotSent(err))
@@ -1306,10 +1318,12 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 		// the main conversation's next start carry it, or the node starts the conversation again on its launcher's
 		// window (and never adopts the spare). Put on every send, a value a caller set included: the node applies the
 		// window that comes with any conversation, so only this manager says which ones are held to it.
-		id, _ := p["session_id"].(string)
+		sid, _ := p["session_id"].(string)
+		nid, _ := p["new_session_id"].(string)
+		id := cmp.Or(sid, nid) // #41213: a new main's first send has only the preassigned id
 		cfg := s.settings(ctx)
 		role := s.compactRole(ctx, cfg, device, id)
-		putMainCompactWindow(cfg, p, role == "space" || s.supervisionRoleOf(ctx, id).IsLeader())
+		putMainCompactWindow(ctx, s, cfg, device, id, p, role != "" || s.supervisionRoleOf(ctx, id).IsLeader())
 		// The manager alone attests the leader role; overwrite any caller-supplied value so a
 		// non-leader conversation cannot open the node's leader idle-compaction gate.
 		if role == "leader" {
@@ -1371,7 +1385,7 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 	if err != nil {
 		return beforeNodeWrite(method, err)
 	}
-	p := DeviceCall{Device: device, Method: nodeMethod(method, params), Params: raw}
+	p := DeviceCall{Device: device, Method: nodeMethod(wireMethod, params), Params: raw}
 	if devicewire.IsSessionStart(p.Method) {
 		if del, ok := devicewire.ShareDelegationOf(ctx); ok {
 			d := del
@@ -1402,7 +1416,11 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 	if attempted, ok := ctx.Value(launchAttemptedKey{}).(*atomic.Bool); ok && attempted != nil {
 		attempted.Store(true)
 	}
-	res, err := larkxComponent(s).FirstMessage(device, method, params, s.nodeSession, func() (json.RawMessage, error) { return s.callDevice(cctx, p) })
+	res, err := larkxComponent(s).FirstMessage(device, method, params, s.nodeSession, func() (json.RawMessage, error) {
+		res, err := s.callDevice(cctx, p)
+		pass.Used(err == nil || relayInDoubt(err) || sendUnknown(err))
+		return res, err
+	})
 	res, err = larkxComponent(s).KeepAnswer(ctx, kept, device, method, params, res, err, before) // answered under another id: kept theirs too, stopped, or refused (larkxdm/visitor_starts.go; FirstMessage: a waiting Codex's first message, the owner's start)
 	if err != nil && sessionSend {
 		if sent, ok := params.(map[string]any); ok {
@@ -1728,12 +1746,7 @@ func (s *Service) Resync(ctx context.Context) {
 func (s *Service) seedBookSessionViews(ctx context.Context, cfg Settings) (map[string]*SessionView, func(string, string) *SessionView, map[string]shownTitle, bool) {
 	views := map[string]*SessionView{}
 	view := func(id, machine string) *SessionView {
-		v := views[id]
-		if v == nil {
-			v = &SessionView{MachineID: machine, SessionID: id}
-			views[id] = v
-		}
-		return v
+		return swarmboard.SessionViewOf(views, id, func() string { return machine })
 	}
 	titles, ok := s.conversationTitles()
 	partial := !ok
@@ -1781,17 +1794,20 @@ func (s *Service) seedBookSessionViews(ctx context.Context, cfg Settings) (map[s
 func (s *Service) snapshot(ctx context.Context) Snapshot {
 	cfg := s.settings(ctx)
 	views, view, titles, partial := s.seedBookSessionViews(ctx, cfg)
+	hosted := func(id string) *SessionView { // a missing row's computer is the one hosting id
+		return swarmboard.SessionViewOf(views, id, func() string { return s.directionMachine(ctx, cfg, id) })
+	}
 	snap := Snapshot{Partial: partial, TasksKernel: true}
 	directions, ok := s.directionViews(ctx)
 	snap.Partial = snap.Partial || !ok
 	for id, d := range directions {
-		view(id, s.directionMachine(ctx, cfg, id)).Direction = d
+		hosted(id).Direction = d
 	}
 	// The same canonical name as the direction tree is the active conversation's
 	// identity on every client. Keep its stored ordinary title for when it ends.
 	for id, name := range s.directionSessionNames(ctx, cfg, titles) {
 		if d := s.directionOf(id); name != "" && (d == nil || d.Outside == nil) {
-			view(id, s.directionMachine(ctx, cfg, id)).Title = name
+			hosted(id).Title = name
 		}
 	}
 	snap.Tasks = s.schedule().TaskViews(ctx)
@@ -1805,7 +1821,7 @@ func (s *Service) snapshot(ctx context.Context) Snapshot {
 	queued, ok := s.queuedRelays()
 	snap.Partial = snap.Partial || !ok
 	for id, q := range queued {
-		view(id, s.directionMachine(ctx, cfg, id)).Queued = q
+		hosted(id).Queued = q
 	}
 	kept, ok := s.keptMessages().Views(ctx)
 	snap.Partial = snap.Partial || !ok
@@ -1821,8 +1837,14 @@ func (s *Service) snapshot(ctx context.Context) Snapshot {
 		v := view(key[1], key[0])
 		v.Undelivered = append(v.Undelivered, q...) // a logical conversation's input that has not gone in (logical_undelivered.go)
 	}
+	s.relays.mu.Lock()
+	waiting := safetyrefusal.Waiting(s.relays.st.SetupNotified, func(id string) int { return len(s.relays.st.Queue[id]) })
+	s.relays.mu.Unlock()
+	for id, n := range waiting {
+		hosted(id).UpdatesPausedCount = n
+	}
 	for _, id := range s.heldConversations() {
-		view(id, s.directionMachine(ctx, cfg, id)).Supervising = true // a supervision message started its turn: not pushed (supervise_digest.go)
+		hosted(id).Supervising = true // a supervision message started its turn: not pushed (supervise_digest.go)
 	}
 	if cfg.Main != "" { // Keep the machine supplied by earlier runtime fields when they created the row.
 		view(cfg.Main, cfg.mainRouteMachine()).Title = mainTitle // never its first message, a model's name or a rename (#1313)

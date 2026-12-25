@@ -157,7 +157,7 @@ func (h *Hub) deleteSession(w http.ResponseWriter, r *http.Request, m *Machine) 
 	case s.Assistant:
 		writeErr(w, http.StatusBadRequest, errDeleteAssistant)
 		return
-	case s.Starting || s.Status == proto.StatusWorking || (s.Status == proto.StatusBlocked && !s.IsUnanswerableClaudeBg()):
+	case s.Starting || s.Status == proto.StatusWorking || (s.Status == proto.StatusBlocked && !s.IsUnanswerableExternalClaude()):
 		writeErr(w, http.StatusConflict, errDeleteRunning)
 		return
 	case holdsMessages(s):
@@ -171,6 +171,7 @@ func (h *Hub) deleteSession(w http.ResponseWriter, r *http.Request, m *Machine) 
 		return
 	}
 	h.sessionCache.Invalidate(m.cfg.ID, id)
+	h.listCache.RecentStarts().Forget(m.cfg.ID, id)
 	h.sessionsChanged(m) // the apps get the list without it now
 	writeJSON(w, map[string]any{"ok": true})
 }

@@ -1,36 +1,62 @@
 package localext
 
 import (
+	"bufio"
 	"cmp"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
 	"github.com/nwverse/persona/server/internal/node/agyswarm"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
+	"github.com/nwverse/persona/server/internal/wireids"
 	"gopkg.in/yaml.v3"
 )
 
-// ContextSources stays on the node. Only ContextDetail crosses the wire.
+// ContextSources is where a session's context is read from. It stays on the node; only what Collect answers crosses the
+// wire.
 type ContextSources struct {
-	Home, Profile, AssistantDir, MemoryDir string
-	Tools, Deferred                        []string
+	home, profile, transcriptPath             string
+	tools, deferred                           []string
+	assistantDir, memoryDir, canonicalSession string
+	visitor                                   bool
+	discoverMCP                               func(context.Context, assistantwire.MCPToolsQuery) (assistantwire.MCPToolsReply, error)
 }
 
-type ContextDetail struct {
+// NewContextSources are a session's own: its engine's profile directory, its transcript ("" when that is not to be
+// read), and the tools it has loaded and those it can load.
+func NewContextSources(home, profile, transcriptPath string, tools, deferred []string) ContextSources {
+	return ContextSources{home: home, profile: profile, transcriptPath: transcriptPath, tools: tools, deferred: deferred}
+}
+
+// InAssistant is src with what a conversation of the assistant's reads as well: the assistant's directory and memory,
+// whether it is a visitor's, the conversation it is a segment of, and how to ask for its Persona tools.
+func (src ContextSources) InAssistant(dir, memoryDir string, visitor bool, canonicalSession string,
+	discoverMCP func(context.Context, assistantwire.MCPToolsQuery) (assistantwire.MCPToolsReply, error),
+) ContextSources {
+	src.assistantDir, src.memoryDir, src.visitor, src.canonicalSession, src.discoverMCP = dir, memoryDir, visitor, canonicalSession, discoverMCP
+	return src
+}
+
+type contextDetail struct {
 	Rules       []contextDocument `json:"rules"`
 	Skills      []contextDocument `json:"skills"`
 	MCPServers  []contextServer   `json:"mcp_servers"`
 	MemoryIndex *contextDocument  `json:"memory_index,omitempty"`
+	Injections  []contextDocument `json:"injections,omitempty"`
 	Truncated   bool              `json:"truncated,omitempty"`
 }
 
@@ -38,6 +64,7 @@ type contextDocument struct {
 	ID              string `json:"id"`
 	Label           string `json:"label"`
 	Scope           string `json:"scope"`
+	Kind            string `json:"kind,omitempty"`
 	Name            string `json:"name,omitempty"`
 	Description     string `json:"description,omitempty"`
 	EstimatedTokens int    `json:"estimated_tokens"`
@@ -157,13 +184,13 @@ func readHomeDocument(home, root, rel, scope string, limit int) *contextDocument
 	return doc
 }
 
-func (src ContextSources) Collect(ctx context.Context, s *proto.Session) (*ContextDetail, error) {
-	d := &ContextDetail{Rules: []contextDocument{}, Skills: []contextDocument{}, MCPServers: []contextServer{}}
-	if !filepath.IsAbs(src.Home) {
+func (src ContextSources) Collect(ctx context.Context, s *proto.Session) (*contextDetail, error) {
+	d := &contextDetail{Rules: []contextDocument{}, Skills: []contextDocument{}, MCPServers: []contextServer{}}
+	if !filepath.IsAbs(src.home) {
 		return d, nil
 	}
 	cwd := s.Cwd
-	isAssistant := s.Assistant || (src.AssistantDir != "" && cwd != "" && filepath.Clean(cwd) == filepath.Clean(src.AssistantDir))
+	isAssistant := s.Assistant || (src.assistantDir != "" && cwd != "" && filepath.Clean(cwd) == filepath.Clean(src.assistantDir))
 	scope := "workspace"
 	if isAssistant {
 		scope = "assistant"
@@ -173,7 +200,7 @@ func (src ContextSources) Collect(ctx context.Context, s *proto.Session) (*Conte
 		if scope == "workspace" {
 			doc = readDocument(root, rel, scope, 16<<10)
 		} else {
-			doc = readHomeDocument(src.Home, root, rel, scope, 16<<10)
+			doc = readHomeDocument(src.home, root, rel, scope, 16<<10)
 		}
 		if doc != nil {
 			d.Rules = append(d.Rules, *doc)
@@ -181,23 +208,23 @@ func (src ContextSources) Collect(ctx context.Context, s *proto.Session) (*Conte
 	}
 	seenSkills := map[string]bool{}
 	addSkills := func(root, rel, scope string) {
-		d.skills(ctx, src.Home, root, rel, scope, seenSkills)
+		d.skills(ctx, src.home, root, rel, scope, seenSkills)
 	}
 	var configs []string
 	switch s.Agent {
 	case "agy":
-		global := filepath.Join(src.Home, ".gemini")
+		global := filepath.Join(src.home, ".gemini")
 		rule(global, "GEMINI.md", "global")
-		if isAssistant && src.AssistantDir != cwd {
-			rule(src.AssistantDir, "AGENTS.md", "assistant")
-			addSkills(src.AssistantDir, ".agents/skills", "assistant")
-			addSkills(src.AssistantDir, ".claude/skills", "assistant")
+		if isAssistant && src.assistantDir != cwd {
+			rule(src.assistantDir, "AGENTS.md", "assistant")
+			addSkills(src.assistantDir, ".agents/skills", "assistant")
+			addSkills(src.assistantDir, ".claude/skills", "assistant")
 		}
-		if isAssistant && cwd != src.AssistantDir {
+		if isAssistant && cwd != src.assistantDir {
 			scope = "workspace"
 		}
 		if conv, _, ok := agyswarm.ExtractConversationID(s.SessionID, s.SourceInstanceID); ok && isAssistant {
-			policies := filepath.Join(src.Profile, "persona-supervision")
+			policies := filepath.Join(src.profile, "persona-supervision")
 			if filepath.Join(policies, conv) == cwd {
 				scope = "supervision"
 			} else {
@@ -209,46 +236,452 @@ func (src ContextSources) Collect(ctx context.Context, s *proto.Session) (*Conte
 			rule(cwd, "GEMINI.md", scope)
 		}
 		addSkills(global, "skills", "user")
-		addSkills(src.Profile, "builtin/skills", "builtin")
+		addSkills(src.profile, "builtin/skills", "builtin")
 		addSkills(cwd, ".agents/skills", scope)
 		addSkills(cwd, ".claude/skills", scope)
 	case "codex":
-		rule(src.Profile, "AGENTS.md", "global")
-		if cwd != src.Profile {
+		rule(src.profile, "AGENTS.md", "global")
+		if cwd != src.profile {
 			rule(cwd, "AGENTS.md", scope)
 		}
-		addSkills(src.Profile, "skills", "user")
-		addSkills(src.Profile, "skills/.system", "builtin")
+		addSkills(src.profile, "skills", "user")
+		addSkills(src.profile, "skills/.system", "builtin")
 		addSkills(cwd, ".agents/skills", scope)
-		configs = []string{filepath.Join(src.Profile, "config.toml")}
+		configs = []string{filepath.Join(src.profile, "config.toml")}
 	case "claude":
-		global := cmp.Or(src.Profile, filepath.Join(src.Home, ".claude"))
+		global := cmp.Or(src.profile, filepath.Join(src.home, ".claude"))
 		rule(global, "CLAUDE.md", "global")
 		if cwd != global {
 			rule(cwd, "CLAUDE.md", scope)
 		}
 		addSkills(global, "skills", "user")
 		addSkills(cwd, ".claude/skills", scope)
-		configs = []string{usagequota.ClaudeGlobalConfigPath(src.Home, src.Profile), filepath.Join(cwd, ".mcp.json")}
+		configs = []string{usagequota.ClaudeGlobalConfigPath(src.home, src.profile), filepath.Join(cwd, ".mcp.json")}
 	default:
 		return d, nil
 	}
 	if isAssistant {
-		d.MemoryIndex = readHomeDocument(src.Home, src.MemoryDir, MemoryIndexName, "assistant", 8<<10)
+		d.MemoryIndex = readHomeDocument(src.home, src.memoryDir, MemoryIndexName, "assistant", 8<<10)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if src.transcriptPath != "" {
+		d.collectInjections(ctx, s.Agent, src.transcriptPath)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if isAssistant && !src.visitor && s.Agent != "agy" && src.discoverMCP != nil && !hasPersonaMCPTools(src.tools, src.deferred) {
+		discoverCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		res, err := src.discoverMCP(discoverCtx, assistantwire.MCPToolsQuery{
+			SessionID:            wireids.SessionID(cmp.Or(src.canonicalSession, s.SessionID)),
+			Assistant:            true,
+			CallerCwd:            s.Cwd,
+			WithVisibility:       true,
+			WithSOTASurface:      true,
+			WithSOTASurfaceScene: true,
+		})
+		cancel()
+		if err == nil && res.Error == "" && len(res.Tools) > 0 {
+			eager, lazy := PersonaMCPTools(res)
+			src.tools = append(append([]string(nil), src.tools...), eager...)
+			src.deferred = append(append([]string(nil), src.deferred...), lazy...)
+		}
 	}
 	d.servers(src, s, configs)
 	d.limitResponse()
 	return d, ctx.Err()
 }
 
+func hasPersonaMCPTools(tools ...[]string) bool {
+	for _, list := range tools {
+		for _, name := range list {
+			if strings.HasPrefix(name, "mcp__persona__") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// PersonaMCPTools projects an MCP tools discovery reply into eager and lazy
+// mcp__persona__<tool> identifiers so mounted assistant tools appear alongside
+// configured servers in contextDetail.MCPServers.
+func PersonaMCPTools(res assistantwire.MCPToolsReply) (eager, lazy []string) {
+	for _, tool := range res.Tools {
+		name := compat.MCPToolIdentity(tool.Name)
+		if !proto.ValidContextIdentifier(name) || privateSetting.MatchString(name) {
+			continue
+		}
+		qualified := "mcp__persona__" + name
+		if res.Folding && tool.DeferLoading {
+			lazy = append(lazy, qualified)
+		} else {
+			eager = append(eager, qualified)
+		}
+	}
+	if res.Folding && len(lazy) > 0 {
+		eager = append(eager, "mcp__persona__persona_tools_search", "mcp__persona__persona_tool_call")
+	}
+	if res.CodeMode {
+		eager = append(eager, "mcp__persona__code_exec")
+	}
+	return eager, lazy
+}
+
+const (
+	maxTranscriptScanBytes = 2 << 20
+	maxTranscriptScanLines = 256
+	maxRuntimeInjections   = 8
+	runtimeInjectionLimit  = 16 << 10
+	// Reserve headroom below proto.ContextDetailLimit for logical-history segment metadata.
+	contextDetailHeadroom = 256
+)
+
+var agyContextResourceLabelRe = lazyre.New(`(?m)^Content of persona-context://[^\s<>]+:\r?\n`)
+
+func (d *contextDetail) collectInjections(ctx context.Context, agent, path string) {
+	if !filepath.IsAbs(path) {
+		return
+	}
+	rawUser, hitLimit := readFirstTurnUserText(ctx, agent, path)
+	if hitLimit {
+		d.Truncated = true
+	}
+	if rawUser == "" {
+		return
+	}
+	if agent == "agy" {
+		rawUser = unwrapAgyUserRequest(rawUser)
+	}
+	blocks, _ := compat.FindLeadingContextBlocks(rawUser)
+	if len(blocks) == 0 {
+		return
+	}
+	if len(blocks) > maxRuntimeInjections {
+		blocks = blocks[:maxRuntimeInjections]
+		d.Truncated = true
+	}
+	for i, b := range blocks {
+		if ctx.Err() != nil {
+			return
+		}
+		attrs := parseContextTagAttrs(b.Attrs())
+		rawBlock := rawUser[b.Start():b.End()]
+		rawBody := strings.TrimSpace(rawUser[b.OpenEnd():b.CloseAt()])
+		kind := normalizeInjectionKind(attrs["kind"])
+		title := cutPreview(strings.TrimSpace(cleanPreview(attrs["title"])), 160)
+		cleanBody := strings.TrimSpace(cleanPreview(rawBody))
+		desc := injectionDescription(kind, attrs)
+		preview := cutPreview(cleanBody, runtimeInjectionLimit)
+		d.Injections = append(d.Injections, contextDocument{
+			ID:              fmt.Sprintf("runtime-injection-%d", i),
+			Label:           title,
+			Scope:           "runtime",
+			Kind:            kind,
+			Description:     desc,
+			EstimatedTokens: transcript.EstimateTokens(int64(len(rawBlock))),
+			Preview:         preview,
+			Truncated:       len(rawBody) > runtimeInjectionLimit || len(cleanBody) > runtimeInjectionLimit,
+		})
+	}
+}
+
+func unwrapAgyUserRequest(raw string) string {
+	s := strings.TrimSpace(raw)
+	if start := strings.Index(s, "<USER_REQUEST>"); start >= 0 {
+		body := s[start+len("<USER_REQUEST>"):]
+		if end := strings.LastIndex(body, "</USER_REQUEST>"); end >= 0 {
+			body = body[:end]
+		}
+		s = strings.TrimSpace(body)
+	}
+	return strings.TrimSpace(agyContextResourceLabelRe.ReplaceAllString(s, ""))
+}
+
+func normalizeInjectionKind(raw string) string {
+	kind := strings.ToLower(strings.TrimSpace(raw))
+	if kind == "" {
+		return "snapshot"
+	}
+	if !proto.ValidContextIdentifier(kind) || privateSetting.MatchString(kind) {
+		return "context"
+	}
+	return kind
+}
+
+func injectionDescription(kind string, attrs map[string]string) string {
+	if kind != "engine-switch" {
+		return ""
+	}
+	from := sanitizeTokenAttr(attrs["from"])
+	to := sanitizeTokenAttr(attrs["to"])
+	model := sanitizeTokenAttr(attrs["model"])
+	var parts []string
+	if from != "" && to != "" {
+		parts = append(parts, from+" -> "+to)
+	}
+	if model != "" {
+		parts = append(parts, model)
+	}
+	return strings.Join(parts, " · ")
+}
+
+func sanitizeTokenAttr(v string) string {
+	v = strings.TrimSpace(v)
+	if v == "" || !proto.ValidContextIdentifier(v) || privateSetting.MatchString(v) {
+		return ""
+	}
+	return v
+}
+
+func parseContextTagAttrs(raw string) map[string]string {
+	attrs := map[string]string{}
+	s := raw
+	for len(s) > 0 {
+		s = strings.TrimLeft(s, " \t\r\n")
+		if s == "" {
+			break
+		}
+		eq := strings.IndexByte(s, '=')
+		if eq <= 0 {
+			break
+		}
+		key := strings.ToLower(strings.TrimSpace(s[:eq]))
+		s = strings.TrimLeft(s[eq+1:], " \t\r\n")
+		if s == "" {
+			break
+		}
+		var val string
+		if s[0] == '"' || s[0] == '\'' {
+			quote := s[0]
+			s = s[1:]
+			end := strings.IndexByte(s, quote)
+			if end < 0 {
+				break
+			}
+			val = s[:end]
+			s = s[end+1:]
+		} else {
+			end := strings.IndexAny(s, " \t\r\n")
+			if end < 0 {
+				val = s
+				s = ""
+			} else {
+				val = s[:end]
+				s = s[end:]
+			}
+		}
+		if key != "" && proto.ValidContextIdentifier(key) {
+			attrs[key] = val
+		}
+	}
+	return attrs
+}
+
+func readFirstTurnUserText(ctx context.Context, agent, path string) (string, bool) {
+	rootDir := filepath.Dir(path)
+	base := filepath.Base(path)
+	dir, err := os.OpenRoot(rootDir)
+	if err != nil {
+		return "", false
+	}
+	defer dir.Close()
+	info, err := dir.Lstat(base)
+	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+		return "", false
+	}
+	f, err := dir.Open(base)
+	if err != nil {
+		return "", false
+	}
+	defer f.Close()
+	actual, err := f.Stat()
+	if err != nil || !os.SameFile(info, actual) {
+		return "", false
+	}
+	reader := bufio.NewReaderSize(io.LimitReader(f, maxTranscriptScanBytes+1), 32<<10)
+	var bytesRead int
+	for lineNo := 0; lineNo < maxTranscriptScanLines; lineNo++ {
+		if ctx.Err() != nil {
+			return "", false
+		}
+		line, err := reader.ReadBytes('\n')
+		bytesRead += len(line)
+		if bytesRead > maxTranscriptScanBytes {
+			return "", true
+		}
+		trimmed := strings.TrimSpace(string(line))
+		if trimmed != "" {
+			if text, ok := extractFirstTurnUserLine(agent, []byte(trimmed)); ok {
+				return strings.ToValidUTF8(text, ""), false
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+	return "", false
+}
+
+func extractFirstTurnUserLine(agent string, line []byte) (string, bool) {
+	switch agent {
+	case "codex":
+		return extractCodexUserLine(line)
+	case "claude":
+		return extractClaudeUserLine(line)
+	case "agy":
+		return extractAgyUserLine(line)
+	default:
+		return "", false
+	}
+}
+
+func extractCodexUserLine(line []byte) (string, bool) {
+	var row struct {
+		Type    string          `json:"type"`
+		Payload json.RawMessage `json:"payload"`
+	}
+	if json.Unmarshal(line, &row) != nil {
+		return "", false
+	}
+	switch row.Type {
+	case "event_msg":
+		var payload struct {
+			Type    string `json:"type"`
+			Message string `json:"message"`
+			Item    *struct {
+				Type    string `json:"type"`
+				Content []struct {
+					Type string `json:"type"`
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"item"`
+		}
+		if json.Unmarshal(row.Payload, &payload) != nil {
+			return "", false
+		}
+		if payload.Type == "item_completed" && payload.Item != nil && payload.Item.Type == "UserMessage" {
+			var parts []string
+			for _, c := range payload.Item.Content {
+				if (c.Type == "text" || c.Type == "input_text") && strings.TrimSpace(c.Text) != "" {
+					parts = append(parts, c.Text)
+				}
+			}
+			if len(parts) > 0 {
+				return strings.Join(parts, "\n"), true
+			}
+		}
+		if payload.Type == "user_message" && strings.TrimSpace(payload.Message) != "" {
+			return payload.Message, true
+		}
+	case "response_item":
+		var payload struct {
+			Type    string `json:"type"`
+			Role    string `json:"role"`
+			Content []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+		}
+		if json.Unmarshal(row.Payload, &payload) != nil || payload.Type != "message" || payload.Role != "user" {
+			return "", false
+		}
+		var parts []string
+		for _, c := range payload.Content {
+			if (c.Type == "input_text" || c.Type == "text") && strings.TrimSpace(c.Text) != "" {
+				parts = append(parts, c.Text)
+			}
+		}
+		if len(parts) == 0 {
+			return "", false
+		}
+		joined := strings.TrimSpace(strings.Join(parts, "\n"))
+		if isCodexBoilerplateMessage(joined) {
+			return "", false
+		}
+		return joined, true
+	}
+	return "", false
+}
+
+func isCodexBoilerplateMessage(text string) bool {
+	if compat.HasContextTag(text) {
+		return false
+	}
+	return strings.HasPrefix(text, "<environment_context>") ||
+		strings.HasPrefix(text, "<permissions instructions>") ||
+		strings.HasPrefix(text, "<INSTRUCTIONS>") ||
+		strings.HasPrefix(text, "# AGENTS.md instructions")
+}
+
+func extractClaudeUserLine(line []byte) (string, bool) {
+	var row struct {
+		Type        string `json:"type"`
+		IsMeta      bool   `json:"isMeta"`
+		IsSidechain bool   `json:"isSidechain"`
+		Message     struct {
+			Role    string          `json:"role"`
+			Content json.RawMessage `json:"content"`
+		} `json:"message"`
+	}
+	if json.Unmarshal(line, &row) != nil || row.Type != "user" || row.IsMeta || row.IsSidechain {
+		return "", false
+	}
+	if len(row.Message.Content) == 0 {
+		return "", false
+	}
+	var asString string
+	if json.Unmarshal(row.Message.Content, &asString) == nil {
+		if strings.TrimSpace(asString) != "" {
+			return asString, true
+		}
+		return "", false
+	}
+	var blocks []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(row.Message.Content, &blocks) != nil {
+		return "", false
+	}
+	var parts []string
+	for _, b := range blocks {
+		if b.Type == "text" && strings.TrimSpace(b.Text) != "" {
+			parts = append(parts, b.Text)
+		}
+	}
+	if len(parts) == 0 {
+		return "", false
+	}
+	return strings.Join(parts, "\n"), true
+}
+
+func extractAgyUserLine(line []byte) (string, bool) {
+	var row struct {
+		Type    string `json:"type"`
+		Source  string `json:"source"`
+		Content string `json:"content"`
+	}
+	if json.Unmarshal(line, &row) != nil {
+		return "", false
+	}
+	if row.Type != "USER_INPUT" && row.Type != "CORTEX_STEP_TYPE_USER_INPUT" {
+		return "", false
+	}
+	if strings.EqualFold(strings.TrimSpace(row.Source), "SYSTEM") || strings.TrimSpace(row.Content) == "" {
+		return "", false
+	}
+	return row.Content, true
+}
+
 // Charge JSON escaping as well as text bytes. Keep the index searchable
 // when bodies do not fit, leaving room for the response truncation marker.
-func (d *ContextDetail) limitResponse() {
+func (d *contextDetail) limitResponse() {
+	limit := proto.ContextDetailLimit - contextDetailHeadroom
 	raw, _ := json.Marshal(d)
-	if over := len(raw) - proto.ContextDetailLimit; over > 0 {
+	if over := len(raw) - limit; over > 0 {
 		d.Truncated = true
 		over += 32
 		trim := func(doc *contextDocument) {
@@ -269,13 +702,16 @@ func (d *ContextDetail) limitResponse() {
 			d.Skills[i].Description = ""
 		}
 		trim(d.MemoryIndex)
+		for i := len(d.Injections) - 1; i >= 0 && over > 0; i-- {
+			trim(&d.Injections[i])
+		}
 		for i := len(d.Rules) - 1; i >= 0 && over > 0; i-- {
 			trim(&d.Rules[i])
 		}
 	}
 }
 
-func (d *ContextDetail) skills(ctx context.Context, home, root, rel, scope string, seen map[string]bool) {
+func (d *contextDetail) skills(ctx context.Context, home, root, rel, scope string, seen map[string]bool) {
 	if !filepath.IsAbs(root) {
 		return
 	}
@@ -338,7 +774,7 @@ func (d *ContextDetail) skills(ctx context.Context, home, root, rel, scope strin
 	}
 }
 
-func (d *ContextDetail) servers(src ContextSources, s *proto.Session, configs []string) {
+func (d *contextDetail) servers(src ContextSources, s *proto.Session, configs []string) {
 	byName := map[string]*contextServer{}
 	server := func(name string) *contextServer {
 		if !proto.ValidContextIdentifier(name) || privateSetting.MatchString(name) {
@@ -353,14 +789,14 @@ func (d *ContextDetail) servers(src ContextSources, s *proto.Session, configs []
 		}
 		return byName[name]
 	}
-	if s.Agent == "agy" && filepath.IsAbs(src.Profile) {
-		visitSchemas(src.Profile, func(summary proto.ContextMCPServer, names []string) {
+	if s.Agent == "agy" && filepath.IsAbs(src.profile) {
+		visitSchemas(src.profile, func(summary proto.ContextMCPServer, names []string) {
 			if m := server(summary.Name); m != nil {
 				m.Lazy = names
 			}
 		}, true)
 	}
-	for i, tools := range [][]string{src.Tools, src.Deferred} {
+	for i, tools := range [][]string{src.tools, src.deferred} {
 		for _, name := range tools[:min(1024, len(tools))] {
 			rest, ok := strings.CutPrefix(name, "mcp__")
 			host, tool, found := strings.Cut(rest, "__")

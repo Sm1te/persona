@@ -12,7 +12,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -38,7 +40,7 @@ func codexStartPorts() codexstart.Ports {
 // The parsing core lives in codexstart; this wrapper rebuilds the wire params
 // map the live app-server call and the tests consume.
 func codexStartParams(argv []string, cwd string, e modelExecution) (params map[string]any, endpoint string) {
-	argv = withoutCodexDefaultModel(argv)
+	argv = codexstart.WithoutDefaultModel(argv)
 	plan := codexstart.PlanArgs(argv, cwd, codexstart.NewExecution(e.Model, e.Effort, e.ServiceTier), codexStartPorts())
 	if !plan.OK() {
 		return nil, ""
@@ -63,7 +65,7 @@ func codexStartParams(argv []string, cwd string, e modelExecution) (params map[s
 }
 
 func shouldPrepareCodexThread(argv []string, cwd string, runs modelExecution, dedicatedInstructions bool) bool {
-	return codexstart.ShouldPrepare(withoutCodexDefaultModel(argv), cwd,
+	return codexstart.ShouldPrepare(codexstart.WithoutDefaultModel(argv), cwd,
 		codexstart.NewExecution(runs.Model, runs.Effort, runs.ServiceTier), dedicatedInstructions, codexStartPorts())
 }
 
@@ -102,7 +104,7 @@ func (n *Node) readyStartRemote(home, endpoint string) *codexRemote {
 
 func codexDaemonNeedsStart(ctx context.Context, socket string) bool {
 	return codexstart.DaemonNeedsStart(ctx, socket, codexstart.SocketProbePorts{
-		ResolveSocket: codexSocketPath,
+		ResolveSocket: codexdaemon.SocketPath,
 		Lstat:         os.Lstat,
 		Private:       privateSocket,
 		Refused:       codexSocketRefused,
@@ -137,12 +139,12 @@ func (n *Node) startEffortRemote(ctx context.Context, home, endpoint, exe string
 			// Load the launcher's shell environment, then restore the selected Codex home and the
 			// 1Password CLI guard after interactive rc files run.
 			restore := []string{"CODEX_HOME=" + home}
-			if opGuardActive(n.dir) {
-				restore = append(restore, opGuardEnvList(n.dir)...)
-				restore = append(restore, opGuardBinCarrierEnv+"="+opGuardBinDir(n.dir))
+			if secgate.OpGuardActive(n.dir) {
+				restore = append(restore, secgate.OpGuardEnvList(n.dir)...)
+				restore = append(restore, secgate.OpGuardBinCarrierEnv+"="+secgate.OpGuardBinDir(n.dir))
 			}
 			shell := codexStartShellProgram()
-			plan := codexstart.PlanDaemonCommand(shell, shellFlag(shell), codexShellRestoreEnv, opGuardShellRestorePathSnippet,
+			plan := codexstart.PlanDaemonCommand(shell, shellFlag(shell), codexShellRestoreEnv, secgate.OpGuardShellRestorePathSnippet,
 				"persona-codex-daemon", daemonDir, exe, restore)
 			cmd = exec.CommandContext(ctx, plan.Program(), plan.Args()...)
 			daemonExtraEnv = plan.ExtraEnv()

@@ -64,7 +64,7 @@ func (n *Node) handleLarkCLIReadonlyCheck(ctx context.Context, c net.Conn, req s
 			return refuse("node-larkgate.runtime_denied")
 		}
 	}
-	if req.Guest || n.awaitStateLoaded(ctx) != nil || n.guestCaller(c) || n.closedRuntimeWorkerCaller(c) ||
+	if req.Guest || !n.localOwner(ctx, c) ||
 		len(req.Input) > 1<<20 || json.Unmarshal(req.Input, &in) != nil || !filepath.IsAbs(in.Cwd) {
 		return refuse("node-larkgate.runtime_denied")
 	}
@@ -141,6 +141,11 @@ func (n *Node) serveLarkCLIApproval(w http.ResponseWriter, r *http.Request, key 
 	}
 	if decision == "deny" {
 		reply.Reason = i18n.T(i18n.From(r.Context()), "node-larkgate.runtime_denied")
+		return
+	}
+	// Pre-exec shim boundary: checks inherited X-Persona-Outbound-Action-ID for wrapper-spawned lark-cli doc writes.
+	if reason, deny := n.docWriteRedirect(r.Context(), key.session, in.Cwd, command, larkgateport.NormalizeOutboundActionID(r.Header.Get("X-Persona-Outbound-Action-ID"))); deny {
+		reply.Reason = reason
 		return
 	}
 	confirmWrites := key.space || key.remote || n.isRemoteRuntimeSession(key.session) || identity.InSpace(in.Cwd)

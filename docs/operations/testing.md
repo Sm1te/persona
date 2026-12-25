@@ -281,8 +281,9 @@ not by a plain docs/web/server edit. The default `full=true` always includes it.
 caches on dispatched branches are read-only except for the cache-writing paths explicitly restricted to `main`, and no credentials
 are stored. Server Go and Robolectric caches restore with `actions/cache/restore` and save only on a `workflow_dispatch` of `main`
 (`scripts/ci/test_shards.py`, `scripts/ci/test_android_shards.py`), so branch runs cannot push main's entries out of the
-repository's 10 GB cache. The initial SPM/runtime download makes a cold Apple run materially slower. Cache and parallelization work remains
-tracked in #1214; cache-based test substitution is not allowed.
+repository's 10 GB cache. The build job drops the Go entries it did not use before it saves (`scripts/ci/trim-go-cache.sh`), or
+its cache would grow by about 0.5 GB with every run. The initial SPM/runtime download makes a cold Apple run materially slower.
+Cache and parallelization work remains tracked in #1214; cache-based test substitution is not allowed.
 
 To check the iOS deployment floor (#10261), dispatch **Apple CI** with lane **ios18**
 (`gh workflow run apple-test.yml -f lane=ios18`). The regular CI workflow continues to select `ios`.
@@ -461,6 +462,33 @@ package set and 1800 s when the run reaches a partitioned package, the large-res
 tests; vet gets 300 s or 600 s respectively, and a heavy run caps vet at two package builds while the shard warms and
 lists its large test binaries. `scripts/ci/server-shards.py` owns those thresholds from the same partition data as the
 test run; the inner Go test timeout remains 10 m.
+
+### Opt-in scale benchmarks for four read paths
+
+The to-do projection/filter, conversation index/catalog projection, tray poll and KB scan/cache/stat paths have
+deterministic synthetic benchmarks under their owning packages (`BenchmarkHotPathScale*`, #40352). They use only
+in-memory rows or files under `t.TempDir()`, with English-only generated text. Ordinary `go test` runs the small
+`TestHotPathScaleSmoke` cases and never constructs the large fixtures; `-short` makes those smoke cases smaller. The
+benchmarks report allocations and do not assert an absolute wall-clock threshold.
+
+They are deliberately **not** part of `full.sh`, `all`, the affected Go shards or an unrelated PR's checks. Run them
+explicitly, through the same bounded Go runner used for other targeted verification, after changing one of the paths:
+
+```sh
+python3 scripts/test/hot_path_benchmarks.py plan                 # groups selected by this branch's diff
+python3 scripts/test/hot_path_benchmarks.py plan --group kb      # one group, without running Go
+python3 scripts/test/hot_path_benchmarks.py run --scale small    # selected groups at the small benchmark scale
+python3 scripts/test/hot_path_benchmarks.py run --group todo --benchtime=10x
+python3 scripts/test/hot_path_benchmarks.py run --group kb --kb-entries=200000 --benchtime=1x
+```
+
+The default benchmark scale is 10,000 rows or documents (KB also has a 1,000-row small scale). Per-path overrides are
+`PERSONA_TODO_BENCH_ITEMS`, `PERSONA_CATALOG_BENCH_SESSIONS`, `PERSONA_TRAY_BENCH_TODOS` and
+`PERSONA_KB_BENCH_ENTRIES`; each accepts 1–200,000. The KB upper bound is explicit because creating and scanning that
+many files costs time and disk; use the small scale for a quick before/after comparison. `plan` prints the exact
+`go test -run '^TestHotPathScaleSmoke$' -bench '^BenchmarkHotPathScale' -benchmem` command for the selected packages.
+A changed adapter in a controlled root package can name the group explicitly when its owning subpackage benchmark is
+the useful comparison.
 
 ## Count ratchets
 
@@ -1376,7 +1404,7 @@ After the plan, an `INFO` line names the CI lanes the change selects that check-
 
 Without `--base`, the base is the clone's default branch, read from local refs only (it works offline): `origin/HEAD` if it points at a commit, else `origin/main`, else `origin/master`. With none of them it stops with exit 2 and says how to fix it (`git fetch origin` then `git remote set-head origin --auto`, or `--base <ref>`).
 
-`--all` also runs all `scripts/**/test_*.py` like CI’s Scripts tests job (the same `find`; it skips only tests already covered by dedicated checks: `test_external_service_refs.py`, `test_sdk_bundle.py`, `test_extension_schema.py`, and the four `scripts/app/test_android_*` suites the Android check runs (`test_android_i18n_check.py`, `test_android_token_baseline.py`, `test_android_motion_baseline.py`, `test_android_slot_order.py`), see `script_test_add`; update this skip list when renaming or removing dedicated checks). They run sequentially in one check, each suite from its own directory with its own `CHECK_FAST_TIMEOUT_OTHER`. One failure does not stop the rest; the final summary lists failed and timed-out files. A `test_*.py` that never mentions `unittest` is a verification script, not a suite: like CI (`scripts/ci/python-tests.py`), check-fast prints `SKIP <path> (not a unittest suite)` for it instead of running it, in diff mode too (`python -m unittest` runs no tests there and exits 5, "NO TESTS RAN", from Python 3.12); `scripts/test/test_check_fast.py` compares the `--all` selection with CI's.
+`--all` also runs all `scripts/**/test_*.py` like CI’s Scripts tests job (the same `find`; it skips only tests already covered by dedicated checks: `test_external_service_refs.py`, `test_sdk_bundle.py`, `test_extension_schema.py`, and the four `scripts/app/test_android_*` suites the Android check runs (`test_android_i18n_check.py`, `test_android_token_baseline.py`, `test_android_motion_baseline.py`, `test_android_slot_order.py`), see `script_test_add`; update this skip list when renaming or removing dedicated checks). They run sequentially in one check, each suite from its own directory with its own `CHECK_FAST_TIMEOUT_OTHER`. One failure does not stop the rest; the final summary lists failed and timed-out files. A `test_*.py` that never mentions `unittest`, or mentions it without `TestCase` or `unittest.main` (a helper that only imports `unittest.mock`), is a verification script or helper, not a suite: like CI (`scripts/ci/python-tests.py`), check-fast prints `SKIP <path> (not a unittest suite)` for it instead of running it, in diff mode too (`python -m unittest` runs no tests there and exits 5, "NO TESTS RAN", from Python 3.12); `scripts/test/test_check_fast.py` compares the `--all` selection with CI's.
 
 Path mapping (a new mapping is a rule in check-fast's per-path table, `scripts/ci/check_fast_map.py`; `scripts/test/check-fast.sh` adds only what it finds at run time, such as the Go tests that read a changed fixture, and the frozen-migration and fixed-sleep checks, which also follow a rename):
 
@@ -1821,13 +1849,6 @@ xcrun simctl launch --terminate-running-process $SIM <bundle id> \
   UI suite `PushInterceptsUITests` (`TEST_RUNNER_PERSONA_MOCK_HUB`; it switches push grading itself and puts it back) taps the entry, checks P1's rows with P2 folded, checks the tray opens above the action bar's row at the bar's width with Needs You and In Progress on the entry's row (`midY` within 0.5 pt) and that Needs You's tray takes its place, one at a time (#8223), opens P2, follows the linked row to its to-do, and checks there is no entry with push grading off, light and dark; `TEST_RUNNER_PERSONA_SHOTS=<dir>` keeps `held-pushes-<light|dark>-<entry|tray|p2-folded|p2-open|source|ln-off>.png` (`p2-folded` when the folded P2 header is below the tray's fold).
 - Main-chat model choice screenshots (#6542, #7857): start the mock with `MOCK_MODEL_PICK=1` so `features` carries `assistant_model_pick` and the main conversation's launchers (`?purpose=assistant`) list Claude Code (Opus on the Main Chat default, with Fable, Sonnet 5.5 and Haiku 5.5 among its models), a launcher that fixes its own model, a direct API and Codex, plus unavailable entries; `PUT`/`DELETE /api/v1/assistant/conversations/<id>/model` keep or drop the conversation's own pick; `GET /mock/model_pick` lists every PUT and DELETE since the mock started, and `?reset=1` also drops every conversation's pick (the list is kept). UI suite `AssistantModelPickerUITests` (`TEST_RUNNER_PERSONA_MOCK_HUB`, `TEST_RUNNER_PERSONA_SHOTS=<dir>`) opens the main conversation, opens the composer menu's Change Model… sheet, picks Haiku and checks the button renames and the hub records the PUT, light and dark; it keeps `model-picker-<1-entry|2-menu|3-sheet|4-picked>-<light|dark>.png`. Without `MOCK_MODEL_PICK` (or `PERSONA_MOCK_HUB`) it skips rather than fails.
 - Main-chat Codex Speed (#10244): with the same `MOCK_MODEL_PICK=1`, `GET /mock/model_pick?reset=1&speed=idle|working|no-tier|ack|pending|refusal|timeout` makes the main conversation a Codex chat with its own model pick. Every case except `no-tier` advertises Standard and Fast and starts acknowledged at Standard. `ack` answers a speed POST without changing the session until `GET /mock/model_pick?speed_ack=1`; `pending` holds the POST itself for up to 15 seconds so the menu can show why its actions are disabled, and the same acknowledgment releases it. `refusal` returns 409 and `timeout` an immediate 504 with `code: "timeout"`, neither changing the acknowledged tier. `speed_requests` in the same response records each fixture `/modes` call as `{method, path, body}`, including an effort change; a reset without `speed` restores the ordinary Claude model-picker fixture and clears that log. Summary rows omit both speed fields as the hub's do, exercising detail preservation. `AssistantModelPickerUITests` covers Standard → Fast → Standard, working/effort independence, no tiers, pending and delayed acknowledgment and both failures; `TEST_RUNNER_PERSONA_SHOTS=<dir>` keeps `model-picker-speed-<idle|working>-<light|dark>.png` and, at the largest accessibility text size, `model-picker-speed-<idle|working>-largest-<light|dark>.png`.
-- Expired prompt cache line (#18249): `MOCK_PROMPT_CACHE=1` makes MacBook's PR review Agent
-  (`macbook/a1f3c2d4-0000-4000-8000-000000000006`) idle on Opus 5.5 with a 320k context whose hour's cache expired
-  twenty minutes ago, so its chat shows the line with the extra cost; `=noprice` puts it on a model the catalog has no
-  price for (tokens only), `=five` and `=unreported` change the lifetime (`scripts/mock/prompt_cache_mock.py`).
-  `=soon` keeps the cache warm until `MOCK_PROMPT_CACHE_IN` seconds (default 120) after the mock starts: the open chat
-  shows no line first and the line by itself at that time. `PersonaTests/PromptCacheNoteTests` hosts the note and checks
-  the same timing (nothing before the expiry, the line at it, a newer reply hiding it until the new expiry).
 - Dark: `xcrun simctl ui $SIM appearance dark`.
 - A background task that reports back after a newer answer (#9140): `MOCK_WAKE_AFTER_ANSWER=1` makes Persona's main conversation one where three background checks were started, another question was asked and answered in full, and each check's notification then woke the assistant (three `wake` notices with no message of the user's). The answer to the second question stays on screen and each woken turn follows under its notice, with its own work line.
 - `MOCK_TOPBAR=1|3|long`: sub-Agents of the weather-widget session for the chat header's status line (`docs/archive/apple/plan-chat-topbar.md`): `1` one running and one ended (`-openAgent tb1` reads it, with a conversation); `3` three running (`tb3` newest); `long` a sub-Agent title of about 40 characters and a very long tab name (truncation). Add `-holdChromeOpen YES` so the header does not fold before the screenshot.
@@ -2958,6 +2979,35 @@ profile and loopback port, and drives Persona's own Orca host and client against
   as agy (`exec -a agy cat`, holding the same lock) gets one in a second terminal: it shows on the screen, and the
   send is confirmed once the conversation records it. Skipped without `agy` (`PERSONA_ORCA_ISO_AGY`, else `PATH`) or
   `flock`.
+- **A chat's waiting messages** (#41192, `TestOrcaIsolatedChatQueue` in
+  `server/internal/node/agentexec/termhost/orcahost/bridge_queue_iso_test.go`): a chat whose agent is a stand-in the test
+  binary plays (`orcaisotest.ChatAgent`: no model, no account, no network), once as an agent that takes a message into its
+  running turn and once as one that does not. Through the Orca bridge, messages sent while it works wait and are listed;
+  one is taken back with its picture, two change places, the next is sent now, one is sent for the running turn, and a
+  queue held by a stop goes on. Each message reaches the agent once, also one sent again, and shows once. Run it with the
+  command below and `./internal/node/agentexec/termhost/orcahost/` for the package.
+- **Inline visuals** (#41194, `TestOrcaIsolatedVisual` in
+  `server/internal/node/agentexec/termhost/orcahost/visual_iso_test.go`): a chat made without an agent, a page and
+  pictures written into its folder. Orca gives the page and the pictures of that folder, for the chat closed too, and
+  refuses a picture elsewhere, a link to one, a page that is gone and a chat it does not have. Run it with the command
+  below and `./internal/node/agentexec/termhost/orcahost/` for the package.
+- **Real bots** (#41200, `TestOrcaIsolatedBots` in
+  `server/internal/node/agentexec/termhost/orcahost/bots_iso_test.go`): seeds two bots with non-Latin names (folders
+  `bot` and `bot-2`, both Home Chats titled `"Home"`, one paused) into the throwaway profile before Orca's first start
+  (`orcaisotest.WithBots`), with a stand-in playing each bot's agent (`orcaisotest.ChatAgent`: no model, no account, no
+  network). Through the Orca bridge it proves: Home Chats and folder workspaces take each bot's name, the roster
+  reports states and needs, a turn's tool call and output appear in the journal, a chunked `NO_REPLY` written while the
+  chat is watched (`session.watch`) leaves neither `"NO"` nor `"NO_REPLY"` in the open chat, row or roster once the
+  turn ends, and a bot question raises one card whose answer leaves the bot's row at once (while Orca still lists the
+  item as `needs-you`), reaches the bot's chat once, and lets the next question raise its own card. Run it with the
+  command below and `./internal/node/agentexec/termhost/orcahost/` for the package.
+- **Rewinding with files** (#41573, `TestOrcaIsolatedRewindFiles` in
+  `server/internal/node/agentexec/termhost/orcahost/bridge_rewind_iso_test.go`): a chat running `orcaisotest.ChatAgent`
+  edits files across turns in the throwaway Git repository. Through the bridge, `session.rewind` with
+  `code_and_conversation` restores both the conversation and the files (removing a file added in a later turn); while a
+  second chat works in the same folder, a file rewind is refused as `rewind_busy` while a `conversation`-only rewind
+  succeeds and leaves the files untouched. Run it with the command below and
+  `./internal/node/agentexec/termhost/orcahost/` for the package.
 - **Refusal**: metadata of another profile, a socket outside the temporary root, no local socket, or a process with
   another HOME is refused before anything is written (needs no server).
 - **Claude's box probe** (#17042, `server/internal/node/hostorca_iso_claude_test.go`), only with
@@ -2972,10 +3022,11 @@ profile and loopback port, and drives Persona's own Orca host and client against
   suggestion.
 
 Run them, Linux only, with an Orca server install (the directory holding `orcad/orcad-server.js` and
-`runtimes/node-*/bin/node`; Orca 1.4.277 and 1.4.284 checked), from `server/`:
+`runtimes/node-*/bin/node`; Orca 1.4.277, 1.4.284 and 1.4.322 checked, the `orcahost` bridge tests on 1.4.322), from
+`server/`:
 
 ```sh
-PERSONA_ORCA_ISO_SERVER=<Orca server install> go test -tags orcaiso -run OrcaIsolated ./internal/node/ -v -timeout 10m
+PERSONA_ORCA_ISO_SERVER=<Orca server install> go test -tags orcaiso -run OrcaIsolated ./internal/node/ ./internal/node/agentexec/termhost/orcahost/... -v -timeout 10m
 ```
 
 Without the variable the tests skip. Safety:

@@ -83,7 +83,7 @@ class RuntimePathSpec(NamedTuple):
     scope: str = "runtime"
 
 
-BACKUP_POLICY_VERSION = 10
+BACKUP_POLICY_VERSION = 11
 PREVIOUS_WEB = "web.prev/"
 # The Hub generates Manager IDs with six hex digits after m-.
 MANAGER_ID_SUFFIX = "-m-" + "[0-9a-f]" * 6 + "/"
@@ -124,8 +124,10 @@ RUNTIME_PATH_SPECS = (
     RuntimePathSpec("artifacts/", "excluded", False, False, "published_artifacts", "Content-addressed static site blobs for published web pages survive Hub upgrades in place."),
     RuntimePathSpec("extensions/cache/", "excluded", False, False, "extension_cache", "Downloaded extension packages can be fetched again."),
     RuntimePathSpec("extensions/run/", "excluded", False, False, "extension_run", "Extension sockets and work directories are recreated on launch."),
+    RuntimePathSpec("extensions/machine-tools/", "excluded", False, False, "extension_machine_tools", "Links to host-installed tools used by extensions are recreated on launch."),
     RuntimePathSpec("plugins/cache/", "excluded", False, False, "legacy_extension_cache", "Download cache at the former extension location."),
     RuntimePathSpec("plugins/run/", "excluded", False, False, "legacy_extension_run", "Transient process directories at the former extension location."),
+    RuntimePathSpec("plugins/machine-tools/", "excluded", False, False, "legacy_extension_machine_tools", "Links to host-installed tools at the former extension location."),
     RuntimePathSpec("health-assets/catalog/", "excluded", False, False, "health_catalog", "Downloaded public exercise demonstrations survive in place."),
     RuntimePathSpec("managers/*/health-assets/catalog/", "excluded", False, False, "manager_health_catalog", "Downloaded public exercise demonstrations for a local Manager survive in place."),
     RuntimePathSpec("managers/*/cache/", "excluded", False, False, "manager_cache", "Derived images and other rebuildable Manager caches."),
@@ -149,8 +151,10 @@ RUNTIME_PATH_SPECS = (
     RuntimePathSpec("managers/*/update/development-manager/worker-*", "excluded", False, False, "manager_workers", "Per-process Manager worker coordination and staging."),
     RuntimePathSpec("managers/*/extensions/cache/", "excluded", False, False, "manager_extension_cache", "Download cache for a local Manager's extensions."),
     RuntimePathSpec("managers/*/extensions/run/", "excluded", False, False, "manager_extension_run", "Local Manager's transient extension process directories."),
+    RuntimePathSpec("managers/*/extensions/machine-tools/", "excluded", False, False, "manager_extension_machine_tools", "Links to host-installed tools for a local Manager's extensions."),
     RuntimePathSpec("managers/*/plugins/cache/", "excluded", False, False, "manager_legacy_extension_cache", "Download cache at the local Manager's former extension location."),
     RuntimePathSpec("managers/*/plugins/run/", "excluded", False, False, "manager_legacy_extension_run", "Runtime files at the local Manager's former extension location."),
+    RuntimePathSpec("managers/*/plugins/machine-tools/", "excluded", False, False, "manager_legacy_extension_machine_tools", "Links to host-installed tools at the local Manager's former extension location."),
     RuntimePathSpec("uploads/terminal/", "excluded", False, False, "terminal_uploads", "Short-lived terminal paste files are removed by the Node's upload sweep."),
     RuntimePathSpec(".search/", "excluded", False, False, "knowledge_search_index", "Full-text index can be rebuilt from the knowledge files.", "knowledge"),
     RuntimePathSpec(".lock", "excluded", False, False, "knowledge_lock", "Process lock for the active knowledge-base writer.", "knowledge"),
@@ -224,6 +228,7 @@ RUNTIME_PATH_SPECS = (
     RuntimePathSpec("claude-hooks/", "excluded", False, False, "agent_claude_hooks", "Node-generated Claude Code hooks for Agents."),
     RuntimePathSpec("claude-settings.json", "excluded", False, False, "agent_claude_settings", "Node-generated Claude Code fallback settings for Agents."),
     RuntimePathSpec("claude-live-replies/", "excluded", False, False, "claude_live_replies", "Generated integration for displaying live replies in Agent terminals."),
+    RuntimePathSpec("op-guard/", "excluded", False, False, "node_op_guard", "Node-generated 1Password CLI guard for Agent sessions and the owner's per-machine choice the hub sends again."),
     RuntimePathSpec("codex-app-history/", "excluded", False, False, "codex_app_history", "Node-local projection of Codex App transcripts."),
     RuntimePathSpec("codex-start-*/", "excluded", False, False, "codex_start", "Node-local launch handoff for a pending Codex start."),
     RuntimePathSpec("ccd-session-presets.json", "excluded", False, False, "claude_desktop_presets", "Optional Node-local Claude Desktop launch presets."),
@@ -315,8 +320,15 @@ class Progress:
         if self.rate is not None:
             event["bytes_per_second"] = round(self.rate)
         if event.get("bytes_total"):
-            event["percent"] = min(100, 100 * written // event["bytes_total"])
-        elif event.get("item_total") and ("bytes_total" in event or event["step"] == "go_build"):
+            percent = min(100, 100 * written // event["bytes_total"])
+            if (event["step"] == "database_dump" and
+                    event.get("item_done", 0) < event.get("item_total", 0)):
+                # A growing database can pass the old estimate before pg_restore
+                # accepts the dump; only the completed set may reach 100%.
+                percent = min(percent, 99)
+            event["percent"] = percent
+        elif event.get("item_total") and (
+                "bytes_total" in event or event["step"] in ("go_build", "database_dump")):
             event["percent"] = 100 * event["item_done"] // event["item_total"]
         self.last_at = now
         self.send(event)
@@ -672,6 +684,8 @@ def build_artifacts(request, progress):
     run(["go", "generate", "./internal/runtimepkg"], server, env)
     flags = (f'-s -w -X main.version={request["version"]} -X main.channel=release '
              f'-X main.build={request["build"]} -X main.commit={selected["commit"]}')
+    if selected.get("updated_at"):
+        flags += " -X " + shlex.quote("main.commitTime=" + selected["updated_at"])
     if request.get("release_url"):
         flags += " -X " + shlex.quote("main.updateURL=" + request["release_url"])
     tags = (server / "build-tags.txt").read_text().strip()
@@ -1038,6 +1052,36 @@ def backups(request):
     return {"backups": versions}
 
 
+def database_dump_baseline(store, database_count):
+    # Dump sizes from the newest complete snapshot with the same database count
+    # are only a progress estimate. Read manifests and stat artifacts before
+    # quiescing writers; a damaged or incomplete snapshot is simply skipped.
+    try:
+        paths = sorted(store.iterdir(), reverse=True)
+    except OSError:
+        return None
+    dumps = {f"database-{i}.dump" for i in range(database_count)}
+    for path in paths:
+        if not NAME.fullmatch(path.name) or path.is_symlink():
+            continue
+        try:
+            manifest = read_manifest(path)
+            if manifest["databases"] != database_count:
+                continue
+            total = 0
+            for name in manifest["files"]:
+                info = (path / name).lstat()
+                if not stat.S_ISREG(info.st_mode):
+                    raise ValueError("snapshot artifact is not a regular file")
+                if name in dumps:
+                    total += info.st_size
+            if total > 0:
+                return total
+        except (ValueError, OSError, KeyError, TypeError):
+            continue
+    return None
+
+
 def prepare_backup(request, progress=None):
     progress = progress or Progress("applying_backup")
     progress.step("verify_snapshot")
@@ -1079,7 +1123,7 @@ def prepare_backup(request, progress=None):
                 raise ValueError("staged native program checksum mismatch")
             progress.update(item_done=i)
         progress.emit(force=True)
-        result = {"artifacts": str(artifacts)}
+        result = {"artifacts": str(artifacts), "backup_policy_version": m.get("backup_policy_version", 0)}
         if "hub_preflight" in m:
             result["hub_preflight"] = m["hub_preflight"]
         return result
@@ -1967,6 +2011,7 @@ def snapshot(request, progress=None):
     # Recheck under the same lock held through publication. The build and idle
     # wait may have taken place since the early preflight released it.
     with backup_preflight(request) as (scope, databases, database_envs, store, resolved_store, retain):
+        expected_dump_bytes = database_dump_baseline(store, len(database_envs))
         coordination = store / "coordination-pending.json"
         ident = "snapshot-" + datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d%H%M%S%f") + "-" + request["candidate"]["commit"][:12]
         if not NAME.fullmatch(ident):
@@ -1994,6 +2039,10 @@ def snapshot(request, progress=None):
                 else:
                     print("development backup: pausing writers", flush=True)
                     run(backup["quiesce"], timeout=60)
+                    if "quiesced_fd" in request:
+                        os.write(request["quiesced_fd"], b"Q")
+                        if os.read(request["quiesced_ack_fd"], 1) != b"Q":
+                            raise ValueError("hub did not acknowledge external writer quiesce")
                     # A writer could have changed a configured root since preflight.
                     # Decide exclusions against the configuration we actually archive.
                     paused_scope, paused_databases = inventory(request)
@@ -2003,15 +2052,20 @@ def snapshot(request, progress=None):
                     refuse_store_around_roots(scope, resolved_store)
                 # Hooks must stop every DB/file writer in this snapshot's scope,
                 # including independent managers, before returning successfully.
-                progress.step("database_dump", item_done=0, item_total=len(database_envs), bytes_done=0)
+                dump_total = {"bytes_total": expected_dump_bytes} if expected_dump_bytes else {}
+                progress.step("database_dump", item_done=0, item_total=len(database_envs),
+                              bytes_done=0, **dump_total)
                 dumped = 0
                 for i, database_env in enumerate(database_envs):
                     print(f"development backup: database {i}", flush=True)
                     target = temporary / f"database-{i}.dump"
                     # Parsed libpq fields go in the environment, never argv or the receipt.
                     dumped += dump_database(target, database_env, progress, dumped)
-                    progress.update(item_done=i + 1)
-                progress.emit(force=True)
+                    if i + 1 < len(database_envs):
+                        progress.update(item_done=i + 1)
+                # All dumps have passed pg_restore --list; report the real total.
+                progress.update(force=True, item_done=len(database_envs),
+                                bytes_done=dumped, bytes_total=dumped)
                 progress.step("archive_files")
                 # Exclude the store in either spelling, even within a collected tree.
                 print("development backup: configuration and history files", flush=True)

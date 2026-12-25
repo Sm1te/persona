@@ -80,6 +80,13 @@ func TestTodoJourneyHTTPAssemblyStoreless(t *testing.T) {
 	enabled := true
 	mustAssembly(t, settings.PutSetting(ctx, "assistant", assistant.Settings{TodosV2: &enabled}))
 	service := assistant.New(assistant.Options{Hub: assemblyHub{}, Store: func() assistant.Store { return settings }, Modules: []modapi.Module{}})
+	categories := httptest.NewRecorder()
+	service.ServeHTTP(categories, httptest.NewRequest(http.MethodPut, "/api/v1/todos/categories", strings.NewReader(`{"enabled":true,"categories":[{"name":"Review","rules":[{"kind":"keyword","value":"storeless"}]}]}`)))
+	if categories.Code != http.StatusOK {
+		t.Fatalf("PUT categories = %d: %s", categories.Code, categories.Body)
+	}
+	var catalog assistantwire.TodoCategorySettings
+	mustAssembly(t, json.Unmarshal(categories.Body.Bytes(), &catalog))
 	created := httptest.NewRecorder()
 	service.ServeHTTP(created, httptest.NewRequest(http.MethodPost, "/api/v1/todos", strings.NewReader(`{"title":"Storeless journey"}`)))
 	if created.Code != http.StatusOK {
@@ -102,8 +109,53 @@ func TestTodoJourneyHTTPAssemblyStoreless(t *testing.T) {
 		got.NextAction.Action != assistantwire.TodoJourneyActionStartOrPlan || len(got.Graph.Nodes) != 1 {
 		t.Fatalf("storeless journey = %+v", got)
 	}
+	if got.Story == nil || got.Story.Task.ID != got.TodoID || got.Story.Current.Status != "open" || got.Story.LatestChange != nil ||
+		got.Story.Goal.Known || got.Story.Origin.Known || got.Story.CriteriaKnown || got.Story.SourceRevision == "" || got.Story.AsOf.IsZero() ||
+		!got.Story.Task.CategoryKnown || got.Story.Task.Category.CategoryID != catalog.Categories[0].ID {
+		t.Fatalf("storeless story = %+v", got.Story)
+	}
 	if strings.Contains(res.Body.String(), `"summary"`) {
 		t.Fatalf("journey summary field leaked: %s", res.Body)
+	}
+	plain := httptest.NewRecorder()
+	service.ServeHTTP(plain, httptest.NewRequest(http.MethodPost, "/api/v1/todos", strings.NewReader(`{"title":"Unclassified work"}`)))
+	var plainWrite struct {
+		Todo struct {
+			ID string `json:"id"`
+		} `json:"todo"`
+	}
+	mustAssembly(t, json.Unmarshal(plain.Body.Bytes(), &plainWrite))
+	plainRes := httptest.NewRecorder()
+	service.ServeHTTP(plainRes, httptest.NewRequest(http.MethodGet, "/api/v1/todos/"+plainWrite.Todo.ID+"/journey", nil))
+	var plainStory assistantwire.TodoJourney
+	mustAssembly(t, json.Unmarshal(plainRes.Body.Bytes(), &plainStory))
+	if plainStory.Story == nil || !plainStory.Story.Task.CategoryKnown || plainStory.Story.Task.Category.CategoryID != "" {
+		t.Fatalf("known uncategorized task = %+v", plainStory.Story.Task)
+	}
+}
+
+func TestTodoJourneyHTTPUnreadableAskStoreStaysUnknown(t *testing.T) {
+	ctx := context.Background()
+	settings := &assemblyStore{MemStore: &platformtest.MemStore{}}
+	enabled := true
+	mustAssembly(t, settings.PutSetting(ctx, "assistant", assistant.Settings{TodosV2: &enabled}))
+	service := assistant.New(assistant.Options{Hub: assemblyHub{}, Store: func() assistant.Store { return settings }, Modules: []modapi.Module{}, Logf: func(string, ...any) {}})
+	settings.FailKey("assistant.acceptance", errors.New("acceptance temporarily unavailable"))
+	created := httptest.NewRecorder()
+	service.ServeHTTP(created, httptest.NewRequest(http.MethodPost, "/api/v1/todos", strings.NewReader(`{"title":"Unreadable asks"}`)))
+	var write struct {
+		Todo struct {
+			ID string `json:"id"`
+		} `json:"todo"`
+	}
+	mustAssembly(t, json.Unmarshal(created.Body.Bytes(), &write))
+	res := httptest.NewRecorder()
+	service.ServeHTTP(res, httptest.NewRequest(http.MethodGet, "/api/v1/todos/"+write.Todo.ID+"/journey", nil))
+	var got assistantwire.TodoJourney
+	mustAssembly(t, json.Unmarshal(res.Body.Bytes(), &got))
+	if res.Code != http.StatusOK || got.Story == nil || got.Story.PendingDecisionKnown || got.Story.PendingDecision != nil ||
+		!slices.Contains(got.Story.HistoryLimits, assistantwire.TodoJourneyHistoryPendingUnavailable) {
+		t.Fatalf("unreadable ask store became authoritative no-decision: %d %s", res.Code, res.Body)
 	}
 }
 
@@ -136,7 +188,7 @@ func TestTodoJourneyHTTPFreshnessRoleAndSidecarDegradation(t *testing.T) {
 		return res, out
 	}
 	emptyRes, empty := request("full")
-	if emptyRes.Code != http.StatusOK || empty.FreshnessSignals == nil || len(empty.FreshnessSignals) != 0 ||
+	if emptyRes.Code != http.StatusOK || empty.FreshnessSignals == nil || len(empty.FreshnessSignals) != 0 || empty.Story == nil || !empty.Story.PendingDecisionKnown ||
 		!strings.Contains(emptyRes.Body.String(), `"freshness_signals":[]`) || settings.freshnessReads != 1 {
 		t.Fatalf("full no-source journey = %d %s, sidecar reads %d", emptyRes.Code, emptyRes.Body, settings.freshnessReads)
 	}
@@ -148,7 +200,7 @@ func TestTodoJourneyHTTPFreshnessRoleAndSidecarDegradation(t *testing.T) {
 	}
 	scopedRes, scoped := request("scoped")
 	if scopedRes.Code != http.StatusOK || scoped.TodoID != full.TodoID || scoped.Count != full.Count ||
-		scoped.NextAction.Action != full.NextAction.Action || len(scoped.FreshnessSignals) != 0 ||
+		scoped.NextAction.Action != full.NextAction.Action || scoped.Story == nil || scoped.Story.PendingDecisionKnown || scoped.Story.Task.CategoryKnown || len(scoped.FreshnessSignals) != 0 ||
 		strings.Contains(scopedRes.Body.String(), `"freshness_signals"`) || settings.freshnessReads != 2 {
 		t.Fatalf("scoped journey leaked freshness or lost facts = %d %s, sidecar reads %d", scopedRes.Code, scopedRes.Body, settings.freshnessReads)
 	}
@@ -281,6 +333,10 @@ func TestTodoJourneyHTTPAssembly(t *testing.T) {
 	if got.TodoID != "journey-target" || got.Count != len(got.Events) || got.Events == nil || got.Graph.Nodes == nil || got.Graph.Edges == nil {
 		t.Fatalf("bad journey envelope: %+v", got)
 	}
+	if got.Story == nil || got.Story.SourceRevision == "" || got.Story.AsOf.IsZero() || len(got.Story.PriorDecisions) != 1 ||
+		got.Story.PriorDecisions[0].ID != "journey-decision" || len(got.Story.PriorDecisions[0].Evidence) == 0 {
+		t.Fatalf("bad story envelope or decision evidence: %+v", got.Story)
+	}
 	if got.Lifecycle.State != db.ItemLifecycleActive || got.Lifecycle.ReviewCount != 1 || got.Lifecycle.ReviewIntervalSec != 1800 ||
 		!got.Lifecycle.LastReviewedAt.Equal(reviewed) || !got.Lifecycle.ReviewAt.Equal(nextReview) || !got.Lifecycle.ExpiresAt.Equal(expires) {
 		t.Fatalf("db lifecycle columns did not reach the contract: %+v", got.Lifecycle)
@@ -325,5 +381,149 @@ func mustAssembly(t *testing.T, err error) {
 	t.Helper()
 	if err != nil && !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
+	}
+}
+
+func TestTodoJourneyHTTPCannotConclusionPendingDecision(t *testing.T) {
+	ctx := context.Background()
+	settings := &assemblyStore{MemStore: &platformtest.MemStore{}}
+	enabled := true
+	mustAssembly(t, settings.PutSetting(ctx, "assistant", assistant.Settings{TodosV2: &enabled}))
+	// The acceptance book is read once; an early unreadable read keeps it unloaded, so the stored conclusions seeded
+	// below are the first book the service can read.
+	settings.FailKey("assistant.acceptance", errors.New("acceptance temporarily unavailable"))
+	service := assistant.New(assistant.Options{Hub: assemblyHub{}, Store: func() assistant.Store { return settings }, Modules: []modapi.Module{}, Logf: func(string, ...any) {}})
+	do := func(method, path, body string) *httptest.ResponseRecorder {
+		var req *http.Request
+		if body == "" {
+			req = httptest.NewRequest(method, path, nil)
+		} else {
+			req = httptest.NewRequest(method, path, strings.NewReader(body))
+		}
+		res := httptest.NewRecorder()
+		service.ServeHTTP(res, req)
+		return res
+	}
+	create := func(title string) string {
+		res := do(http.MethodPost, "/api/v1/todos", fmt.Sprintf(`{"title":%q}`, title))
+		var out struct {
+			Todo struct {
+				ID string `json:"id"`
+			} `json:"todo"`
+		}
+		mustAssembly(t, json.Unmarshal(res.Body.Bytes(), &out))
+		if res.Code != http.StatusOK || out.Todo.ID == "" {
+			t.Fatalf("POST todo = %d: %s", res.Code, res.Body)
+		}
+		return out.Todo.ID
+	}
+	patch := func(id, body string) *time.Time {
+		t.Helper()
+		res := do(http.MethodPatch, "/api/v1/todos/"+id, body)
+		if res.Code != http.StatusOK {
+			t.Fatalf("PATCH %s %s = %d: %s", id, body, res.Code, res.Body)
+		}
+		var out struct {
+			Todo struct {
+				DoneAt *time.Time `json:"done_at"`
+			} `json:"todo"`
+		}
+		mustAssembly(t, json.Unmarshal(res.Body.Bytes(), &out))
+		return out.Todo.DoneAt
+	}
+	// The supervisor's accepted review closes the to-do before askConclusion writes the cannot conclusion, so every
+	// conclusion below lives on a closed task (done_at set) and is written after that close.
+	open := create("Cannot deliver")
+	answered := create("Cannot deliver answered")
+	expired := create("Cannot deliver expired")
+	stale := create("Cannot deliver stale")
+	ordinary := create("Ordinary closed")
+	var closedAt time.Time
+	for _, id := range []string{open, answered, expired, stale, ordinary} {
+		doneAt := patch(id, `{"done":true}`)
+		if doneAt == nil {
+			t.Fatalf("PATCH close %s left done_at nil", id)
+		}
+		if id == open {
+			closedAt = *doneAt
+		}
+	}
+	if doneAt := patch(stale, `{"done":false}`); doneAt != nil {
+		t.Fatalf("PATCH reopen stale left done_at %v", doneAt)
+	}
+	if doneAt := patch(stale, `{"done":true}`); doneAt == nil {
+		t.Fatalf("PATCH re-close stale left done_at nil")
+	}
+	askedAt := closedAt.UTC().Add(time.Millisecond)
+	ask := func(asked time.Time) map[string]any {
+		return map[string]any{"conclusion": true, "outcome": "cannot", "headline": "Could not deliver",
+			"reason": "The upstream service is unavailable", "no_card": true, "asked_at": asked.Format(time.RFC3339Nano)}
+	}
+	answeredAsk := ask(askedAt)
+	answeredAsk["accepted_at"] = askedAt.Add(time.Second).Format(time.RFC3339Nano)
+	expiredAsk := ask(askedAt)
+	expiredAsk["recheck_at"] = askedAt.Add(time.Minute).Format(time.RFC3339Nano)
+	mustAssembly(t, settings.PutSetting(ctx, "assistant.acceptance", map[string]any{
+		open: ask(askedAt), answered: answeredAsk, expired: expiredAsk, stale: ask(askedAt.Add(-time.Hour)),
+	}))
+	settings.FailKey("assistant.acceptance", nil)
+	journey := func(id, role string) (*httptest.ResponseRecorder, assistantwire.TodoJourney) {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/todos/"+id+"/journey", nil)
+		if role != "" {
+			req.Header.Set(assistant.RoleHeader, role)
+		}
+		res := httptest.NewRecorder()
+		service.ServeHTTP(res, req)
+		var out assistantwire.TodoJourney
+		mustAssembly(t, json.Unmarshal(res.Body.Bytes(), &out))
+		return res, out
+	}
+	for _, role := range []string{"", "scoped", "extension"} {
+		res, got := journey(open, role)
+		if res.Code != http.StatusOK || got.Story == nil || got.Story.Current.Status != "closed" ||
+			got.Story.NextAction.Action != assistantwire.TodoJourneyActionAnswerDecision {
+			t.Fatalf("closed cannot conclusion journey role=%q = %d %s", role, res.Code, res.Body)
+		}
+		if role != "" {
+			if got.Story.PendingDecisionKnown || got.Story.PendingDecision != nil ||
+				slices.ContainsFunc(got.Story.NextAction.Evidence, func(evidence assistantwire.TodoStoryEvidence) bool {
+					return evidence.Kind == assistantwire.TodoStoryEvidenceAsk
+				}) {
+				t.Fatalf("withheld cannot conclusion role=%q leaked decision details: %s", role, res.Body)
+			}
+			for _, withheld := range []string{"Could not deliver", "The upstream service is unavailable", `"outcome":"cannot"`, `"pending_decision":{`} {
+				if strings.Contains(res.Body.String(), withheld) {
+					t.Fatalf("withheld cannot conclusion role=%q leaked %q: %s", role, withheld, res.Body)
+				}
+			}
+			continue
+		}
+		if !got.Story.PendingDecisionKnown || got.Story.PendingDecision == nil || got.Story.PendingDecision.Ask.Outcome != "cannot" ||
+			got.Story.PendingDecision.AskID != assistantwire.TodoAskID("todo:decision@"+askedAt.Format(time.RFC3339Nano)) ||
+			!strings.Contains(res.Body.String(), `"outcome":"cannot"`) {
+			t.Fatalf("closed cannot conclusion journey = %d %s", res.Code, res.Body)
+		}
+		if len(got.Story.PendingDecision.Evidence) == 0 || got.Story.LatestChange == nil ||
+			got.Story.LatestChange.Code != assistantwire.TodoJourneyEventDecisionAsked ||
+			!slices.ContainsFunc(got.Story.NextAction.Evidence, func(evidence assistantwire.TodoStoryEvidence) bool {
+				return evidence.Kind == assistantwire.TodoStoryEvidenceAsk && evidence.Ref == string(got.Story.PendingDecision.AskID)
+			}) {
+			t.Fatalf("closed cannot conclusion story next/pending/latest = %+v / %+v / %+v", got.Story.NextAction, got.Story.PendingDecision, got.Story.LatestChange)
+		}
+	}
+	for name, id := range map[string]string{"answered": answered, "expired": expired, "stale": stale, "ordinary closed": ordinary} {
+		for _, role := range []string{"", "scoped", "extension"} {
+			res, hidden := journey(id, role)
+			if res.Code != http.StatusOK || hidden.Story == nil || hidden.Story.PendingDecision != nil ||
+				hidden.Story.NextAction.Action != assistantwire.TodoJourneyActionClosed {
+				t.Fatalf("%s journey role=%q leaked a pending decision = %d %s", name, role, res.Code, res.Body)
+			}
+			if (role == "") != hidden.Story.PendingDecisionKnown {
+				t.Fatalf("%s journey role=%q pending_decision_known = %v", name, role, hidden.Story.PendingDecisionKnown)
+			}
+			if hidden.Story.LatestChange != nil && hidden.Story.LatestChange.Code == assistantwire.TodoJourneyEventDecisionAsked {
+				t.Fatalf("%s journey role=%q still reported decision_asked = %d %s", name, role, res.Code, res.Body)
+			}
+		}
 	}
 }

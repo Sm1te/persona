@@ -46,6 +46,9 @@ const (
 	// (an N-1 hub) returns 200 without this header, so a cross-domain reader can tell an incomplete answer from a
 	// complete one and fall back to the full /todos ledger.
 	TaskOwnerRowsHeader = "X-Persona-Tasks-Owner-Rows"
+	// TaskCloseGuardHeader marks a GET /api/v1/tasks answer whose summaries authoritatively carry close_guard
+	// (omitting close_guard means no server close blocker). Older hubs aggregating /tasks omit this header.
+	TaskCloseGuardHeader = "X-Persona-Tasks-Close-Guard"
 	// TaskIncludeOwnerRows is the closed value of the `include` query parameter that adds owner-only interaction rows
 	// (standalone concerns and expired ask questions) to the Core Task list. The default list stays pure.
 	TaskIncludeOwnerRows = "owner_rows"
@@ -159,6 +162,9 @@ func (p TaskPage) CacheKey() string {
 	if p.ownerRows {
 		keys = append(keys, TaskIncludeOwnerRows)
 	}
+	if p.words != "" {
+		keys = append(keys, "search")
+	}
 	return strings.Join(keys, "/")
 }
 
@@ -169,6 +175,9 @@ func (p TaskPage) ownerKey() string {
 	}
 	return ""
 }
+
+// HasSearch reports whether the request includes a non-empty search query (?q=).
+func (p TaskPage) HasSearch() bool { return p.words != "" }
 
 type ownerRowsCtxKey struct{}
 

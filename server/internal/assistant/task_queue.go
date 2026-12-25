@@ -305,7 +305,7 @@ func (s *Service) recoverAdmissionQueueClaimsIn(ctx context.Context, plans []*Ta
 				continue
 			}
 			pt.planID, pt.planIndex = p.ID, i
-			if todo, ok := s.todoNow(pt.TodoID); !ok || todo.DoneAt != nil || todo.Cancelled() ||
+			if todo, ok := s.todoNow(pt.TodoID); !ok || todo.DoneAt != nil || todo.Cancelled() || db.TodoPutOff(todo.SomedayUntil) ||
 				slices.ContainsFunc(todo.Agents, func(a TodoAgent) bool { return a.active() }) ||
 				s.planRequestGate(pt) != "" {
 				s.replaceTaskQueue(ctx, pt, nil, queueCAS)
@@ -399,7 +399,7 @@ func (s *Service) sweepAdmissionQueue(ctx context.Context) {
 			continue
 		}
 		todo, ok := s.todoNow(pt.TodoID)
-		if !ok || todo.DoneAt != nil || todo.Cancelled() || pt.RequestGate != "" && todo.ReopenedAt != nil && todo.ReopenedAt.After(q.QueuedAt) {
+		if !ok || todo.DoneAt != nil || todo.Cancelled() || db.TodoPutOff(todo.SomedayUntil) || pt.RequestGate != "" && todo.ReopenedAt != nil && todo.ReopenedAt.After(q.QueuedAt) {
 			if err := s.patchPlanTask(cctx, p.ID, i, func(t *PlanTask) { t.Queue = nil }); err != nil {
 				s.logf("task %s: admission queue: clear ended task: %v", pt.TodoID, err)
 			}
@@ -557,7 +557,7 @@ func (s *Service) releaseOrphanedQueueClaim(pt PlanTask, prev TaskQueue, launchA
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), taskFailTimeout)
 	defer cancel()
-	if todo, ok := s.todoNow(pt.TodoID); !ok || todo.DoneAt != nil || todo.Cancelled() ||
+	if todo, ok := s.todoNow(pt.TodoID); !ok || todo.DoneAt != nil || todo.Cancelled() || db.TodoPutOff(todo.SomedayUntil) ||
 		slices.ContainsFunc(todo.Agents, func(a TodoAgent) bool { return a.active() }) ||
 		s.planRequestGate(pt) != "" {
 		s.replaceTaskQueue(ctx, pt, nil, queueCAS)
@@ -599,9 +599,14 @@ func (s *Service) failQueuedStart(ctx context.Context, p *TaskPlan, i int, pt Pl
 	}
 	remedied := pt.Start != nil && pt.Start.State == remedying
 	observed := pt.run
-	err := s.queuePlanTodo(ctx, &pt)
-	if err == nil {
-		err = s.failTodo(ctx, pt.TodoID, reason, pt.run)
+	var err error
+	if observed == nil {
+		err = s.queuePlanTodo(ctx, &pt)
+	}
+	if todo, _ := s.todoNow(pt.TodoID); err == nil && todoHasActiveAgent(todo) {
+		err = db.ErrTodoStateConflict // linked meanwhile: not a failed start
+	} else if err == nil {
+		err = s.failTodo(ctx, pt.TodoID, reason, pt.run) // whatever the to-do waits on by now
 	}
 	if err != nil {
 		if errors.Is(err, db.ErrTodoRunChanged) {

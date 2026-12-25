@@ -116,6 +116,25 @@ func (s *Service) ArmRegeneration(ctx context.Context, id string, silent bool) e
 	return s.armMinutesAsk(ctx, did)
 }
 
+// MaterialChanged has the minutes of recording id made again after a photo was added or deleted or a document was shared.
+// Finished minutes are made again without a notice; the model may be writing the first ones right now, which do not have
+// it. A recording without minutes to change (still going on, all day, its text expired, failed before any was written) is
+// left alone.
+func (s *Service) MaterialChanged(ctx context.Context, id string) error {
+	did, err := domainID(id)
+	if err != nil {
+		return err
+	}
+	m, _, exists, err := s.loadMeta(ctx, did)
+	if err != nil || !exists || m.Trimmed() || m.Kind == KindDay || !m.Complete || m.Chars == 0 {
+		return err
+	}
+	if m.MinutesState == stateFailed && m.MinutesVersion == 0 {
+		return nil
+	}
+	return s.armMinutesQuiet(ctx, did)
+}
+
 // ReadMinutes loads recording id's persisted minutes.json.
 func (s *Service) ReadMinutes(ctx context.Context, id string) (*MinutesDoc, error) {
 	did, err := domainID(id)

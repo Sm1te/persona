@@ -57,6 +57,7 @@
   "hub_update": "Persona 服务器有新版本",
   "by_computer": "按电脑",
   "by_model": "按模型",
+  "kb_counting": "正在统计条目…",
   "kb_total_other": "共 {count} 条",
   "kb_indexed": "{time}整理过",
   "hub_started": "Persona 服务器{ago}启动",
@@ -96,5 +97,9 @@
   "recap_today": "今天",
   "recap_yesterday": "昨天",
   "recap_routine_off": "该例行任务已停用，此条仅作历史记录。",
+  "recap_routine_recovered": "该例行任务之后已跑通，此条仅作历史记录。",
+  "recap_dismiss": "忽略",
+  "recap_dismiss_aria": "忽略 {title}",
+  "recap_dismissed": "已忽略，此条仅作历史记录。",
   "act_now": "需要你立刻动作"
 }

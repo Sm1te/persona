@@ -28,8 +28,10 @@ const (
 	RouteTaskRolePipelineStart    = "POST /api/v1/tasks/{id}/pipeline"
 	RouteTaskRolePipelineCancel   = "POST /api/v1/tasks/{id}/pipeline/cancel"
 	RouteTaskRolePipelineDispatch = "POST /api/v1/tasks/{id}/pipeline/dispatch"
+	RouteTaskRolePipelineResume   = "POST /api/v1/tasks/{id}/pipeline/resume"
 	RouteTaskRolePipelineHotSwap  = "POST /api/v1/tasks/{id}/pipeline/hot-swap"
 	RouteTaskRolePipelineReceipt  = "POST /api/v1/tasks/{id}/pipeline/receipt"
+	RouteTaskRolePipelineRecover  = "POST /api/v1/tasks/{id}/pipeline/recover"
 
 	// task plans (2): extension-proposable plans; mirrored under the tasks.plan extension scope.
 	RouteTaskPlans = "POST /api/v1/tasks/{id}/plans"
@@ -54,8 +56,10 @@ var Wave0S2TaskRoutes = []string{
 	RouteTaskRolePipelineStart,
 	RouteTaskRolePipelineCancel,
 	RouteTaskRolePipelineDispatch,
+	RouteTaskRolePipelineResume,
 	RouteTaskRolePipelineHotSwap,
 	RouteTaskRolePipelineReceipt,
+	RouteTaskRolePipelineRecover,
 	RouteTaskPlans,
 	RouteTaskPlan,
 	RouteTaskReport,
@@ -78,8 +82,10 @@ var Wave0S2TaskWriteRoutes = []string{
 	RouteTaskRolePipelineStart,
 	RouteTaskRolePipelineCancel,
 	RouteTaskRolePipelineDispatch,
+	RouteTaskRolePipelineResume,
 	RouteTaskRolePipelineHotSwap,
 	RouteTaskRolePipelineReceipt,
+	RouteTaskRolePipelineRecover,
 	RouteTaskPlans,
 	RouteTaskPlan,
 	// RouteTaskReport stays a plain relayed artifact read, like the Task image/timeline reads.

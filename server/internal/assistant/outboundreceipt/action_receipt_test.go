@@ -7,6 +7,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"pgregory.net/rapid"
 )
 
 func TestActionLedgerPreSkipIDRingBoundsAdoptionAndWarnings(t *testing.T) {
@@ -513,15 +515,24 @@ func TestActionLedgerHalfOpenProbeHardeningAndClaimCLIObserveAtomicSingleUse(t *
 			}
 		}
 
-		// 4. Doc receipt already PlatformSent (from 2-step readback) allowed ONCE, 2nd replay rejected;
-		//    PlatformRefused / PlatformUnavailable / PlatformAlreadyDelivered rejected.
-		docSentID := ledger.BeginAction("", "doc", "main", AudienceExternalHuman, true, EligibilityEligible)
-		ledger.RecordPlatformOutcome(docSentID, PlatformSent, "h2", "h2")
-		if !ledger.ClaimCLIObserve(docSentID, true, matchDoc) {
+		// 4. Doc receipt allows idempotent multi-block reuse within DefaultDocClaimWindow on the same
+		//    target, rejects different targets and expired IDs, and rejects non-sent terminal outcomes.
+		clock := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+		docLedger := NewActionLedger(WithLedgerClock(func() time.Time { return clock }))
+		docSentID := docLedger.BeginAction("", "doc", "main", AudienceExternalHuman, true, EligibilityEligible)
+		docLedger.RecordPlatformOutcome(docSentID, PlatformSent, "h2", "h2")
+		if !docLedger.ClaimCLIObserveTarget(docSentID, true, "hash_doc_a", matchDoc) {
 			t.Fatal("doc receipt with PlatformSent must allow first CLI observe claim")
 		}
-		if ledger.ClaimCLIObserve(docSentID, true, matchDoc) {
-			t.Fatal("doc receipt must reject second replayed CLI observe claim")
+		if !docLedger.ClaimCLIObserveTarget(docSentID, true, "hash_doc_a", matchDoc) {
+			t.Fatal("doc receipt must allow idempotent multi-block reuse within claim window on same target")
+		}
+		if docLedger.ClaimCLIObserveTarget(docSentID, true, "hash_doc_b", matchDoc) {
+			t.Fatal("doc receipt must reject cross-document target reuse")
+		}
+		clock = clock.Add(DefaultDocClaimWindow + time.Second)
+		if docLedger.ClaimCLIObserveTarget(docSentID, true, "hash_doc_a", matchDoc) {
+			t.Fatal("doc receipt must reject claim after DefaultDocClaimWindow expires")
 		}
 		for _, badPlat := range []PlatformOutcome{PlatformRefused, PlatformUnavailable, PlatformAlreadyDelivered, PlatformUncoveredBypass} {
 			id := ledger.BeginAction("", "doc", "main", AudienceExternalHuman, true, EligibilityEligible)
@@ -616,5 +627,319 @@ func TestActionLedgerHalfOpenProbeHardeningAndClaimCLIObserveAtomicSingleUse(t *
 			t.Fatalf("RecordShadowModelCall corrupted breaker or zero-render count: state=%s paid=%d zeroRender=%d",
 				snap.BreakerState(), snap.PaidModelCalls(), snap.PaidZeroRenderCount())
 		}
+
+		// Shadow IM cards also invoke RecordRenderedCard(baseline) or RecordRenderAborted after
+		// RecordShadowModelCall; neither may set ComposedAdopted, account breaker failures, or
+		// inflate PaidZeroRenderCount.
+		for i := range 6 {
+			id := ledger.BeginAction("", "larkcli", "main", AudienceExternalHuman, false, EligibilityEligible)
+			candHash := HashPayload("shadow rewrite candidate")
+			baseHash := HashPayload("original baseline")
+			if i == 0 {
+				baseHash = candHash // even matching text in shadow must not mark ComposedAdopted
+			}
+			ledger.RecordShadowModelCall(id, NewModelCallRecord(true, "shadow-m", 20, 10, 30, CallOK, candHash, AirlockPassed))
+			if i%2 == 0 {
+				ledger.RecordRenderedCard(id, baseHash)
+			} else {
+				ledger.RecordRenderAborted(id)
+			}
+			r, ok := ledger.Get(id)
+			if !ok || r.ComposedAdopted() || r.BreakerAccounted() {
+				t.Fatalf("shadow render/abort %d corrupted receipt: ok=%v adopted=%v accounted=%v", i, ok, r.ComposedAdopted(), r.BreakerAccounted())
+			}
+			now = now.Add(5 * time.Second)
+		}
+		snapAfter := ledger.CoverageSnapshot()
+		if snapAfter.BreakerState() != BreakerClosed || snapAfter.RenderedComposedCount() != 0 || snapAfter.PaidZeroRenderCount() != 0 {
+			t.Fatalf("shadow render/abort tripped breaker or counters: %+v", snapAfter)
+		}
 	})
+}
+
+func TestActionLedgerShadowBreakerIsolationRapid(t *testing.T) {
+	callOutcomes := []CallOutcome{CallOK, CallTimeout, CallError, CallTruncated}
+	airlockOutcomes := []AirlockOutcome{AirlockPassed, AirlockRejectedFabricatedURL, AirlockRejectedMentionOrSlot, AirlockDegradedPlain}
+
+	rapid.Check(t, func(rt *rapid.T) {
+		now := time.Date(2026, 12, 24, 9, 0, 0, 0, time.UTC)
+		threshold := rapid.IntRange(2, 6).Draw(rt, "threshold")
+		ledger := NewActionLedger(
+			WithLedgerCapacity(64),
+			WithLedgerClock(func() time.Time { return now }),
+			WithBreakerThreshold(threshold),
+			WithBreakerWindow(15*time.Minute),
+			WithBreakerCooldown(10*time.Minute),
+			WithBreakerProbeTTL(45*time.Second),
+		)
+
+		var shadowIDs []string
+		var enforcePending []string
+		var enforceBreakerFailures int
+		enforceZeroRenderIDs := make(map[string]bool)
+		var activeProbeID string
+		var activeProbeDeadline time.Time
+		var activeProbeCandHash string
+
+		steps := rapid.IntRange(5, 45).Draw(rt, "steps")
+		for range steps {
+			op := rapid.SampledFrom([]string{
+				"shadow_call",
+				"shadow_render",
+				"shadow_abort",
+				"shadow_breaker_read",
+				"enforce_attempt",
+				"enforce_settle",
+				"enforce_withdraw",
+				"advance_clock",
+			}).Draw(rt, "op")
+
+			switch op {
+			case "shadow_call":
+				id := ledger.BeginAction("", "larkcli", "main", AudienceExternalHuman, false, EligibilityEligible)
+				shadowIDs = append(shadowIDs, id)
+				co := rapid.SampledFrom(callOutcomes).Draw(rt, "shadow_call_outcome")
+				ao := rapid.SampledFrom(airlockOutcomes).Draw(rt, "shadow_airlock_outcome")
+				candHash := HashPayload("shadow-cand-" + id)
+				ledger.RecordShadowModelCall(id, NewModelCallRecord(true, "shadow-m", 30, 12, 25, co, candHash, ao, "shadow caveat"))
+
+			case "shadow_render":
+				if len(shadowIDs) == 0 {
+					continue
+				}
+				id := rapid.SampledFrom(shadowIDs).Draw(rt, "shadow_render_id")
+				if rapid.Bool().Draw(rt, "match_candidate") {
+					ledger.RecordRenderedCard(id, HashPayload("shadow-cand-"+id))
+				} else {
+					ledger.RecordRenderedCard(id, HashPayload("baseline-"+id))
+				}
+
+			case "shadow_abort":
+				if len(shadowIDs) == 0 {
+					continue
+				}
+				id := rapid.SampledFrom(shadowIDs).Draw(rt, "shadow_abort_id")
+				ledger.RecordRenderAborted(id)
+
+			case "shadow_breaker_read":
+				before := ledger.BreakerState()
+				after := ledger.BreakerState()
+				if before != after {
+					rt.Fatalf("read-only BreakerState mutated state: %s -> %s", before, after)
+				}
+
+			case "enforce_attempt":
+				id := ledger.BeginAction("", "larkcli", "main", AudienceExternalHuman, true, EligibilityEligible)
+				beforeState := ledger.BreakerState()
+				allowed := ledger.AllowPaidGeneration(id, now)
+				if !allowed {
+					// If an active HalfOpen probe expired on this call, clear our tracked probe.
+					if activeProbeID != "" && !now.Before(activeProbeDeadline) && ledger.BreakerState() == BreakerOpen {
+						activeProbeID = ""
+						activeProbeDeadline = time.Time{}
+						activeProbeCandHash = ""
+					}
+					continue
+				}
+				candHash := HashPayload("enforce-cand-" + id)
+				if beforeState == BreakerOpen || (beforeState == BreakerHalfOpen && activeProbeID == "") {
+					activeProbeID = id
+					activeProbeDeadline = now.Add(45 * time.Second)
+					activeProbeCandHash = candHash
+				}
+				mode := rapid.SampledFrom([]string{"ok_pending", "fail_call", "fail_airlock", "release_panic"}).Draw(rt, "enforce_mode")
+				switch mode {
+				case "ok_pending":
+					ledger.RecordModelCall(id, NewModelCallRecord(true, "enf-m", 50, 20, 40, CallOK, candHash, AirlockPassed))
+					enforcePending = append(enforcePending, id)
+				case "fail_call":
+					ledger.RecordModelCall(id, NewModelCallRecord(true, "enf-m", 50, 0, 40, CallTimeout, "", AirlockDegradedPlain))
+					enforceBreakerFailures++
+					enforceZeroRenderIDs[id] = true
+					if id == activeProbeID {
+						activeProbeID = ""
+						if ledger.BreakerState() != BreakerOpen {
+							rt.Fatalf("failed HalfOpen probe must re-open breaker, got %s", ledger.BreakerState())
+						}
+					}
+				case "fail_airlock":
+					ledger.RecordModelCall(id, NewModelCallRecord(true, "enf-m", 50, 20, 40, CallOK, candHash, AirlockRejectedFabricatedURL))
+					enforceBreakerFailures++
+					enforceZeroRenderIDs[id] = true
+					if id == activeProbeID {
+						activeProbeID = ""
+						if ledger.BreakerState() != BreakerOpen {
+							rt.Fatalf("airlock-rejected HalfOpen probe must re-open breaker, got %s", ledger.BreakerState())
+						}
+					}
+				case "release_panic":
+					ledger.ReleaseProbe(id, true)
+					enforceBreakerFailures++
+					if id == activeProbeID {
+						activeProbeID = ""
+						if ledger.BreakerState() != BreakerOpen {
+							rt.Fatalf("panicked HalfOpen probe must re-open breaker, got %s", ledger.BreakerState())
+						}
+					}
+				}
+
+			case "enforce_settle":
+				if len(enforcePending) == 0 {
+					continue
+				}
+				idx := rapid.IntRange(0, len(enforcePending)-1).Draw(rt, "settle_idx")
+				id := enforcePending[idx]
+				enforcePending = append(enforcePending[:idx], enforcePending[idx+1:]...)
+				settleKind := rapid.SampledFrom([]string{"render_match", "render_mismatch", "abort"}).Draw(rt, "settle_kind")
+				switch settleKind {
+				case "render_match":
+					ledger.RecordRenderedCard(id, HashPayload("enforce-cand-"+id))
+					if id == activeProbeID {
+						activeProbeID = ""
+						if ledger.BreakerState() != BreakerClosed {
+							rt.Fatalf("adopted HalfOpen probe must close breaker, got %s", ledger.BreakerState())
+						}
+					}
+				case "render_mismatch":
+					ledger.RecordRenderedCard(id, HashPayload("different-baseline-"+id))
+					enforceBreakerFailures++
+					enforceZeroRenderIDs[id] = true
+					if id == activeProbeID {
+						activeProbeID = ""
+						if ledger.BreakerState() != BreakerOpen {
+							rt.Fatalf("mismatch-rendered HalfOpen probe must re-open breaker, got %s", ledger.BreakerState())
+						}
+					}
+				case "abort":
+					ledger.RecordRenderAborted(id)
+					enforceBreakerFailures++
+					enforceZeroRenderIDs[id] = true
+					if id == activeProbeID {
+						activeProbeID = ""
+						if ledger.BreakerState() != BreakerOpen {
+							rt.Fatalf("aborted HalfOpen probe must re-open breaker, got %s", ledger.BreakerState())
+						}
+					}
+				}
+
+			case "enforce_withdraw":
+				if len(enforcePending) == 0 {
+					continue
+				}
+				idx := rapid.IntRange(0, len(enforcePending)-1).Draw(rt, "withdraw_idx")
+				id := enforcePending[idx]
+				enforcePending = append(enforcePending[:idx], enforcePending[idx+1:]...)
+				ledger.RecordUserResolution(id, ResolutionWithdrawn, "")
+				ledger.ReleaseProbe(id, false)
+				enforceZeroRenderIDs[id] = true
+				if id == activeProbeID {
+					activeProbeID = ""
+				}
+
+			case "advance_clock":
+				secs := rapid.IntRange(1, 720).Draw(rt, "advance_secs")
+				now = now.Add(time.Duration(secs) * time.Second)
+			}
+
+			// Core shadow isolation invariants checked after EVERY step:
+			for _, sid := range shadowIDs {
+				if rec, ok := ledger.Get(sid); ok {
+					if rec.CoveredByPrimitive() || rec.ComposedAdopted() || rec.BreakerAccounted() {
+						rt.Fatalf("shadow receipt %s violated isolation: covered=%v adopted=%v accounted=%v",
+							sid, rec.CoveredByPrimitive(), rec.ComposedAdopted(), rec.BreakerAccounted())
+					}
+				}
+			}
+			snap := ledger.CoverageSnapshot()
+			if enforceBreakerFailures == 0 && snap.BreakerState() != BreakerClosed {
+				rt.Fatalf("shadow traffic or owner withdrawals tripped breaker with 0 enforce failures: state=%s", snap.BreakerState())
+			}
+			wantZeroRenders := 0
+			for eid := range enforceZeroRenderIDs {
+				if _, ok := ledger.Get(eid); ok {
+					wantZeroRenders++
+				}
+			}
+			if snap.PaidZeroRenderCount() != wantZeroRenders {
+				rt.Fatalf("shadow traffic inflated PaidZeroRenderCount: got=%d want=%d (enforce-only)",
+					snap.PaidZeroRenderCount(), wantZeroRenders)
+			}
+			if activeProbeID != "" && now.Before(activeProbeDeadline) && snap.BreakerState() != BreakerHalfOpen {
+				rt.Fatalf("shadow traffic disturbed in-flight HalfOpen probe %s: state=%s", activeProbeID, snap.BreakerState())
+			}
+		}
+
+		// If a HalfOpen probe is still in flight at end of sequence, verify completing it cleanly closes the breaker.
+		if activeProbeID != "" && now.Before(activeProbeDeadline) {
+			if rec, ok := ledger.Get(activeProbeID); ok && !rec.BreakerAccounted() && rec.ModelCalled() && rec.AirlockOutcome() == AirlockPassed {
+				ledger.RecordRenderedCard(activeProbeID, activeProbeCandHash)
+				if ledger.BreakerState() != BreakerClosed {
+					rt.Fatalf("completing in-flight HalfOpen probe %s failed to close breaker: state=%s", activeProbeID, ledger.BreakerState())
+				}
+			}
+		}
+	})
+}
+
+func TestActionLedgerShadowBreakerInterleavingRegression(t *testing.T) {
+	// Saved regression: interleaved shadow model calls, shadow baseline renders, shadow aborts,
+	// and an in-flight enforce HalfOpen probe must never trip or wedge the circuit breaker.
+	now := time.Date(2026, 12, 24, 11, 0, 0, 0, time.UTC)
+	ledger := NewActionLedger(
+		WithLedgerClock(func() time.Time { return now }),
+		WithBreakerThreshold(2),
+		WithBreakerWindow(15*time.Minute),
+		WithBreakerCooldown(10*time.Minute),
+	)
+
+	// 1. Five shadow calls followed immediately by baseline card renders / aborts keep breaker CLOSED.
+	for i := range 5 {
+		sid := ledger.BeginAction("", "larkcli", "main", AudienceExternalHuman, false, EligibilityEligible)
+		ledger.RecordShadowModelCall(sid, NewModelCallRecord(true, "shadow-m", 40, 15, 20, CallOK, HashPayload("shadow-"+sid), AirlockPassed))
+		if i%2 == 0 {
+			ledger.RecordRenderedCard(sid, HashPayload("baseline-"+sid))
+		} else {
+			ledger.RecordRenderAborted(sid)
+		}
+		now = now.Add(3 * time.Second)
+	}
+	if snap := ledger.CoverageSnapshot(); snap.BreakerState() != BreakerClosed || snap.PaidZeroRenderCount() != 0 {
+		t.Fatalf("shadow interleaving corrupted closed breaker: %+v", snap)
+	}
+
+	// 2. Two enforce failures trip OPEN; after cooldown, enforce opens HalfOpen probe while shadow
+	//    renders & aborts interleave; completing the probe closes the breaker.
+	for range 2 {
+		eid := ledger.BeginAction("", "larkcli", "main", AudienceExternalHuman, true, EligibilityEligible)
+		if !ledger.AllowPaidGeneration(eid, now) {
+			t.Fatal("expected Closed breaker to admit enforce call")
+		}
+		ledger.RecordModelCall(eid, NewModelCallRecord(true, "enf-m", 40, 0, 20, CallTimeout, "", AirlockDegradedPlain))
+		now = now.Add(3 * time.Second)
+	}
+	if ledger.BreakerState() != BreakerOpen {
+		t.Fatalf("expected BreakerOpen, got %s", ledger.BreakerState())
+	}
+
+	now = now.Add(11 * time.Minute)
+	probeID := ledger.BeginAction("", "larkcli", "main", AudienceExternalHuman, true, EligibilityEligible)
+	if !ledger.AllowPaidGeneration(probeID, now) {
+		t.Fatal("expected HalfOpen probe admission after cooldown")
+	}
+	probeHash := HashPayload("probe-composed-body")
+	ledger.RecordModelCall(probeID, NewModelCallRecord(true, "enf-m", 40, 15, 20, CallOK, probeHash, AirlockPassed))
+
+	// Interleave shadow call + render + abort during active HalfOpen probe.
+	sidMid := ledger.BeginAction("", "larkcli", "main", AudienceExternalHuman, false, EligibilityEligible)
+	ledger.RecordShadowModelCall(sidMid, NewModelCallRecord(true, "shadow-m", 20, 10, 10, CallOK, HashPayload("mid-shadow"), AirlockPassed))
+	ledger.RecordRenderedCard(sidMid, HashPayload("mid-baseline"))
+	ledger.RecordRenderAborted(sidMid)
+	if ledger.BreakerState() != BreakerHalfOpen {
+		t.Fatalf("interleaved shadow disturbed HalfOpen probe: got %s", ledger.BreakerState())
+	}
+
+	ledger.RecordRenderedCard(probeID, probeHash)
+	if ledger.BreakerState() != BreakerClosed {
+		t.Fatalf("completing probe did not close breaker: got %s", ledger.BreakerState())
+	}
 }

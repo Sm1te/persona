@@ -5,15 +5,19 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { t } from "../../i18n";
 import { errorText } from "../../lib/api";
 import { announceRolePipelineChange, ROLE_PIPELINE_CHANGED_EVENT } from "../../lib/role-pipeline";
-import { useStore } from "../../lib/store";
+import { refreshTodos, useStore } from "../../lib/store";
 import {
-  cancelRolePipeline, dispatchRoleAgent, hotSwapRole, readCollaborationRoles, readRolePipeline, shortHead,
+  cancelRolePipeline, dispatchRoleAgent, hotSwapRole, newRolePipelineKey, readCollaborationRoles, readRolePipeline, resumeRolePipeline, shortHead,
   type CollaborationRole, type RolePipeline, type RolePipelineEffectiveState, type RolePipelineStage,
 } from "../../lib/role-pipeline";
 import { Button, Loading, Menu, useMenu, toast } from "../../ui/atoms";
 import { DisclosureButton } from "../../ui/Disclosure";
 import { Icon } from "../../ui/icons";
-import { matchingRolePipelineSummary, rolePipelineEffectiveState, rolePipelineStateWord, rolePipelineTone, useStoppedStage, type StoppedStage } from "./role-pipeline-status";
+import {
+  matchingRolePipelineSummary, rolePipelineAttention, rolePipelineEffectiveState, rolePipelineResumeLabelKey,
+  rolePipelineStateWord, rolePipelineTone, useStoppedStage, type StoppedStage,
+} from "./role-pipeline-status";
+import { PipelineAttentionSummary, PipelineRecoveryActions, PipelineTechnicalDetails, rolePipelineRecoveryError } from "./role-pipeline-recovery";
 import { VerifySeatPills } from "./role-pipeline-seats";
 import RolePipelineWorkflow, { WorkflowHeading, type TaskWorkflow } from "./RolePipelineWorkflow";
 
@@ -135,27 +139,50 @@ export default function RolePipelineRail({ todoId, manager, title, mid, sid, wor
     return () => { cancelled = true; };
   }, [on, pipeline, taskManager]);
 
-  const swapTo = useCallback(async (role: string) => {
+  const swapTo = useCallback(async (role: CollaborationRole) => {
     swap.close();
     setBusy(true);
     try {
-      setPipeline(await hotSwapRole(taskId, taskManager, role, t("role-pipeline.hot_swap_reason")));
+      setPipeline(await hotSwapRole(taskId, taskManager, role.role, t("role-pipeline.hot_swap_reason"), {
+        runtime: role.runtime, model: role.model, launcher: role.launcher,
+        expectedRevision: pipeline?.revision, idempotencyKey: newRolePipelineKey(),
+      }));
       announceRolePipelineChange(taskId);
-      toast(t("role-pipeline.hot_swapped", { role }), "ok");
+      toast(t("role-pipeline.hot_swapped", { role: role.role }), "ok");
     } catch (e) {
-      toast(errorText(e), "error");
+      const { text, refresh } = rolePipelineRecoveryError(e);
+      if (refresh) { announceRolePipelineChange(taskId); void refreshTodos(); }
+      toast(text, "error");
     } finally {
       setBusy(false);
     }
-  }, [taskId, taskManager, swap]);
+  }, [taskId, taskManager, swap, pipeline?.revision]);
 
   const cancel = useCallback(async () => {
     setBusy(true);
     try {
-      setPipeline(await cancelRolePipeline(taskId, taskManager));
+      setPipeline(await cancelRolePipeline(taskId, taskManager, { expectedRevision: pipeline?.revision, idempotencyKey: newRolePipelineKey() }));
       announceRolePipelineChange(taskId);
+      void refreshTodos();
     } catch (e) {
-      toast(errorText(e), "error");
+      const { text, refresh } = rolePipelineRecoveryError(e);
+      if (refresh) { announceRolePipelineChange(taskId); void refreshTodos(); }
+      toast(text, "error");
+    } finally {
+      setBusy(false);
+    }
+  }, [taskId, taskManager, pipeline?.revision]);
+
+  const resume = useCallback(async () => {
+    setBusy(true);
+    try {
+      setPipeline(await resumeRolePipeline(taskId, taskManager));
+      announceRolePipelineChange(taskId);
+      void refreshTodos();
+    } catch (e) {
+      const { text, refresh } = rolePipelineRecoveryError(e);
+      if (refresh) { announceRolePipelineChange(taskId); void refreshTodos(); }
+      toast(text, "error");
     } finally {
       setBusy(false);
     }
@@ -184,10 +211,20 @@ export default function RolePipelineRail({ todoId, manager, title, mid, sid, wor
 
   const state = rolePipelineEffectiveState(matchedSummary ?? pipeline)!;
   const stoppedState = state === "receipt_missing" || state === "interrupted" || state === "usage_limit" || state === "failed";
+  // Gate writes on the server's effective projection, as the dock does: a stored running document can still be
+  // externally waiting or closed, which the hot-swap and cancel routes refuse.
+  const storedActive = pipeline.state === "ready" || pipeline.state === "running" || pipeline.state === "rework";
+  const canHotSwap = state !== "task_waiting" && state !== "closed" &&
+    (state === "ready" || state === "running" || state === "rework" || (stoppedState && storedActive));
+  const canCancel = state !== "pending_review" && state !== "completed" && state !== "cancelled" && state !== "task_waiting" && state !== "closed";
   const active = state === "running" || state === "rework" || state === "ready" || stoppedState;
   const rework = state === "rework" || state === "needs_user";
   const blocked = state === "blocked";
-  const attention = rework || blocked;
+  const attentionState = rolePipelineAttention(matchedSummary ?? pipeline);
+  const ownerAction = attentionState === "owner_action_required";
+  const hasSuggested = (matchedSummary?.suggested_actions?.length ?? 0) > 0;
+  const canResume = blocked && pipeline.state === "needs_user" && !hasSuggested;
+  const attention = ownerAction || rework || blocked;
   const showStageMarker = active || attention;
   const currentStage = pipeline.stages[pipeline.current];
   const parallelCurrent = (currentStage?.parallel_roles?.length ?? 0) > 1 || (currentStage?.verify_seats?.length ?? 0) > 1;
@@ -213,12 +250,15 @@ export default function RolePipelineRail({ todoId, manager, title, mid, sid, wor
       setBusy(false);
     }
   };
-  const attentionFinding = attention ? (matchedSummary?.last_finding || lastRework?.findings[0] || currentAttempt?.summary || "") : "";
-  const attentionHead = matchedSummary?.last_head || lastRework?.head || currentAttempt?.head || "";
+  // Older managers put unrestricted diagnostic text in last_finding.
+  const attentionFinding = attention ? matchedSummary?.human_reason : undefined;
+  const attentionHead = attention ? shortHead(matchedSummary?.last_head || lastRework?.head || currentAttempt?.head) : "";
   const needsInput = workflow && !stopped && (state === "needs_user" || turn?.waiting ||
     (state === "pending_review" && workflow.userCheck));
   return (
-    <section data-role-pipeline={state} aria-label={title || t("role-pipeline.title")}
+    <section data-role-pipeline={state} data-role-pipeline-attention={attentionState}
+      data-role-pipeline-handler={matchedSummary?.handler?.kind}
+      aria-label={title || t("role-pipeline.title")}
       className={workflow ? "min-w-0 rounded-control border border-line bg-surface" : "shrink-0 border-b border-line bg-surface"}>
       <div className="flex min-h-12 min-w-0 items-center gap-1.5 px-3 py-1.5 sm:gap-2 sm:px-4">
         {workflow ? <WorkflowHeading workflow={workflow} pipeline={pipeline} /> : <>
@@ -254,7 +294,7 @@ export default function RolePipelineRail({ todoId, manager, title, mid, sid, wor
           <span role="status" className="truncate">{needsInput ? t("role-pipeline.awaiting_agent") : stateLabel(pipeline, state, stopped)}</span>
           {!workflow && stateHead(pipeline, state) && <span className="hidden sm:inline"> · {stateHead(pipeline, state)}</span>}
         </span>
-        {active && (
+        {canHotSwap && (
           <button type="button" data-testid="role-pipeline-hotswap" disabled={busy || parallelCurrent || Boolean(assigned && (!turn || (turn.id && !turn.session_key))) || roles.length === 0 || Boolean(swap.anchor)}
             onClick={swap.open} aria-label={t("role-pipeline.hot_swap")}
             className="touch-hit shrink-0 rounded-full bg-field px-1.5 py-0.5 text-xs text-ink-2 hover:bg-hover disabled:opacity-50">
@@ -264,6 +304,32 @@ export default function RolePipelineRail({ todoId, manager, title, mid, sid, wor
         <DisclosureButton kind="details" open={details} onToggle={() => setDetails((v) => !v)}
           data-role-pipeline-details-toggle className="shrink-0" />
       </div>
+      {!workflow && matchedSummary && (
+        <div className="flex min-w-0 flex-wrap items-center gap-2 px-3 pb-1.5 sm:px-4">
+          <PipelineAttentionSummary summary={matchedSummary} className="text-xs" />
+        </div>
+      )}
+      {(canResume || (hasSuggested && canCancel)) && (
+        <div className="flex flex-wrap items-center justify-end gap-2 px-3 pb-2 sm:px-4" data-role-pipeline-blocked-actions>
+          {canCancel && (
+            <Button size="sm" tone="quiet" disabled={busy} onClick={() => void cancel()} testId="role-pipeline-cancel">
+              {t("role-pipeline.cancel")}
+            </Button>
+          )}
+          {canResume && (
+            <Button size="sm" tone="secondary" busy={busy} onClick={() => void resume()} testId="role-pipeline-resume">
+              {t(rolePipelineResumeLabelKey(pipeline))}
+            </Button>
+          )}
+        </div>
+      )}
+      {!workflow && matchedSummary && (
+        <div className="px-3 pb-2 sm:px-4">
+          <PipelineRecoveryActions todoId={taskId} manager={taskManager} summary={matchedSummary}
+            revision={pipeline.revision ?? matchedSummary.revision} onChanged={() => void refresh()} />
+          <PipelineTechnicalDetails summary={matchedSummary} className="mt-1" />
+        </div>
+      )}
       {active && assigned && turn && (
         <div className="flex min-w-0 items-center gap-2 px-4 pb-1.5 text-xs text-ink-2" data-personal-stage>
           <span className="min-w-0 truncate">{assigned.name}</span>
@@ -272,6 +338,8 @@ export default function RolePipelineRail({ todoId, manager, title, mid, sid, wor
       )}
       {workflow ? <RolePipelineWorkflow pipeline={pipeline}
         workflow={matchedSummary ? { ...workflow, summary: matchedSummary } : workflow} stopped={stopped}
+        todoId={taskId} manager={taskManager} revision={pipeline.revision ?? matchedSummary?.revision}
+        onChanged={() => void refresh()}
         currentLabel={state === "running" && !turn ? t("role-pipeline.current_stage") : stateLabel(pipeline, state)} />
         : pipeline.stages.map((stage, i) => {
           const seats = matchedSummary?.stages[i]?.verify_seats ?? stage.verify_seats;
@@ -290,12 +358,12 @@ export default function RolePipelineRail({ todoId, manager, title, mid, sid, wor
           label: `${r.role} · ${r.name}`,
           detail: r.purpose,
           checked: pipeline.stages[pipeline.current]?.role === r.role,
-          onSelect: () => void swapTo(r.role),
+          onSelect: () => void swapTo(r),
         }))} />
       )}
-      {!workflow && ((rework && lastRework && (lastRework.findings.length > 0 || lastRework.head)) || attentionFinding) && (
+      {!workflow && (attentionFinding || attentionHead) && (
         <div data-role-pipeline-findings className="flex min-w-0 items-center gap-1.5 px-4 pb-1.5 text-xs text-orange">
-          {attentionHead && <span className="shrink-0 font-mono text-ink-3">{shortHead(attentionHead)}</span>}
+          {attentionHead && <span className="shrink-0 font-mono text-ink-3">{attentionHead}</span>}
           {attentionFinding && <span className="min-w-0 truncate">{attentionFinding}</span>}
         </div>
       )}
@@ -344,9 +412,9 @@ export default function RolePipelineRail({ todoId, manager, title, mid, sid, wor
               ))}
             </div>
           ) : null}
-          {active && (
+          {canCancel && !canResume && (
             <div className="mt-2 flex justify-end">
-              <Button size="sm" tone="quiet" disabled={busy} onClick={() => void cancel()}>{t("role-pipeline.cancel")}</Button>
+              <Button size="sm" tone="quiet" disabled={busy} onClick={() => void cancel()} testId="role-pipeline-details-cancel">{t("role-pipeline.cancel")}</Button>
             </div>
           )}
         </div>

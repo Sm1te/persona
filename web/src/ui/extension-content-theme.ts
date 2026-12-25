@@ -145,6 +145,8 @@ function surfaceRules(root: string, scope: keyof typeof SURFACES, tokens: ThemeT
     `${selector} code[data-copy-code]:hover { text-decoration: underline; }`,
     // Quotes and tables read on the validated content surface. Fences keep their own inset and syntax palette.
     `${selector} :is(blockquote, th) { background: none; }`,
+    // A tall table's header goes over its rows at the top of the chat (table-head.css), so it keeps the surface behind it.
+    `${selector} .md-table > table > thead { background-color: ${pair.surface}; }`,
     `${selector} :is(blockquote, hr, th, td) { border-color: color-mix(in srgb, currentColor ${BORDER.strong}%, transparent); }`,
     `${selector} ${QUOTE} > [data-quote-fold] { color: inherit; }`,
     `${selector} :is(.code-block, pre, table) { box-shadow: none; }`,

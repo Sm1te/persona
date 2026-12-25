@@ -1,5 +1,34 @@
 # Lessons: hub / node and networking
 
+## Compare a thing with the last list that showed it, not with the last list (2026-12-25, #41280)
+
+To notice that a workspace got another name at its computer, the list before and the new one look enough. They are not
+on the path that matters, an update of the hub and its computers together: the hub starts with the list the stopped one
+left, the node's first list comes before its terminal host has answered and has none of that host's sessions, and only
+the next one has the new names, all of them new compared with the list before. `sessioncache.SpaceBook` keeps where
+each session was in the last list that showed its workspace, and gives that to the next hub process, for computers that
+are away too. The hub's hand-over of the lists themselves covers only computers that are online, for two minutes.
+
+- The workspace's id does not say that it is the same one, since a host may give an id out again; a session that was in
+  it and still is does.
+- `space_kind` is what a session runs in, not a part of the workspace's identity: a folder's workspace has the Codex
+  App's and the runtimes' chats beside its terminal host's (`joinFolderSpaces`), each with its own kind. Counted by kind
+  and id, one workspace with a new name is two workspaces that share it.
+- A list without a single session of a host says nothing about that host's workspaces. They still have their names, and
+  another workspace may be about to take one of them.
+- What is kept by name cannot follow to a name that another workspace has as well: that one would be pinned, muted or
+  linked with it. Git worktrees go by their branch, so several share a name on nearly every computer.
+
+## Every build that starts counts the guards an earlier start left (2026-12-25, #40946)
+
+A manager installs the Health authority triggers as it starts and then counts them by a name pattern; any other number stops
+it. A new guarded table got two triggers under the same pattern, so the database a newer build had started on once held 28
+where the build before wants 26: after a way back the assistant exited at every start. The migration check says nothing, the
+migrations were expand-only; what a program writes at startup is part of the contract too. The guards of a table a released
+build does not know have names that build does not count (`healthLaterTables` in `server/internal/db/health_authority.go`),
+and the test runs the released build's own count, word for word. Before a deploy, start the live build once more on a database
+the candidate has started on.
+
 ## A write to a long-closed to-do must name it (#39374)
 
 The superseded cutoffs (`server/internal/assistant/fleetstate/cutoff_index.go`) are kept between changes of the to-do
@@ -75,6 +104,10 @@ reconnect partial lists into repeated bulk mark deletions and recreations.
   `appendSessions`, then recheck both after assembly so a runtime that either was unlisted during the copy or connected
   and delivered its first list afterward cannot mark a partial snapshot complete; keep incomplete lists off the
   `sessions.patch` base, and log state transitions so chronically unavailable sources remain visible.
+
+An offline session row from a connected runtime can describe a worker that has exited. Carry the runtime connection
+evidence into the interrupted-turn scan so it can resume that session. A channel run with a recent tool result keeps
+its existing in-flight grace across an offline status, giving recovery time to continue the same reply.
 
 ## Compare an applied Inbox delta with a fresh read (#34634)
 
@@ -753,6 +786,8 @@ A node update counted every session on the computer as busy: working, background
 ## A wait for idle that says nothing (2026-12-12, #29965)
 
 An automatic update of a node started over ssh waited for idle, asking every 2 seconds and logging nothing; every hub restart cancelled it with one line ("deferred: context canceled") and the next hub began again. For days the computer stayed on its old build and nobody could tell which session held it: Claude Code in the user's own tmux panes and a Paseo daemon's Agent, none of them a descendant of the node, counted as work the restart would cut because the rule left out only the terminal hosts it named. A wait that can last hours logs when it starts and on whom, when that changes (rate-limited, not every look), and how long it waited and on whom when it ends. And what a restart interrupts is decided by whose process a session is, as the node already says where each one runs (`source_kind`, `host`), not by the hosts the rule happens to list.
+
+On 2026-12-22 (#39198) the same wait went silent again in another way: a stricter rule for interrupted rows (#38517) wanted an offline state that no node ever writes on them, so one session stopped days ago held the update, and the log blamed the node's own check. A rule that asks for evidence names who writes that evidence, and a test feeds it a row as the real producer makes it. Each reason to wait gets its own words in the log.
 
 ## A saved position that fails must be able to expire (2026-11-13, #6310)
 
@@ -4262,3 +4297,18 @@ per touched test file, which can raise `test_lines` even as deleting the alias f
 Offset it by moving pure leaf tests to the owning package (the `KeepsFileSignIn` filesystem test moved to
 `node/agentexec/agy`) or compacting the guarded reads; do not edit `testdata/node_root.txt` to make room — the baseline only
 falls, and the global tightening is tracked separately.
+
+## A stopping node is not a caller that gave up, and restart tests need both real ends (#41354)
+
+When a node stops while a resumable card waits for the owner, the ask's request context and the hub link are torn down
+at the same time. If the ask unblocks before the hub peer finishes closing, `hooks.Authorizer.Authorize` sees a live
+peer and a cancelled context, mistakes shutdown for the caller going away, and sends `interaction.cancel` — measured
+against a real resident node, ~40% of waiting runtime cards and half of Claude Code hook cards were withdrawn on
+restart. Carry the node's own lifetime context separately (`hooks.WithNodeLife`) so shutdown is never confused with
+caller cancellation: a stopping node withdraws no resumable card, while a caller that actually disconnects still does.
+
+The companion bug — stamping a fresh `created_at` on every runtime re-ask, which the manager's `askround.SameOccurrence`
+rejects as a reused id — escaped earlier unit tests because the node side and the manager side were tested only against
+fakes that did not enforce each other's rules. Test restarts across the real node and the real manager over a shared
+store, and wait for reply-write completion (`rpc.AfterReplyErr`) before forgetting recovery state so a broken write does
+not drop the timestamp before the runtime hears its answer.

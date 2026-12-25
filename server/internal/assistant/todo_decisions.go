@@ -477,6 +477,34 @@ func (s *Service) todoHandoffDecisionsContext(ctx context.Context, todoID string
 	return s.renderTodoDecisionsContext(ctx, todoID, s.continuationTodos(todoID))
 }
 
+const (
+	maxTodoDecisionContextRows  = 60
+	maxTodoDecisionContextBytes = 32 * 1024
+)
+
+// boundTodoDecisionRows keeps a chronological suffix of at most maxRows rows fitting within maxBytes
+// (preserving at least the latest decision) so long-running tasks cannot emit oversized supervision prompts.
+func boundTodoDecisionRows(list []db.TodoDecisionRow, maxRows, maxBytes int) []db.TodoDecisionRow {
+	if len(list) == 0 {
+		return nil
+	}
+	if maxRows <= 0 || len(list) <= maxRows {
+		maxRows = len(list)
+	}
+	start := len(list)
+	usedBytes := 0
+	minStart := len(list) - maxRows
+	for i := len(list) - 1; i >= minStart; i-- {
+		rowBytes := len(list[i].Question) + len(list[i].Choice) + len(list[i].Reason) + 128
+		if i < len(list)-1 && maxBytes > 0 && usedBytes+rowBytes > maxBytes {
+			break
+		}
+		usedBytes += rowBytes
+		start = i
+	}
+	return list[start:]
+}
+
 // renderTodoDecisionsContext renders the effective decisions of ids (oldest first), globally in time order. A read
 // failure omits only that todo's decisions and is logged; the handoff still goes on with the rest.
 func (s *Service) renderTodoDecisionsContext(ctx context.Context, todoID string, ids []string) string {
@@ -502,6 +530,7 @@ func (s *Service) renderTodoDecisionsContext(ctx context.Context, todoID string,
 		}
 		return strings.Compare(a.ID, b.ID)
 	})
+	list = boundTodoDecisionRows(list, maxTodoDecisionContextRows, maxTodoDecisionContextBytes)
 	todos := map[string]Todo{}
 	agents := map[[2]string]string{}
 	for _, id := range ids {
@@ -546,11 +575,7 @@ func (s *Service) renderTodoDecisionsContext(ctx context.Context, todoID string,
 	return prompts.RenderTodoDecisions(d)
 }
 
-// contextText keeps a text from closing the context block it is put in (prompts.ContextBody), and indents its later lines under the item, so a text cannot pass for a
-// decision of its own (a "\n2. Chose: …" line).
-func contextText(s string) string {
-	return strings.ReplaceAll(strings.TrimSpace(prompts.ContextBody(s)), "\n", "\n      ")
-}
+func contextText(s string) string { return prompts.ContextItem(s) }
 
 // withTodoDecisions puts the todo's and its continuation ancestors' decisions before text handed to an agent;
 // text as it is without any.

@@ -48,7 +48,6 @@ export const WEB_FEATURES: Readonly<Record<string, { title: string; field: strin
   health_main_chat: { title: "settings-labs.health_main_chat_title", field: "health-main-chat/health_main_chat" },
   sidebar_keep_place: { title: "settings-labs.sidebar_keep_place_title", field: "sidebar-keep-place/keep_place" },
   code_projects: { title: "settings-labs.code_projects_title", field: "code-projects/enabled" },
-  sidebar_derived_nav: { title: "settings-labs.sidebar_derived_nav_title", field: "sidebar-derived-nav/derived_nav" },
   verify_drawer: { title: "settings-labs.verify_drawer_title", field: "verify-drawer/enabled" },
   review_report: { title: "settings-labs.review_report_title", field: "review-report/review_report" },
   graph_narrow: { title: "settings-labs.graph_narrow_title", field: "graph-narrow/graph_narrow" },
@@ -59,7 +58,6 @@ export const WEB_FEATURES: Readonly<Record<string, { title: string; field: strin
   terminal_local_output: { title: "settings-labs.terminal_local_output_title", field: "terminal-local-output/local_output" },
   health_workspace: { title: "settings-labs.health_workspace_title", field: "health-workspace/layout" },
   health_dashboard: { title: "settings-labs.health_dashboard_title", field: "health-dashboard/health-dashboard" },
-  staged_new_agent: { title: "settings-labs.staged_new_agent_title", field: "staged-new-agent/staged_new_agent" },
 };
 
 const BY_FIELD = new Map(Object.entries(WEB_FEATURES).map(([id, f]) => [f.field, id]));
@@ -71,8 +69,7 @@ const follows = (id: string) => Boolean(WEB_FEATURES[id]) && !BROWSER_FEATURES.h
  *  for them ("Not yet" in the doc's status), so the confirmation and the count leave them out; their cards show the
  *  stage alone. */
 export const BROWSER_FEATURES: ReadonlySet<string> = new Set([
-  "graph_narrow", "kb_topic_tree", "side_workspace", "session_insights", "selection_menu",
-  "terminal_local_output", "health_workspace", "health_dashboard", "staged_new_agent",
+  "graph_narrow", "terminal_local_output", "health_workspace", "health_dashboard",
 ]);
 
 interface Channels {

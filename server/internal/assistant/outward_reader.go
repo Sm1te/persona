@@ -32,7 +32,7 @@ func (s *Service) visitor(ctx context.Context, machine, session string) string {
 	return larkxdm.VisitorOf(ctx, machine, session, func(m, id string) (root string, unknown bool, from [][2]string) {
 		o, known := s.originOf(ctx, id)
 		m = s.canonical(cmp.Or(m, cmp.Or(o, &convOrigin{}).MachineID)) // a to-do's origin: a conversation, on its own machine
-		_, guest, err := larkxDMGuestOf(s, ctx, m, id)
+		_, guest, err := larkxdm.GuestKey(ctx, s.meetingSession(), m, id)
 		if root = cmp.Or(o, &convOrigin{}).DM; guest {
 			root = id
 		} else if o != nil && o.Origin == OriginTask && root == "" { // a run whose own record lost it: its task's (told once the schedule reads)
@@ -53,6 +53,15 @@ func (s *Service) visitor(ctx context.Context, machine, session string) string {
 		}
 		return root, unknown, from
 	}, larkxComponent(s).VisitorKept)
+}
+
+// withVisitorOrigin restores a plan's caller when placement or approval runs
+// after the originating tool call. A live caller's tree still takes precedence.
+func (s *Service) withVisitorOrigin(ctx context.Context, origin string) context.Context {
+	if requestrole.Visitor(ctx) != "" || origin == "" {
+		return ctx
+	}
+	return requestrole.WithVisitor(ctx, s.visitor(ctx, "", origin))
 }
 
 // visitorTodo is whose visitor's tree what a call hands an Agent for to-do id is: the call's, or the to-do's origin's.

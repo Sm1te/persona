@@ -12,17 +12,17 @@ func TestSwitchRejectsMissingAuthorityAndUnlistedRuntime(t *testing.T) {
 		t.Fatal("unlisted runtime declared idle")
 	}
 	b.conns = nil
-	turn := &agyCompanionTurn{inFlight: 1}
+	turn := &agyCompanionTurn{InFlight: 1}
 	b.agyWork = map[string]*agyCompanionTurn{"conversation": turn}
 	if b.switchPeers() != nil {
 		t.Fatal("unlisted AGY turn did not block")
 	}
-	turn.inFlight = 0
-	turn.active = true
+	turn.InFlight = 0
+	turn.Active = true
 	if b.switchPeers() != nil {
 		t.Fatal("settling AGY turn did not block")
 	}
-	turn.active = false
+	turn.Active = false
 	if b.switchPeers() == nil {
 		t.Fatal("settled turn still blocking")
 	}

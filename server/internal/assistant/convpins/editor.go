@@ -2,8 +2,8 @@ package convpins
 
 import (
 	"context"
-	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/logicalrow"
@@ -97,6 +97,71 @@ func CheckLeaders(ctx context.Context, write settings.ProfileEdit, ids []string,
 	return nil
 }
 
+// ApplyLeaders validates every leader in next against archive and deletion tombstones,
+// updates leaders to next, clears AgentConversations placement for newly added leaders,
+// and auto-pins each newly added conversation-backed leader once at the front (matching
+// Promote: idempotent when already pinned, skips pre-existing leaders and outside
+// directions, preserves pin state on leader removal, and never blocks at Limit).
+func ApplyLeaders(
+	ctx context.Context,
+	write settings.ProfileEdit,
+	pins *[]assistantwire.ConversationPin,
+	placed *[]assistantwire.ConversationPlacement,
+	leaders *[]string,
+	next []string,
+	sameMachine func(string, string) bool,
+	host func(string) string,
+) error {
+	facts, err := readEvidence(ctx, write.ReadGuarded, sameMachine)
+	if err != nil {
+		return err
+	}
+	prev := *leaders
+	type addedLeader struct {
+		id, machine string
+	}
+	var added []addedLeader
+	for _, id := range next {
+		machine := strings.TrimSpace(host(id))
+		if err := facts.check(machine, id); err != nil {
+			return err
+		}
+		if !slices.Contains(prev, id) {
+			added = append(added, addedLeader{id: id, machine: machine})
+		}
+	}
+	if len(added) > 0 {
+		var outside map[string]db.OutsideDirection
+		if store, ok := write.Store().(interface {
+			OutsideDirections(context.Context) (map[string]db.OutsideDirection, error)
+		}); ok {
+			outside, err = store.OutsideDirections(ctx)
+			if err != nil {
+				return err
+			}
+		}
+		active := facts.visible(*pins)
+		var prepended []assistantwire.ConversationPin
+		for _, item := range added {
+			if _, external := outside[item.id]; external {
+				continue
+			}
+			if placed != nil {
+				DropPlacement(placed, item.id)
+			}
+			if item.machine == "" || contains(active, item.id) || contains(prepended, item.id) || len(active)+len(prepended) >= Limit {
+				continue
+			}
+			prepended = append(prepended, pinRef(item.id, item.machine))
+		}
+		if len(prepended) > 0 {
+			*pins = slices.Concat(prepended, active)
+		}
+	}
+	*leaders = slices.Clone(next)
+	return nil
+}
+
 // Migrate appends existing direction chats in leader order. The manual limit
 // applies only to new pins. Offline leads keep their recorded computer.
 func Migrate(ctx context.Context, write settings.ProfileEdit, pins *[]assistantwire.ConversationPin, leaders []string,
@@ -146,6 +211,34 @@ func pinRef(id, machine string) assistantwire.ConversationPin {
 	return assistantwire.ConversationPin{ConversationID: wireids.ConversationID(id), MachineID: wireids.MachineID(machine)}
 }
 
+// EndRecord marks an existing or new direction record as ended at now by the user.
+func EndRecord(endedAt **time.Time, by *string, userBy string, now time.Time) {
+	if *endedAt == nil {
+		*endedAt = &now
+	}
+	*by = userBy
+}
+
+// DirectionLimitError returns the localized refusal when active directions reach maxLeaders.
+func DirectionLimitError(maxLeaders int) error {
+	return i18n.Err("assistant-conversations.direction_limit", i18n.Args{"max": maxLeaders})
+}
+
+type localizedSentinelError struct {
+	sentinel error
+	message  error
+}
+
+func (e localizedSentinelError) Error() string           { return e.message.Error() }
+func (e localizedSentinelError) Text(l i18n.Lang) string { return i18n.Localize(e.message, l) }
+func (e localizedSentinelError) Unwrap() []error         { return []error{e.sentinel, e.message} }
+
+// WrapLocalized attaches a localized message to sentinel while preserving errors.Is(err, sentinel)
+// and per-request i18n.Localize translation.
+func WrapLocalized(sentinel, message error) error {
+	return localizedSentinelError{sentinel: sentinel, message: message}
+}
+
 // Promote defaults a new direction to pinned. Repeated requests respect an
 // explicit unpin, and a full list never prevents promotion.
 func Promote(ctx context.Context, write settings.ProfileEdit, pins *[]assistantwire.ConversationPin, leaders *[]string,
@@ -161,7 +254,7 @@ func Promote(ctx context.Context, write settings.ProfileEdit, pins *[]assistantw
 		return false, nil
 	}
 	if len(*leaders) >= maxLeaders {
-		return false, fmt.Errorf("at most %d directions: end one first", maxLeaders)
+		return false, DirectionLimitError(maxLeaders)
 	}
 	*leaders = append(slices.Clone(*leaders), id)
 	active := facts.visible(*pins)
@@ -215,17 +308,38 @@ func Target(id, primary, owner string, machines []string, logical []db.LogicalCo
 }
 
 type Command struct {
-	id                     string
-	pin, convert, internal bool
+	id                                string
+	pin, convert, internal, endDelete bool
 }
 
 func Cleanup(id string) Command { return Command{id: id, internal: true} }
+
+// EndDirectionForDelete builds an internal command that atomically ends an active conversation-backed direction
+// and drops its pin during conversation deletion (outside directions are refused with ErrRole).
+func EndDirectionForDelete(id string) Command {
+	return Command{id: id, internal: true, endDelete: true}
+}
 
 func (cmd Command) IsInternal() bool { return cmd.internal }
 
 func (cmd Command) Apply(ctx context.Context, write settings.ProfileEdit, pins *[]assistantwire.ConversationPin, leaders *[]string,
 	main, background string, sameMachine func(string, string) bool, resolve func(string) (string, error)) (assistantwire.ConversationPinReceipt, error) {
 	receipt := assistantwire.ConversationPinReceipt{ConversationID: wireids.ConversationID(cmd.id), Pinned: cmd.pin}
+	if cmd.endDelete {
+		outside := false
+		if store, ok := write.Store().(interface {
+			OutsideDirections(context.Context) (map[string]db.OutsideDirection, error)
+		}); ok {
+			rows, err := store.OutsideDirections(ctx)
+			if err != nil {
+				return receipt, ErrUnavailable
+			}
+			_, outside = rows[cmd.id]
+		}
+		ended, changed, err := DeleteEndDirection(leaders, pins, cmd.id, outside, ErrRole)
+		receipt.Ended, receipt.Changed = ended, changed
+		return receipt, err
+	}
 	if cmd.internal {
 		receipt.Changed = DropPin(pins, cmd.id)
 		return receipt, nil
@@ -241,7 +355,24 @@ func (cmd Command) Apply(ctx context.Context, write settings.ProfileEdit, pins *
 		return receipt, err
 	}
 	if !cmd.pin {
-		receipt.Changed = DropPin(pins, cmd.id)
+		ended := false
+		if slices.Contains(*leaders, cmd.id) {
+			if store, ok := write.Store().(interface {
+				OutsideDirections(context.Context) (map[string]db.OutsideDirection, error)
+			}); ok {
+				outside, err := store.OutsideDirections(ctx)
+				if err != nil {
+					return receipt, ErrUnavailable
+				}
+				if _, external := outside[cmd.id]; external {
+					return receipt, ErrRole
+				}
+			}
+			ended = End(leaders, cmd.id)
+		}
+		dropped := DropPin(pins, cmd.id)
+		receipt.Changed = dropped || ended
+		receipt.Ended = ended
 		return receipt, nil
 	}
 	if cmd.id == main || cmd.id == background {
@@ -250,7 +381,9 @@ func (cmd Command) Apply(ctx context.Context, write settings.ProfileEdit, pins *
 	active := facts.visible(*pins)
 	if contains(active, cmd.id) {
 		// Legacy conversion still ends a pinned direction. A retry after it ended is a no-op.
-		receipt.Changed = cmd.convert && End(leaders, cmd.id)
+		ended := cmd.convert && End(leaders, cmd.id)
+		receipt.Changed = ended
+		receipt.Ended = ended
 		return receipt, nil
 	}
 	if cmd.convert && !slices.Contains(*leaders, cmd.id) {
@@ -264,7 +397,7 @@ func (cmd Command) Apply(ctx context.Context, write settings.ProfileEdit, pins *
 		return receipt, ErrFull
 	}
 	if cmd.convert {
-		End(leaders, cmd.id)
+		receipt.Ended = End(leaders, cmd.id)
 	}
 	*pins = slices.Insert(active, 0, pinRef(cmd.id, machine))
 	receipt.Changed = true
@@ -275,7 +408,7 @@ func (cmd Command) Finish(receipt assistantwire.ConversationPinReceipt, end func
 	if !receipt.Changed {
 		return
 	}
-	if cmd.convert {
+	if cmd.convert || receipt.Ended {
 		end(cmd.id)
 	} else if !cmd.internal {
 		publish()

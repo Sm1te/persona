@@ -57,6 +57,65 @@ class SelectedTests(unittest.TestCase):
             manifest.ROOT = old_root
 
 
+class VersionBumpGuardTests(unittest.TestCase):
+    """PR guard: a changed manifest must not lower its version relative to the PR base."""
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.ext = self.tmp / "extensions" / "demo"
+        self.ext.mkdir(parents=True)
+        self._old_root = manifest.ROOT
+        manifest.ROOT = str(self.tmp)
+        self.addCleanup(lambda: setattr(manifest, "ROOT", self._old_root))
+        self.git("init", "-q")
+        self.git("config", "user.email", "test@example.com")
+        self.git("config", "user.name", "Test")
+        self.write("0.1.0")
+        self.git("add", ".")
+        self.git("commit", "-qm", "base")
+        self.base = self.git("rev-parse", "HEAD").strip()
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.tmp), *args], check=True,
+                              capture_output=True, text=True).stdout
+
+    def write(self, version, extension="demo"):
+        path = self.tmp / "extensions" / extension / manifest.NEW
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"id": extension, "version": version}) + "\n")
+
+    def commit(self, message="change"):
+        self.git("add", ".")
+        self.git("commit", "-qm", message)
+
+    def test_accepts_equal_and_higher_versions(self):
+        # Same version but changed manifest content is allowed (the publisher auto-patches it).
+        self.ext.joinpath(manifest.NEW).write_text(
+            json.dumps({"id": "demo", "version": "0.1.0", "name": "Changed"}) + "\n")
+        self.commit("same version content change")
+        self.assertEqual(manifest.check_version_bumps(self.base), [])
+        self.write("0.2.0")
+        self.commit("minor")
+        self.assertEqual(manifest.check_version_bumps(self.base), [])
+
+    def test_rejects_downgrade(self):
+        self.write("0.0.9")
+        self.commit("downgrade")
+        errors = manifest.check_version_bumps(self.base)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("0.1.0 -> 0.0.9", errors[0])
+
+    def test_new_extension_may_start_at_any_version(self):
+        self.write("9.9.9", extension="fresh")
+        self.commit("new extension")
+        self.assertEqual(manifest.check_version_bumps(self.base), [])
+
+    def test_unknown_base_is_a_failure(self):
+        with self.assertRaises(SystemExit):
+            manifest.check_version_bumps("0" * 40)
+
+
 class JunkTests(unittest.TestCase):
     """macOS/editor junk (AppleDouble ._*, .DS_Store, __pycache__) under skills/assistant must fail the check:
     scripts/package.sh copies those trees verbatim, so the junk would ship (issue #99)."""

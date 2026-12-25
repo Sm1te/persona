@@ -57,8 +57,8 @@ func TestPublicRecommendationProjectsWebSecondaryPages(t *testing.T) {
 			core/agents.board-reorder=more`, ""},
 		{"core/agents.launch-bar", `
 			core/agents.launch-machine=pinned core/agents.launch-workspace=pinned core/agents.launch-empty-start=pinned
-			core/agents.launch-recent-setups=pinned core/agents.launch-worktree=more core/agents.launch-compare-runs=more
-			core/agents.launch-project-document=more core/agents.launch-engine-host=more`, ""},
+			core/agents.launch-recent-setups=pinned core/agents.launch-worktree=hidden core/agents.launch-compare-runs=hidden
+			core/agents.launch-engine-host=hidden`, ""},
 		{"core/files.browser-toolbar", `
 			core/files.tree=more core/files.hidden-files=more core/files.touched-only=hidden core/files.new-folder=more core/files.new-text=more
 			core/files.upload=pinned core/files.open=more core/files.download=more core/files.rename=more core/files.move=more
@@ -86,14 +86,18 @@ func TestPublicRecommendationProjectsWebSecondaryPages(t *testing.T) {
 			core/inbox.history=pinned core/inbox.history-refresh=pinned core/inbox.selection-actions=pinned`, ""},
 		{"core/overview.header", "core/overview.follow-all=pinned", ""},
 		{"core/tasks.board-toolbar", "core/tasks.board-find=pinned core/tasks.open-detail=pinned", ""},
-		{"core/tasks.direction-okr", "module/task-workspace/direction-okr=pinned", ""},
+		{"core/tasks.direction-okr", "module/task-workspace/direction-okr=pinned module/task-workspace/direction-okr-collection=hidden", ""},
 		{"core/tasks.detail-toolbar", `
 			core/tasks.split=hidden core/tasks.merge=hidden core/tasks.parent=hidden
 			core/tasks.subtask=hidden core/tasks.trace=hidden core/tasks.add-gate=hidden
 			core/tasks.add-decision=hidden core/tasks.external-run=hidden
 			core/tasks.done-check=more core/tasks.quiet=more core/tasks.refresh=more core/tasks.delete=more
 			core/tasks.open-deliverables=pinned core/tasks.handoff=pinned core/tasks.watch-info=pinned
-			core/tasks.role-pipeline=hidden`, ""},
+			core/tasks.role-pipeline=hidden core/tasks.story-diagram=hidden core/tasks.story-claim-link=hidden core/tasks.story-latest-claim=hidden
+				core/tasks.story-recorded-claim=hidden core/tasks.story-reported-claim=hidden core/tasks.story-summary-change=hidden
+				core/tasks.story-scene-change=hidden core/tasks.story-event-evidence=hidden
+				core/tasks.story-history-events=hidden core/tasks.story-origin-event=hidden core/tasks.story-prior-decisions=hidden
+				core/tasks.story-journey-body=hidden core/tasks.story-scene-journey=hidden core/tasks.story-shared-journey=hidden`, ""},
 		{"core/schedules.automation-toolbar", `
 			core/schedules.new-routine=pinned core/schedules.run-routine=more core/schedules.skip-next=more
 			core/schedules.edit-routine=more core/schedules.delete-routine=more core/schedules.remove-watch=pinned
@@ -110,7 +114,8 @@ func TestPublicRecommendationProjectsWebSecondaryPages(t *testing.T) {
 		{"core/messages.workspace-toolbar", `
 			core/messages.pin=pinned core/messages.refresh=pinned core/messages.new-collaboration=pinned
 			core/messages.settings=pinned core/messages.collaboration-mentions=pinned
-			core/messages.collaboration-quarantine=pinned`, ""},
+			core/messages.collaboration-quarantine=pinned core/messages.collaboration-next-round=hidden
+			core/messages.collaboration-chair-advice=hidden core/messages.collaboration-result-links=hidden`, ""},
 		{"core/web-and-document-preview.toolbar", "core/web-and-document-preview.copy-link=more core/web-and-document-preview.open-tab=pinned", ""},
 	} {
 		t.Run(tc.region.String(), func(t *testing.T) {
@@ -182,7 +187,7 @@ func TestPublicRecommendationProjectsNativeSecondaryPages(t *testing.T) {
 			android: `
 				directory-search=more directory-filters=pinned directory-grouping=pinned directory-sort=more
 				directory-style=more directory-new-agent=pinned directory-terminal-history=more
-				directory-new-in-group=pinned directory-group-actions=more directory-include-hidden=hidden`,
+				directory-new-in-group=pinned directory-group-actions=more directory-include-hidden=hidden directory-bots=hidden`,
 			harmony: `
 				directory-search=more directory-filters=pinned directory-grouping=pinned directory-style=more
 				directory-new-agent=pinned directory-new-in-group=more directory-group-actions=more`,

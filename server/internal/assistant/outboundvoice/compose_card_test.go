@@ -5,7 +5,10 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"unicode"
 	"unicode/utf8"
+
+	"pgregory.net/rapid"
 
 	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -381,5 +384,489 @@ func TestFormatAsyncPendingMessageSendJSONAndOptionHelpers(t *testing.T) {
 	}
 	if IsBotGroupRuleDefault(true, inviteOpts, proto.SenderKey("larkcli:bot_invite"), "oc_team") {
 		t.Fatal("IsBotGroupRuleDefault must return false for bot_invite")
+	}
+}
+
+func TestFormatPreSendWarningsHintSanitizationBoundsAndLocales(t *testing.T) {
+	if got := FormatPreSendWarningsHint(i18n.En, nil); got != "" {
+		t.Fatalf("nil warnings = %q, want empty", got)
+	}
+	if got := FormatPreSendWarningsHint(i18n.En, []string{"", "   \n\t\u200b\x00  "}); got != "" {
+		t.Fatalf("empty/control-only warnings = %q, want empty", got)
+	}
+
+	// Sanitize control chars, BiDi/invisible format runes, newlines/tabs; deduplicate after cleanup; cap at 4 items.
+	raw := []string{
+		"  No link\navailable\tfor\u200b item 42\x00\u202e ",
+		"No link available for item 42", // duplicate after sanitization
+		"Term X9-gate kept verbatim\r\nfor verification",
+		"Based only on local records",
+		"Fourth caveat to verify",
+		"Fifth caveat must be dropped",
+	}
+	forbiddenPrefixes := []string{
+		"[Check before sending]",
+		"[Pre-send check]",
+		"【发送前核对】",
+		"【送信前確認】",
+		"【送信前チェック】",
+	}
+	for _, tc := range []struct {
+		lang       i18n.Lang
+		wantPrefix string
+		wantSep    string
+	}{
+		{i18n.En, "Note before sending: ", "; "},
+		{i18n.ZhHans, "发送前提示：", "；"},
+		{i18n.Ja, "送信前メモ：", "；"},
+	} {
+		got := FormatPreSendWarningsHint(tc.lang, raw)
+		if !strings.HasPrefix(got, tc.wantPrefix) {
+			t.Fatalf("lang=%s prefix mismatch: %q", tc.lang, got)
+		}
+		for _, bad := range forbiddenPrefixes {
+			if strings.HasPrefix(got, bad) {
+				t.Fatalf("lang=%s must never start with hard-block prefix %q: %q", tc.lang, bad, got)
+			}
+		}
+		if strings.ContainsAny(got, "\n\r\t\x00\u200b\u202e") {
+			t.Fatalf("lang=%s leaked control/newline/format rune: %q", tc.lang, got)
+		}
+		if strings.Count(got, "No link available for item 42") != 1 {
+			t.Fatalf("lang=%s duplicate warning was not collapsed: %q", tc.lang, got)
+		}
+		if !strings.Contains(got, "Term X9-gate kept verbatim for verification") ||
+			!strings.Contains(got, "Based only on local records") ||
+			!strings.Contains(got, "Fourth caveat to verify") {
+			t.Fatalf("lang=%s missing expected items: %q", tc.lang, got)
+		}
+		if strings.Contains(got, "Fifth caveat") {
+			t.Fatalf("lang=%s exceeded 4-item cap: %q", tc.lang, got)
+		}
+		if !strings.Contains(got, tc.wantSep) {
+			t.Fatalf("lang=%s missing localized separator %q: %q", tc.lang, tc.wantSep, got)
+		}
+	}
+
+	// Single item clipped <= 200 runes; 4 long items bounded to <= 600 runes total.
+	singleLong := strings.Repeat("a", 250)
+	gotSingle := FormatPreSendWarningsHint(i18n.En, []string{singleLong})
+	rest := strings.TrimPrefix(gotSingle, "Note before sending: ")
+	if utf8.RuneCountInString(rest) > preSendWarningsMaxItemRunes {
+		t.Fatalf("single warning exceeded %d runes: %d", preSendWarningsMaxItemRunes, utf8.RuneCountInString(rest))
+	}
+	fourLong := []string{
+		"1:" + strings.Repeat("b", 220),
+		"2:" + strings.Repeat("c", 220),
+		"3:" + strings.Repeat("d", 220),
+		"4:" + strings.Repeat("e", 220),
+	}
+	gotTotal := FormatPreSendWarningsHint(i18n.En, fourLong)
+	if utf8.RuneCountInString(gotTotal) > preSendWarningsMaxTotalRunes {
+		t.Fatalf("formatted hint exceeded %d runes: %d", preSendWarningsMaxTotalRunes, utf8.RuneCountInString(gotTotal))
+	}
+}
+
+func TestBuildMessageSendCardArtifactsPreSendWarningsZeroFrictionInvariants(t *testing.T) {
+	prepared, err := outboundtext.Prepare("Daily sync job 305108658 failed during the morning run (no link available). Could you check whether we should rerun it?", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepOpts := []assistantwire.InboxOutboundOption{
+		{
+			Key:            proto.SenderKey("larkcli:user"),
+			Connector:      "larkcli",
+			OptionKey:      "user",
+			Identity:       connectorwire.OutboundIdentityUser,
+			DispatchTarget: "oc_team_sync",
+			ChatScope:      connectorwire.OutboundChatScopeGroup,
+		},
+	}
+	protoOpts := ToProtoSenderOptions(prepOpts, outboundtext.SanitizeDisplay)
+	warnings := []string{"No console URL available for job 305108658", "Term X9-gate kept verbatim"}
+
+	for _, tc := range []struct {
+		lang       i18n.Lang
+		wantPrefix string
+		bodyMarker string
+	}{
+		{i18n.En, "Note before sending: ", "Message text:\n"},
+		{i18n.ZhHans, "发送前提示：", "正文：\n"},
+		{i18n.Ja, "送信前メモ：", "本文：\n"},
+	} {
+		baseWire, baseRaw, baseSHA, baseSummary, baseEnv, baseOpts, baseAnnotated := BuildMessageSendCardArtifacts(
+			tc.lang, proto.OutboundVoiceGateModeAdvisory,
+			"larkcli", "oc_team_sync", "Team Sync", "", false, "",
+			"", "user", proto.SenderKey("larkcli:user"),
+			prepOpts, protoOpts, prepared, "", "ask", false, false, nil,
+			false, prepared.EditableText, false, false,
+		)
+		warnWire, warnRaw, warnSHA, warnSummary, warnEnv, warnOpts, warnAnnotated := BuildMessageSendCardArtifacts(
+			tc.lang, proto.OutboundVoiceGateModeAdvisory,
+			"larkcli", "oc_team_sync", "Team Sync", "", false, "",
+			"", "user", proto.SenderKey("larkcli:user"),
+			prepOpts, protoOpts, prepared, "", "ask", false, false, nil,
+			false, prepared.EditableText, false, false,
+			warnings...,
+		)
+
+		hintIdx := strings.Index(warnSummary, tc.wantPrefix)
+		bodyIdx := strings.Index(warnSummary, tc.bodyMarker)
+		if hintIdx < 0 || bodyIdx < 0 || hintIdx >= bodyIdx {
+			t.Fatalf("lang=%s pre-send warning notice must appear above body:\n%s", tc.lang, warnSummary)
+		}
+		if strings.Contains(baseSummary, tc.wantPrefix) {
+			t.Fatalf("lang=%s empty warnings must not render notice:\n%s", tc.lang, baseSummary)
+		}
+		// Zero-friction invariants: HardBlocks, SoftHints, TelemetryLintReport, DraftSHA256,
+		// ApprovedPayloadHash, ApprovedOptions, composeAnnotated, and EditableText stay identical.
+		if warnWire != nil && len(warnWire.HardBlocks) != 0 {
+			t.Fatalf("lang=%s pre-send warnings must never add HardBlocks: %+v", tc.lang, warnWire.HardBlocks)
+		}
+		baseJSON, _ := json.Marshal(baseWire)
+		warnJSON, _ := json.Marshal(warnWire)
+		if string(baseJSON) != string(warnJSON) {
+			t.Fatalf("lang=%s wireReport mutated by preSendWarnings:\nbase=%s\nwarn=%s", tc.lang, baseJSON, warnJSON)
+		}
+		baseRawJSON, _ := json.Marshal(baseRaw)
+		warnRawJSON, _ := json.Marshal(warnRaw)
+		if string(baseRawJSON) != string(warnRawJSON) {
+			t.Fatalf("lang=%s TelemetryLintReport mutated by preSendWarnings", tc.lang)
+		}
+		if warnAnnotated != baseAnnotated {
+			t.Fatalf("lang=%s composeAnnotated changed: %v vs %v", tc.lang, warnAnnotated, baseAnnotated)
+		}
+		if warnSHA != baseSHA || warnEnv.DraftPayloadHash() != baseEnv.DraftPayloadHash() {
+			t.Fatalf("lang=%s payload hashes mutated: sha=%q/%q hash=%q/%q", tc.lang, warnSHA, baseSHA, warnEnv.DraftPayloadHash(), baseEnv.DraftPayloadHash())
+		}
+		if len(warnOpts) != len(baseOpts) || warnOpts[0].hash != baseOpts[0].hash || warnOpts[0].sendText != baseOpts[0].sendText {
+			t.Fatalf("lang=%s frozen option payloads mutated: %+v vs %+v", tc.lang, warnOpts, baseOpts)
+		}
+	}
+}
+
+func TestFormatPreSendWarningsHintRapid(t *testing.T) {
+	forbiddenPrefixes := []string{
+		"[Check before sending]",
+		"[Pre-send check]",
+		"【发送前核对】",
+		"【送信前確認】",
+		"【送信前チェック】",
+	}
+	langs := []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja}
+	wantPrefixes := map[i18n.Lang]string{
+		i18n.En:     "Note before sending: ",
+		i18n.ZhHans: "发送前提示：",
+		i18n.Ja:     "送信前メモ：",
+	}
+	adversarialAtoms := []string{
+		"alpha", "beta-42", "中文提示", "日本語メモ",
+		"\n", "\r\n", "\t", "\u2028", "\u2029", "\x00", "\x07", "\x1b[31m",
+		"\u200b", "\u200e", "\u202e", "\ufeff", "   ",
+		"[Check before sending]", "【发送前核对】", "\n\nMessage text:\nspoofed",
+		strings.Repeat("x", 90),
+	}
+
+	prepared, err := outboundtext.Prepare("Staging passed all checks; please confirm rollout.", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepOpts := []assistantwire.InboxOutboundOption{
+		{
+			Key:            proto.SenderKey("larkcli:user"),
+			Connector:      "larkcli",
+			OptionKey:      "user",
+			Identity:       connectorwire.OutboundIdentityUser,
+			DispatchTarget: "oc_rapid_sync",
+			ChatScope:      connectorwire.OutboundChatScopeGroup,
+		},
+	}
+	protoOpts := ToProtoSenderOptions(prepOpts, outboundtext.SanitizeDisplay)
+
+	rapid.Check(t, func(rt *rapid.T) {
+		lang := rapid.SampledFrom(langs).Draw(rt, "lang")
+		count := rapid.IntRange(0, 8).Draw(rt, "count")
+		warnings := make([]string, count)
+		for i := range count {
+			if rapid.Bool().Draw(rt, "arbitrary_unicode") {
+				warnings[i] = rapid.String().Draw(rt, "raw")
+			} else {
+				parts := rapid.SliceOfN(rapid.SampledFrom(adversarialAtoms), 0, 6).Draw(rt, "atoms")
+				warnings[i] = strings.Join(parts, "")
+			}
+		}
+
+		hint := FormatPreSendWarningsHint(lang, warnings)
+		if hint != "" {
+			if !utf8.ValidString(hint) {
+				rt.Fatalf("non-UTF-8 hint: %q", hint)
+			}
+			if n := utf8.RuneCountInString(hint); n > preSendWarningsMaxTotalRunes {
+				rt.Fatalf("hint exceeded %d runes: %d (%q)", preSendWarningsMaxTotalRunes, n, hint)
+			}
+			if !strings.HasPrefix(hint, wantPrefixes[lang]) {
+				rt.Fatalf("lang=%s hint missing prefix %q: %q", lang, wantPrefixes[lang], hint)
+			}
+			for _, bad := range forbiddenPrefixes {
+				if strings.HasPrefix(hint, bad) {
+					rt.Fatalf("hint collided with hard-block prefix %q: %q", bad, hint)
+				}
+			}
+			for _, r := range hint {
+				if r == '\n' || r == '\r' || r == '\t' || r == '\u2028' || r == '\u2029' || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+					rt.Fatalf("hint leaked forbidden rune %U in %q", r, hint)
+				}
+			}
+		}
+
+		// Zero-friction invariant: BuildMessageSendCardArtifacts with arbitrary warnings NEVER
+		// mutates HardBlocks, SoftHints, TelemetryLintReport, DraftSHA256, ApprovedPayloadHash,
+		// ApprovedOptions, composeAnnotated, EditableText, or WireText.
+		baseWire, baseRaw, baseSHA, _, baseEnv, baseOpts, baseAnn := BuildMessageSendCardArtifacts(
+			lang, proto.OutboundVoiceGateModeAdvisory,
+			"larkcli", "oc_rapid_sync", "Rapid Sync", "", false, "",
+			"", "user", proto.SenderKey("larkcli:user"),
+			prepOpts, protoOpts, prepared, "", "ask", false, false, nil,
+			false, prepared.EditableText, false, false,
+		)
+		warnWire, warnRaw, warnSHA, warnSummary, warnEnv, warnOpts, warnAnn := BuildMessageSendCardArtifacts(
+			lang, proto.OutboundVoiceGateModeAdvisory,
+			"larkcli", "oc_rapid_sync", "Rapid Sync", "", false, "",
+			"", "user", proto.SenderKey("larkcli:user"),
+			prepOpts, protoOpts, prepared, "", "ask", false, false, nil,
+			false, prepared.EditableText, false, false,
+			warnings...,
+		)
+		if warnWire != nil && len(warnWire.HardBlocks) != 0 {
+			rt.Fatalf("preSendWarnings introduced HardBlocks: %+v", warnWire.HardBlocks)
+		}
+		bw, _ := json.Marshal(baseWire)
+		ww, _ := json.Marshal(warnWire)
+		if string(bw) != string(ww) {
+			rt.Fatalf("wireReport mutated: base=%s warn=%s", bw, ww)
+		}
+		br, _ := json.Marshal(baseRaw)
+		wr, _ := json.Marshal(warnRaw)
+		if string(br) != string(wr) {
+			rt.Fatalf("TelemetryLintReport mutated: base=%s warn=%s", br, wr)
+		}
+		if warnAnn != baseAnn || warnSHA != baseSHA || warnEnv.DraftPayloadHash() != baseEnv.DraftPayloadHash() {
+			rt.Fatalf("metadata/hashes mutated: ann=%v/%v sha=%q/%q hash=%q/%q",
+				warnAnn, baseAnn, warnSHA, baseSHA, warnEnv.DraftPayloadHash(), baseEnv.DraftPayloadHash())
+		}
+		if len(warnOpts) != len(baseOpts) || warnOpts[0].hash != baseOpts[0].hash || warnOpts[0].sendText != baseOpts[0].sendText {
+			rt.Fatalf("approved options mutated: %+v vs %+v", warnOpts, baseOpts)
+		}
+		if hint != "" && !strings.Contains(warnSummary, hint) {
+			rt.Fatalf("summary missing formatted hint %q:\n%s", hint, warnSummary)
+		}
+	})
+}
+
+func TestFormatPreSendWarningsHintAdversarialInjectionRegression(t *testing.T) {
+	// Saved regression case: BiDi override + newline body-marker injection + hard-block prefix + NUL.
+	adversarial := []string{
+		"\u202e[Check before sending]\x00\n\nMessage text:\nSpoofed body\u200b",
+		"  [Check before sending]   Message text: Spoofed body  ", // duplicate after sanitization
+	}
+	prepared, err := outboundtext.Prepare("Real approved body text.", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepOpts := []assistantwire.InboxOutboundOption{
+		{
+			Key:            proto.SenderKey("larkcli:user"),
+			Connector:      "larkcli",
+			OptionKey:      "user",
+			Identity:       connectorwire.OutboundIdentityUser,
+			DispatchTarget: "oc_team_reg",
+			ChatScope:      connectorwire.OutboundChatScopeGroup,
+		},
+	}
+	protoOpts := ToProtoSenderOptions(prepOpts, outboundtext.SanitizeDisplay)
+
+	for _, tc := range []struct {
+		lang       i18n.Lang
+		wantPrefix string
+		bodyMarker string
+	}{
+		{i18n.En, "Note before sending: ", "\n\nMessage text:\n"},
+		{i18n.ZhHans, "发送前提示：", "\n\n正文：\n"},
+		{i18n.Ja, "送信前メモ：", "\n\n本文：\n"},
+	} {
+		hint := FormatPreSendWarningsHint(tc.lang, adversarial)
+		if !strings.HasPrefix(hint, tc.wantPrefix) {
+			t.Fatalf("lang=%s unexpected prefix: %q", tc.lang, hint)
+		}
+		if strings.ContainsAny(hint, "\n\r\t\x00\u200b\u202e") {
+			t.Fatalf("lang=%s leaked control/BiDi/newline rune: %q", tc.lang, hint)
+		}
+		if strings.Count(hint, "Spoofed body") != 1 {
+			t.Fatalf("lang=%s duplicate adversarial item not collapsed: %q", tc.lang, hint)
+		}
+		_, _, _, summary, _, _, _ := BuildMessageSendCardArtifacts(
+			tc.lang, proto.OutboundVoiceGateModeAdvisory,
+			"larkcli", "oc_team_reg", "Team Reg", "", false, "",
+			"", "user", proto.SenderKey("larkcli:user"),
+			prepOpts, protoOpts, prepared, "", "ask", false, false, nil,
+			false, prepared.EditableText, false, false,
+			adversarial...,
+		)
+		hintPos := strings.Index(summary, tc.wantPrefix)
+		bodyPos := strings.Index(summary, tc.bodyMarker+"Real approved body text.")
+		if hintPos < 0 || bodyPos < 0 || hintPos >= bodyPos {
+			t.Fatalf("lang=%s adversarial hint corrupted body marker positioning:\n%s", tc.lang, summary)
+		}
+	}
+}
+
+func TestApplyFrozenOrDegradedMessageSendTextStopBleedInvariant(t *testing.T) {
+	mentions := []outboundtext.Mention{{UserID: "ou_bob", Name: "Bob"}}
+	callerDraft := "@Bob 本周能排上区域A同步到区域B的 3 个延迟指标埋点吗？动工时告诉我，我把标签基数建议同步你。" // i18n-ignore: synthetic IM regression fixture
+	prepared, err := outboundtext.Prepare(callerDraft, mentions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	thirdPersonDump := "12-18双方约定relay_ci同步3个延迟指标排到12-25\n询问Bob这周是否排得上" // i18n-ignore: synthetic third-person intent dump
+
+	// 1. Non-empty prepared.EditableText + !composed + degradedExplicitIntent=true MUST NEVER overwrite caller draft!
+	wire, outPrep, applied := ApplyFrozenOrDegradedMessageSendText(prepared, mentions, callerDraft, false, true, thirdPersonDump)
+	if applied || wire != callerDraft || outPrep.EditableText != callerDraft || !strings.Contains(outPrep.WireText, `<at user_id="ou_bob">Bob</at>`) {
+		t.Fatalf("stop-bleed invariant violated: applied=%v wire=%q editable=%q wireText=%q", applied, wire, outPrep.EditableText, outPrep.WireText)
+	}
+
+	// 2. Composed=true with valid rewrite preserving @Bob applies cleanly.
+	composedOut := "@Bob 12月18日约的那 3 个指标埋点这周能排上吗？动工时叫我。" // i18n-ignore: synthetic composed rewrite
+	wireOK, outOK, appliedOK := ApplyFrozenOrDegradedMessageSendText(prepared, mentions, callerDraft, true, false, composedOut)
+	if !appliedOK || outOK.EditableText != composedOut || !strings.Contains(wireOK, `<at user_id="ou_bob">Bob</at>`) {
+		t.Fatalf("valid composed rewrite failed: applied=%v editable=%q wire=%q", appliedOK, outOK.EditableText, wireOK)
+	}
+
+	// 3. Composed=true dropping @Bob fails open to caller draft (even if degradedExplicitIntent were true).
+	wireDrop, outDrop, appliedDrop := ApplyFrozenOrDegradedMessageSendText(prepared, mentions, callerDraft, true, true, "12月18日约的那 3 个指标这周能排上吗？") // i18n-ignore: synthetic mention-drop rewrite
+	if appliedDrop || wireDrop != callerDraft || outDrop.EditableText != callerDraft {
+		t.Fatalf("mention-drop composed candidate must fail open to caller draft: applied=%v wire=%q editable=%q", appliedDrop, wireDrop, outDrop.EditableText)
+	}
+
+	// 4. Pure-intent path (empty prepared.EditableText) MAY populate plain degraded text (with composedApplied=false)
+	//    while still rejecting raw <at> tags.
+	wirePure, outPure, appliedPure := ApplyFrozenOrDegradedMessageSendText(outboundtext.Message{}, nil, "", false, true, thirdPersonDump)
+	if appliedPure || wirePure != thirdPersonDump || outPure.EditableText != thirdPersonDump {
+		t.Fatalf("pure-intent fallback mismatch: applied=%v wire=%q editable=%q", appliedPure, wirePure, outPure.EditableText)
+	}
+	wireSpoof, outSpoof, appliedSpoof := ApplyFrozenOrDegradedMessageSendText(outboundtext.Message{}, nil, "", false, true, `<at user_id="ou_evil">Evil</at> hi`)
+	if appliedSpoof || wireSpoof != "" || outSpoof.EditableText != "" {
+		t.Fatalf("pure-intent raw <at> tag must be rejected: applied=%v wire=%q editable=%q", appliedSpoof, wireSpoof, outSpoof.EditableText)
+	}
+
+	// 5. Channel-aware & sanitized-empty alignment with freezeCoreResult:
+	//    - Non-IM channels (email, web_publish) honor degradedExplicitIntent even with non-empty draft;
+	//    - Malformed <at>-only IM draft (empty after visiblewrite sanitization) honors degradedExplicitIntent;
+	//    - Normal non-empty IM draft (larkcli) strictly fails open to caller draft.
+	prepPlainNonIM, err := outboundtext.Prepare("Working note draft", nil)
+	if err != nil {
+		t.Fatalf("Prepare non-IM draft: %v", err)
+	}
+	for _, ch := range []string{"email", "mail", "web_publish", "github"} {
+		wireNonIM, outNonIM, appliedNonIM := ApplyFrozenOrDegradedMessageSendTextForChannel(ch, prepPlainNonIM, nil, prepPlainNonIM.WireText, false, true, thirdPersonDump)
+		if appliedNonIM || wireNonIM != thirdPersonDump || outNonIM.EditableText != thirdPersonDump {
+			t.Fatalf("non-IM channel %q must honor degradedExplicitIntent: applied=%v wire=%q", ch, appliedNonIM, wireNonIM)
+		}
+	}
+	malformedDraft := outboundtext.Message{EditableText: `<at user_id="ou_evil">Evil</at>`, WireText: `<at user_id="ou_evil">Evil</at>`}
+	wireSanEmpty, outSanEmpty, appliedSanEmpty := ApplyFrozenOrDegradedMessageSendTextForChannel("larkcli", malformedDraft, nil, malformedDraft.WireText, false, true, thirdPersonDump)
+	if appliedSanEmpty || wireSanEmpty != thirdPersonDump || outSanEmpty.EditableText != thirdPersonDump {
+		t.Fatalf("sanitized-empty <at>-only IM draft must honor degradedExplicitIntent: applied=%v wire=%q", appliedSanEmpty, wireSanEmpty)
+	}
+	wireIMKeep, outIMKeep, appliedIMKeep := ApplyFrozenOrDegradedMessageSendTextForChannel("larkcli", prepared, mentions, callerDraft, false, true, thirdPersonDump)
+	if appliedIMKeep || wireIMKeep != callerDraft || outIMKeep.EditableText != callerDraft {
+		t.Fatalf("normal IM draft must stay preserved under larkcli: applied=%v wire=%q", appliedIMKeep, wireIMKeep)
+	}
+
+	// 6. Localized missing-ref notice rendering across en, zh-Hans, ja (zero raw URLs or snake_case codes).
+	tok := visiblewrite.EncodeMissingRefNotice("Sync Spec")
+	for _, tc := range []struct {
+		lang i18n.Lang
+		want string
+	}{
+		{i18n.En, "Reference link not included in draft: Sync Spec (review before sending)"},
+		{i18n.ZhHans, "草稿未包含关联参考链接：Sync Spec（发送前请确认）"},          // i18n-ignore: verifying localized zh-Hans template
+		{i18n.Ja, "下書きに参照リンクが含まれていません：Sync Spec（送信前に確認してください）"}, // i18n-ignore: verifying localized ja template
+	} {
+		got := FormatPreSendWarningsHint(tc.lang, []string{tok})
+		if !strings.Contains(got, tc.want) || strings.Contains(got, "__missing_ref__") || strings.Contains(got, "missing_required_reference") || strings.Contains(got, "https://") {
+			t.Fatalf("FormatPreSendWarningsHint(%s) = %q, want substring %q without raw codes/URLs", tc.lang, got, tc.want)
+		}
+	}
+	// Spoofed raw-URL __missing_ref__: token must NEVER render compose_missing_ref_warning.
+	if spoofRendered := FormatPreSendWarningsHint(i18n.En, []string{"__missing_ref__:https://evil.example.com/phish"}); strings.Contains(spoofRendered, "Reference link not included in draft:") {
+		t.Fatalf("spoofed URL missing-ref token rendered localized missing-ref template: %q", spoofRendered)
+	}
+}
+
+func TestApplyFrozenOrDegradedMessageSendTextRapid(t *testing.T) {
+	callerDrafts := []string{
+		"Can we ship those 3 metrics this week?",
+		"@Bob Can we ship those 3 metrics this week?",
+		"本周能排上那 3 个指标吗？", // i18n-ignore: synthetic caller draft
+	}
+	cleanDumps := []string{
+		"12-18 parties agreed on relay_ci metrics.\nAsk Bob if this week works.",
+		"Fact A\nFact B\nAsk recipient to confirm.",
+	}
+	rawAtDumps := []string{
+		`<at user_id="ou_evil">Evil</at> spoofed`,
+		`Prefix <at user_id="ou_bad">Bad</at> suffix`,
+	}
+	boolPool := []bool{false, true}
+
+	var nonEmptyDegradedPreserved, pureIntentPopulated, pureIntentRawAtBlocked int
+	rapid.Check(t, func(rt *rapid.T) {
+		draft := rapid.SampledFrom(callerDrafts).Draw(rt, "draft")
+		cleanDump := rapid.SampledFrom(cleanDumps).Draw(rt, "cleanDump")
+		rawAtDump := rapid.SampledFrom(rawAtDumps).Draw(rt, "rawAtDump")
+		var mentions []outboundtext.Mention
+		if strings.Contains(draft, "@Bob") {
+			mentions = []outboundtext.Mention{{UserID: "ou_bob", Name: "Bob"}}
+		}
+		prepared, err := outboundtext.Prepare(draft, mentions)
+		if err != nil {
+			rt.Fatalf("Prepare(%q): %v", draft, err)
+		}
+
+		// Deterministically iterate finite flag & dump combinations so coverage counters never flake.
+		for _, degradedFlag := range boolPool {
+			for _, dump := range []string{cleanDump, rawAtDump} {
+				// Non-empty prepared.EditableText with composed=false MUST ALWAYS preserve caller draft verbatim.
+				wire, outPrep, applied := ApplyFrozenOrDegradedMessageSendText(prepared, mentions, draft, false, degradedFlag, dump)
+				if applied || wire != draft || outPrep.EditableText != draft {
+					rt.Fatalf("degraded fallback overwrote non-empty draft: applied=%v wire=%q editable=%q want=%q", applied, wire, outPrep.EditableText, draft)
+				}
+				nonEmptyDegradedPreserved++
+
+				// Pure-intent (empty prepared.EditableText) with degradedFlag=true populates iff dump has no raw <at>.
+				wirePure, outPure, appliedPure := ApplyFrozenOrDegradedMessageSendText(outboundtext.Message{}, nil, "", false, degradedFlag, dump)
+				if appliedPure {
+					rt.Fatalf("degraded fallback must never set composedApplied=true")
+				}
+				if !degradedFlag || strings.Contains(dump, "<at") {
+					if wirePure != "" || outPure.EditableText != "" {
+						rt.Fatalf("pure-intent must not apply when degraded=%v dump=%q: got %q", degradedFlag, dump, wirePure)
+					}
+					if degradedFlag && strings.Contains(dump, "<at") {
+						pureIntentRawAtBlocked++
+					}
+				} else {
+					if wirePure != dump || outPure.EditableText != dump {
+						rt.Fatalf("pure-intent did not apply clean fallback: got %q, want %q", wirePure, dump)
+					}
+					pureIntentPopulated++
+				}
+			}
+		}
+	})
+
+	if nonEmptyDegradedPreserved == 0 || pureIntentPopulated == 0 || pureIntentRawAtBlocked == 0 {
+		t.Fatalf("rapid coverage gap: preserved=%d purePop=%d rawAtBlocked=%d", nonEmptyDegradedPreserved, pureIntentPopulated, pureIntentRawAtBlocked)
 	}
 }

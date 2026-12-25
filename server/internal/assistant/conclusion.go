@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/cardreport"
 	"slices"
 	"strings"
@@ -217,12 +218,8 @@ func (s *Service) conclusionCard(ctx context.Context, t Todo, a acceptAsk) *botc
 	return c.Note(i18n.T(l, "assistant-reports.verdict_reply_hint"))
 }
 
-// decisionConclusionCard builds a Feishu/Lark decision card with distinct decision header/tag,
-// decoupled first-screen budgets for headline (<= decisionHeadlineMaxRunes), options
-// (<= decisionCardOptionsMaxRunes), and compact meta (<= decisionCardMetaMaxRunes) so options are
-// never starved into fragments while primary buttons stay reachable on mobile first screen, plus
-// a bordered botcard.Panel with chevron icon for evidence_detail, full option details, historical
-// request context, and raw evidence URLs.
+// decisionConclusionCard budgets headline, options and meta separately; pending story context follows the buttons so it cannot displace them.
+// Full evidence, option details and historical context stay in the bordered collapsible panel.
 func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptAsk) *botcard.Card {
 	l := s.botLang(ctx)
 	loc := s.location(ctx)
@@ -232,6 +229,13 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptAs
 		color, tagColor = botcard.Grey, botcard.Neutral
 	}
 	delivery := currentDelivery(t)
+	if a.Story == nil {
+		a.Story = s.decisionStoryNoticeFor(ctx, t, &a)
+	}
+	policyBlocked := s.askPolicyBlocked(ctx, t, &a)
+	if policyBlocked {
+		a.Story = nil
+	}
 	c := botcard.NewCard(title, color, clipWordSafe(oneLine(verdictText(l, &a, delivery)), decisionSummaryMaxRunes)).
 		Tag(i18n.T(l, "assistant-reports.tag_decision"), tagColor)
 
@@ -255,6 +259,9 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptAs
 		}
 	}
 	c.Markdown(botcard.EscapeMarkdown(verdictLine))
+	if !a.AcceptedAt.IsZero() {
+		c.Note(a.Story.Text(l))
+	}
 
 	optionsNeedDetail := hasOptionLeadsOverflow(&a)
 	var clippedRecommend string
@@ -278,7 +285,7 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptAs
 	// Never fit consent scope into the truncated option preview or folded evidence.
 	for i, o := range a.Options {
 		if len(o.DropsFindings) > 0 {
-			c.Markdown(botcard.EscapeMarkdown(findingDropNotice(l, i, o)))
+			c.Markdown(botcard.EscapeMarkdown(decisionformat.FindingDropNotice(l, i, o)))
 		}
 	}
 
@@ -286,7 +293,7 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptAs
 	if a.AcceptedAt.IsZero() {
 		if d := a.deadlineText(l, loc, time.Now(), t.Agents); d != "" && a.AgentReply == nil {
 			deadlineLine = d
-		} else if (findingDropCard(a.Reason, a.Options) || neverDefault(a.WhyOwner) || optionFollowUpMessage(&a, 0) != nil || a.OutsideID != "" && !a.DefaultAllowed) && a.Deadline.IsZero() {
+		} else if neverTaken(&a) {
 			deadlineLine = i18n.T(l, "assistant-reports.decision_never_default")
 		}
 	}
@@ -296,7 +303,7 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptAs
 	}
 	var visualCue string
 	visual := a.VisualEvidence
-	if visual.HasAny() && s.askPolicyBlocked(ctx, t, &a) {
+	if visual.HasAny() && policyBlocked {
 		visual = nil
 	}
 	hasVisual := visual.HasAny() && visualEvidenceSummary(l, visual) != ""
@@ -324,7 +331,7 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptAs
 		return false
 	}
 	deadlineShownInMeta := tryMeta(deadlineLine)
-	costShownInMeta := tryMeta(costLine)
+	costShownInMeta := !a.Story.HasImpact() && tryMeta(costLine)
 	tryMeta(visualCue)
 	tryMeta(originShort)
 	if len(metaParts) > 0 {
@@ -411,7 +418,8 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptAs
 	}
 
 	if !a.AcceptedAt.IsZero() {
-		noteText := acceptedNote(l, &a)
+		noteText := decisionformat.ResolvedNote(l, acceptedNote(l, &a), a.AcceptedAt.In(loc), !a.WithdrawnAt.IsZero(), a.ByDefault,
+			a.Superseded || a.BySupervisor, a.AgentReply != nil && a.AgentReply.Handled)
 		appendTail := func(dst *botcard.Card) {
 			dst.Note(noteText)
 			appendLinksTo(dst)
@@ -426,6 +434,7 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptAs
 		hint = "assistant-reports.verdict_decide_hint"
 	}
 	c.Buttons(decisionformat.CardActions(l, t.ID, a.Recommend, a.Options, ownerResponses)...)
+	c.Note(a.Story.Text(l))
 	if followUpNotice != "" {
 		c.Note(followUpNotice)
 	}
@@ -524,6 +533,10 @@ func (s *Service) askConclusion(ctx context.Context, t Todo, in conclusionInput)
 	}
 	var earlier []string
 	if old := b.asks[t.ID]; old != nil {
+		if old.Answer.HandbackPending() && !acceptAskStale(old, t) {
+			b.mu.Unlock()
+			return false
+		}
 		if in.Outcome != outcomeDecide && (old.AskedAt.IsZero() || !old.Conclusion && !acceptAskStale(old, t)) {
 			// A "Please verify" card is going out, or is up for this round: it is this conclusion. A decision is not: it
 			// stands in for a "Please verify" still being written, which then gives way (postAsk, #3804).
@@ -579,6 +592,9 @@ func (s *Service) askConclusion(ctx context.Context, t Todo, in conclusionInput)
 	if in.Outcome == outcomeDecide && a.Recommend != "" {
 		a.Deadline, a.Reversible = in.Deadline, in.Reversible
 	}
+	if ag := lastAgent(t); ag.SessionID != "" {
+		a.MachineID, a.SessionID = ag.MachineID, ag.SessionID
+	}
 	if in.Outcome == outcomeDecide {
 		if in.Check == "" && in.Reviewer != "" {
 			a.ResumeTerminal = s.todos.takeResumeTerminal(t.ID, in.Reviewer, a.AskedAt)
@@ -607,15 +623,13 @@ func (s *Service) askConclusion(ctx context.Context, t Todo, in conclusionInput)
 		if a.ForBriefing {
 			a.RaisedBy = in.RaisedBy
 		}
+		a.Story = s.decisionStoryNoticeFor(ctx, t, &a)
 	}
 	if a.Reason == "" && in.Outcome == outcomeDone {
 		a.Reason = i18n.T(l, "assistant-reports.verdict_done_default")
 	}
 	if in.Verified && in.Outcome != outcomeDecide {
 		a.AcceptedAt, a.BySupervisor = a.AskedAt, true
-	}
-	if ag := lastAgent(t); ag.SessionID != "" {
-		a.MachineID, a.SessionID = ag.MachineID, ag.SessionID
 	}
 	return s.postAsk(ctx, t, a)
 }
@@ -782,7 +796,7 @@ func (s *Service) takeRecommendation(ctx context.Context, id string, a acceptAsk
 		Source: db.DecisionManual, SourceMachine: relayedDecisionRef(ctx).MachineID, SourceSession: relayedDecisionRef(ctx).SessionID}
 	if a.ByDefault {
 		// The hub's call at the deadline, not the owner's: an agent's source, with the reason saying so.
-		row.Reason, row.Source = defaultReason(l, s.location(ctx), a.Deadline), db.DecisionAgent
+		row.Reason, row.Source = askround.DefaultReason(l, s.location(ctx), a.Deadline), db.DecisionAgent
 	}
 	var sendErr error
 	if a.Check == "" && a.OutsideID == "" && !a.ByDefault && !a.AskedAt.IsZero() {

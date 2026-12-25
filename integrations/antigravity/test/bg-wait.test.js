@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { Writable } from 'node:stream'
 import { test } from 'node:test'
 import { AgyAcpClient } from '../lib/acp.js'
+import { nonDaemonShell } from '../lib/background.js'
 import { BG_WAIT_GRACE_MS, replyMatchesStep, selectForegroundCompletion } from '../lib/turn-lifecycle.js'
 import { createWorkProgress, FOREGROUND_LIMIT_MS, PROBE_MS, promptProbeMs } from '../lib/work-progress.js'
 
@@ -244,5 +245,68 @@ test('the runtime probe reads PERSONA_AGY_PROMPT_INACTIVITY_MS, including zero',
   } finally {
     if (saved === undefined) delete process.env.PERSONA_AGY_PROMPT_INACTIVITY_MS
     else process.env.PERSONA_AGY_PROMPT_INACTIVITY_MS = saved
+  }
+})
+
+
+test('an owned live background shell releases the expired foreground as background instead of model failure', () => {
+  const logs = []
+  const epoch = NOW - 1_000_000
+  const work = createWorkProgress('', () => false, {
+    grace: BG_WAIT_GRACE_MS, quiet: 0, probe: PROBE_MS, limit: FOREGROUND_LIMIT_MS, epoch,
+  }, line => logs.push(JSON.parse(line)))
+  const worker = { proc: {}, startedAt: NOW - 120_000, loadedSessions: new Map(), isSessionLoaded: id => id === RAW }
+  const liveSteps = [{ step_index: 10, type: 'PLANNER_RESPONSE', status: 'RUNNING', tool_calls: [{ name: 'run_command', args: { CommandLine: 'example-check' } }] }]
+  // A completed reply exists, but the live tool working after it keeps the foreground open until the deadline.
+  const exported = { ...fixture().exported, steps: [
+    { step_index: 10, type: 'USER_INPUT', status: 'DONE', content: 'do it', created_at: iso(NOW - 59_000) },
+    { step_index: 11, type: 'PLANNER_RESPONSE', status: 'DONE', content: REPLY, created_at: iso(NOW - 20_000) },
+  ] }
+  const fx = fixture({ exported, turn: { liveSteps, baseMaxIndex: 9, foregroundAt: 0, foregroundWorkAt: (NOW - 10_000) - epoch } })
+  const task = { id: `${RAW}/task-1`, kind: 'shell', started_at: iso(NOW - 5_000), command: 'example-check', [nonDaemonShell]: true }
+  const expiredAt = fx.turn.foregroundAt + FOREGROUND_LIMIT_MS
+  const released = work.foreground(worker, RAW, fx.turn, fx.exported, expiredAt, () => new Map(), () => ({ runningAll: [task] }))
+  assert.equal(released?.kind, 'background')
+  const deadline = logs.find(entry => entry.event === 'agy_foreground_deadline')
+  assert.equal(deadline?.outcome, 'background')
+  assert.equal(deadline?.task, `${RAW}/task-1`)
+
+  const unresolved = work.foreground(worker, RAW, fx.turn, fx.exported, expiredAt, () => new Map(), () => ({ runningAll: [] }))
+  assert.equal(unresolved?.kind, 'unknown', 'a foreground tool with no owned background shell still fails closed')
+
+  // An unreplied turn keeps failing closed even while an owned background shell runs.
+  const unreplied = { ...fixture().exported, steps: [
+    { step_index: 10, type: 'USER_INPUT', status: 'DONE', content: 'do it', created_at: iso(NOW - 59_000) },
+    { step_index: 11, type: 'PLANNER_RESPONSE', status: 'RUNNING', tool_calls: [{ name: 'run_command' }], created_at: iso(NOW - 20_000) },
+  ] }
+  const unrepliedFx = fixture({ exported: unreplied, turn: { liveSteps, baseMaxIndex: 9, foregroundAt: 0 } })
+  const stopped = work.foreground(worker, RAW, unrepliedFx.turn, unrepliedFx.exported, expiredAt,
+    () => new Map(), () => ({ runningAll: [task] }))
+  assert.equal(stopped?.kind, 'unknown', 'an unreplied foreground is not swallowed as background')
+
+  // Active model thinking keeps the foreground open even with an owned live shell and a completed reply.
+  for (const thinking of [{ activeThoughtStep: { step_index: 12, thinking: 'still reasoning' } }, { pendingThought: 'still reasoning' }]) {
+    const thinkingFx = fixture({ exported, turn: { liveSteps, baseMaxIndex: 9, foregroundAt: 0, foregroundWorkAt: (NOW - 10_000) - epoch, ...thinking } })
+    const held = work.foreground(worker, RAW, thinkingFx.turn, thinkingFx.exported, expiredAt,
+      () => new Map(), () => ({ runningAll: [task] }))
+    assert.equal(held?.kind, 'unknown', `long thinking must not be released as background: ${JSON.stringify(thinking)}`)
+  }
+
+  // A shell for another command is not attributable to the live tool.
+  const other = work.foreground(worker, RAW, fx.turn, fx.exported, expiredAt, () => new Map(), () => ({ runningAll: [{ ...task, command: 'other-job' }] }))
+  assert.equal(other?.kind, 'unknown', 'a shell for another command must not release the foreground')
+
+  // Antigravity's native export encodes tool arguments as JSON inside a string; background.js decodes it, so the live
+  // command must decode the same way before matching the shell's command.
+  for (const key of ['CommandLine', 'command']) {
+    const encodedSteps = [{ step_index: 10, type: 'PLANNER_RESPONSE', status: 'RUNNING', tool_calls: [{ name: 'run_command', args: { [key]: '"go test ./..."' } }] }]
+    const encodedFx = fixture({ exported, turn: { liveSteps: encodedSteps, baseMaxIndex: 9, foregroundAt: 0, foregroundWorkAt: (NOW - 10_000) - epoch } })
+    const decoded = work.foreground(worker, RAW, encodedFx.turn, encodedFx.exported, expiredAt,
+      () => new Map(), () => ({ runningAll: [{ ...task, command: 'go test ./...' }] }))
+    assert.equal(decoded?.kind, 'background', `JSON-in-string ${key} must match its decoded shell command`)
+
+    const mismatch = work.foreground(worker, RAW, encodedFx.turn, encodedFx.exported, expiredAt,
+      () => new Map(), () => ({ runningAll: [{ ...task, command: 'go test ./other' }] }))
+    assert.equal(mismatch?.kind, 'unknown', `decoded ${key} must still reject a different command`)
   }
 })

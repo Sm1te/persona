@@ -106,8 +106,8 @@ func TestRecordingManifestExactMigratableRoutes(t *testing.T) {
 	manifestRoutes := slices.Clone(api.Routes)
 	slices.Sort(coreRoutes)
 	slices.Sort(manifestRoutes)
-	if len(manifestRoutes) != 22 {
-		t.Fatalf("manifest route count = %d, want 22", len(manifestRoutes))
+	if len(manifestRoutes) != 23 {
+		t.Fatalf("manifest route count = %d, want 23", len(manifestRoutes))
 	}
 	if !slices.Equal(manifestRoutes, coreRoutes) {
 		t.Fatalf("route mismatch\nmanifest: %v\ncore:     %v", manifestRoutes, coreRoutes)
@@ -257,12 +257,12 @@ func TestRecordingC5cProcessKBBridge(t *testing.T) {
 	if err := json.Unmarshal(body, &renamed); err != nil {
 		t.Fatalf("decode title response %q: %v", body, err)
 	}
-	if renamed.Revision != 3 {
-		t.Fatalf("rename revision = %d, want 3; rejected requests must not write", renamed.Revision)
+	if renamed.Revision != 2 {
+		t.Fatalf("rename revision = %d, want 2: a name leaves the content's revision as it is", renamed.Revision)
 	}
 	part, err := client.ReadPart(ctx, id, kbdoc.DocMeta)
-	if err != nil {
-		t.Fatalf("read renamed meta: %v", err)
+	if err != nil || part.Revision != 3 {
+		t.Fatalf("read renamed meta: %v, saves at %d, want 3; rejected requests must not write", err, part.Revision)
 	}
 	var persisted struct {
 		Renamed string `json:"renamed"`

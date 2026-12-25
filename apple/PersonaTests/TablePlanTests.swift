@@ -1,23 +1,51 @@
 import Foundation
+import PersonaKit
 import MarkdownUI
 import SwiftUI
 import Testing
 import UIKit
 @testable import Persona
 
-/// Column bounds of a reply's table (`TablePlan`): a table that fits keeps each column between its narrowest piece and its
-/// one-line width (the Grid shares the width between them, `ReplyBlockHeightTests`); one whose narrowest columns do not
-/// fit scrolls, each column fixed at its one-line width, capped.
+/// Column widths of a reply's table (`TablePlan`): a table that fits draws each column at a width between its narrowest
+/// and its one-line width, shared out so they fill the width (`TablePlan.shared`, #39801; given a range, the Grid drew a
+/// short column near its widest and the table ran past the reply); one whose narrowest pieces do not fit scrolls, each
+/// column fixed at its one-line width, capped.
 struct TablePlanTests {
+    /// Every column on one line fits: each is its widest.
     @Test func fitsAsIs() {
         let p = TablePlan.fit(natural: [20, 80, 100], minimum: [20, 30, 30], available: 300)
-        #expect(p == TablePlan(minimum: [20, 30, 30], maximum: [20, 80, 100], scrolls: false))
+        #expect(p == TablePlan(minimum: [20, 80, 100], maximum: [20, 80, 100], scrolls: false))
     }
 
     /// 「# / 事项 / 裁定」 with a long 「裁定」: it fits, the long column narrowing as far as its words allow.
     @Test func longColumnWraps() {
         let p = TablePlan.fit(natural: [16, 120, 900], minimum: [16, 30, 30], available: 300)
-        #expect(p == TablePlan(minimum: [16, 30, 30], maximum: [16, 120, 900], scrolls: false))
+        // The second column takes its whole line, the long one what is left.
+        #expect(p == TablePlan(minimum: [16, 120, 164], maximum: [16, 120, 164], scrolls: false))
+    }
+
+    /// The narrowest add up to the width, so the Grid cannot give one column less than its narrowest (#39801): a column
+    /// of one long code word keeps it whole while the sentences share what is left.
+    @Test func theNarrowestFillTheWidth() {
+        let p = TablePlan.fit(natural: [110, 600, 900], minimum: [15, 160, 75], available: 280)
+        #expect(!p.scrolls && p.maximum == p.minimum)
+        #expect(abs(p.minimum.reduce(0, +) - 280) < 0.01)
+        #expect(zip(p.minimum, [15, 160, 75]).allSatisfy { $0 >= $1 })
+        #expect(TablePlan.shared([10, 10], upTo: [12, 100], in: 50) == [12, 38])
+    }
+
+    /// Short of room, a column of words keeps about four characters a line (`readable`) or the table scrolls (#39801):
+    /// a label column squeezed to two characters a line read worse than a table that scrolls.
+    @Test func aColumnOfWordsKeepsAFewCharactersOrTheTableScrolls() {
+        let natural: [CGFloat] = [110, 600, 900], minimum: [CGFloat] = [15, 160, 75], readable: [CGFloat] = [60, 160, 75]
+        #expect(TablePlan.fit(natural: natural, minimum: minimum, readable: readable, available: 280).scrolls)
+        let fits = TablePlan.fit(natural: natural, minimum: minimum, readable: readable, available: 300)
+        #expect(!fits.scrolls && fits.minimum == fits.maximum)
+        #expect(zip(fits.minimum, readable).allSatisfy { $0 >= $1 })
+        // Without the readable floor the same table fitted with a 15 pt label column.
+        #expect(!TablePlan.fit(natural: natural, minimum: minimum, available: 280).scrolls)
+        // A column whose words are shorter than the floor keeps its own width.
+        #expect(TablePlan.fit(natural: [30, 100], minimum: [10, 50], readable: [30, 60], available: 200).minimum[0] == 30)
     }
 
     /// A column's narrowest is never more than its one-line width (a short header measured whole).
@@ -36,13 +64,16 @@ struct TablePlanTests {
     /// (the first and last columns here) share what is left and wrap (#21184).
     @Test func figuresStayWholeWhereThereIsRoom() {
         let p = TablePlan.fit(natural: [170, 32, 105, 109], minimum: [50, 32, 50, 55], whole: [50, 32, 105, 75], available: 300)
-        #expect(p == TablePlan(minimum: [50, 32, 105, 75], maximum: [170, 32, 105, 109], scrolls: false))
+        // The figures (105) whole; the two columns of sentences share the 38 pt left.
+        #expect(p == TablePlan(minimum: [69, 32, 105, 94], maximum: [69, 32, 105, 94], scrolls: false))
     }
 
     /// Without that room the figures wrap at their spaces before the table scrolls.
     @Test func figuresWrapBeforeTheTableScrolls() {
         let p = TablePlan.fit(natural: [170, 32, 105, 109], minimum: [50, 32, 50, 55], whole: [50, 32, 105, 75], available: 240)
-        #expect(p == TablePlan(minimum: [50, 32, 50, 55], maximum: [170, 32, 105, 109], scrolls: false))
+        #expect(!p.scrolls && p.maximum == p.minimum)
+        #expect(abs(p.minimum.reduce(0, +) - 240) < 0.01)
+        #expect(p.minimum[2] < 105, "the figures wrap")
         #expect(TablePlan.fit(natural: [170, 32, 105, 109], minimum: [50, 32, 50, 55], whole: [50, 32, 105, 75], available: 180).scrolls)
     }
 
@@ -74,15 +105,31 @@ struct TablePlanTests {
         #expect(narrow.whole == narrow.natural, "never more than its widest cell")
     }
 
+    /// A column of words measures about four characters as its readable narrowest, a short cell its own width.
+    @Test func readableNarrowestOfAColumn() {
+        let words = MarkdownTableText.measure("| t |\n| --- |\n| 一二三四五六七八九十 |", fontSize: 15)
+        #expect(words.readable[0] == MarkdownTableText.readableLine * 15)
+        let short = MarkdownTableText.measure("| t |\n| --- |\n| 是 |", fontSize: 15)
+        #expect(short.readable[0] == short.natural[0])
+    }
+
+    /// A row's cells past the header's are not the table's (cmark drops them): measured from a reply's own text, as the
+    /// picture of a table in a message being selected is, the table has the header's columns.
+    @Test func cellsPastTheHeadersAreNoColumns() {
+        let m = MarkdownTableText.measure("| a | b |\n| --- | --- |\n| 1 | 2 | 3 |", fontSize: 15)
+        #expect(m.natural.count == 2 && m.minimum.count == 2 && m.whole.count == 2 && m.readable.count == 2)
+    }
+
     /// Before the width is known the table fits: it is drawn as the Grid shares whatever width it is offered.
     @Test func fitsBeforeTheWidthIsKnown() {
         let p = TablePlan.fit(natural: Array(repeating: 60, count: 6) + [500], minimum: Array(repeating: 50, count: 7), available: nil)
         #expect(!p.scrolls && p.maximum.last == 500)
     }
 
-    /// Four cells, three gaps and the Grid's two pads.
+    /// Four cells, three gaps and the Grid's two pads, spaced by MarkdownUI's default border width (1 pt), not the rule
+    /// drawn (`TablePlan.border`).
     @Test func chromeOfFourColumns() {
-        #expect(TablePlan.chrome(columns: 4) == 4 * 2 * Theme.Space.s + 5 * Theme.Size.hairline)
+        #expect(TablePlan.chrome(columns: 4) == 4 * 2 * Theme.Space.s + 5 * 1)
     }
 
     /// MarkdownUI draws `<br>` in a cell as a line break: the cell is as wide as its widest line, and the break is no word.
@@ -96,9 +143,66 @@ struct TablePlanTests {
         #expect(MarkdownTableText.rows("| a<br/>b | c<BR> |")[0] == ["a\nb", "c\n"])
     }
 
+    /// A file's icon stays with its name (#40074): the narrowest column has room for both.
+    /// In a chat every code span is in a link that copies it, and one that is a path in a link to it: as wide as the code alone.
+    @Test func codeInALinkIsMeasuredAsCode() {
+        for cell in ["`make test-all`", "见 `arr[0]` 和 `x`", "**`make`** 之后", "``a`b`` 好"] {
+            func table(_ cell: String) -> String { "| 命令 | 说明 |\n| --- | --- |\n| \(cell) | 说明 |" }
+            let plain = MarkdownTableText.measure(table(cell), fontSize: 17)
+            let chat = MarkdownTableText.measure(MarkdownContent(CodeCopyMarkdown.linked(table(cell))).renderMarkdown(), fontSize: 17)
+            #expect(chat.natural == plain.natural && chat.minimum == plain.minimum, "\(cell)")
+        }
+        // A link the reply wrote around code, brackets in its address too.
+        func written(_ cell: String) -> CGFloat { MarkdownTableText.measure(MarkdownContent("| t |\n| --- |\n| \(cell) |").renderMarkdown(), fontSize: 17).natural[0] }
+        #expect(written("[`src/illi.md`](https://e.com/a_(b)_c)") == written("`src/illi.md`"))
+        let path = PathMarkdown("| 文件 |\n| --- |\n| `/work/iiii.md` |")
+        #expect(MarkdownTableText.measure(path.linked { _ in true }.markdown, fontSize: 17).natural == MarkdownTableText.measure(path.source, fontSize: 17).natural)
+    }
+
+    @Test func anIconsRoomCountsWithItsName() {
+        func least(_ cell: String) -> CGFloat { MarkdownTableText.measure("| t |\n| --- |\n| 看 \(cell) |", fontSize: 15).minimum[0] }
+        let name = least("[notes.md](persona-path:/w/notes.md)"), withIcon = least("[\(PathMarkdown.mark)notes.md](persona-path:/w/notes.md)")
+        #expect(withIcon > name + 12)
+        // The first of a cell's line too: only the space behind a break is not drawn, not the icon's room.
+        func whole(_ cell: String) -> CGFloat { MarkdownTableText.measure("| t |\n| --- |\n| \(cell) |", fontSize: 15).natural[0] }
+        let file = "[\(PathMarkdown.mark)notes.md](persona-path:/w/notes.md)"
+        #expect(whole("a<br> \(file)") == whole(file) && whole("a<br>\(file)") == whole(file))
+    }
+
     @Test func rowsOfMarkdown() {
         let rows = MarkdownTableText.rows("| # | 事项 | 裁定 |\n| --- | :-: | ---: |\n| 1 | **小组件** | 见 [文档](https://x) 和 `a\\|b` |")
         #expect(rows == [["#", "事项", "裁定"], ["1", "小组件", "见 文档 和 a|b"]])
+    }
+
+    /// Valid GFM tables without outer pipes parse all columns and measure non-empty column widths instead of
+    /// collapsing to zero columns.
+    @Test func rowsAndMeasureSupportPipeLessGFMTables() {
+        let pipeLess = "Component | Owner | Status\n--- | :-: | ---:\nParser | Core | Ready\nPlanner | Layout | `a\\|b`"
+        #expect(MarkdownTableText.rows(pipeLess) == [
+            ["Component", "Owner", "Status"],
+            ["Parser", "Core", "Ready"],
+            ["Planner", "Layout", "a|b"],
+        ])
+        let measured = MarkdownTableText.measure(pipeLess, fontSize: 15)
+        #expect(measured.natural.count == 3)
+        #expect(measured.minimum.count == 3)
+        #expect(measured.alignments == [.leading, .center, .trailing])
+        #expect(measured.natural.allSatisfy { $0 > 0 })
+
+        // Mixed outer pipes (leading-only, trailing-only, and trailing empty cell).
+        #expect(MarkdownTableText.rows("| a | b\n| --- | ---\n| 1 | 2") == [["a", "b"], ["1", "2"]])
+        #expect(MarkdownTableText.rows("a | b |\n--- | --- |\n1 | 2 |") == [["a", "b"], ["1", "2"]])
+        #expect(MarkdownTableText.rows("| a | b |\n| --- | --- |\n| 1 | |") == [["a", "b"], ["1", ""]])
+    }
+
+    /// An empty column plan (0 columns) never produces a 1 pt clamped width equal to `chrome(columns: 0)`.
+    @Test func emptyPlanNeverClampsToOnePoint() {
+        let empty = TablePlan(minimum: [], maximum: [], scrolls: false)
+        #expect(FittedTable.fittedWidth(for: empty, chrome: TablePlan.chrome(columns: 0)) == nil)
+        let scrolling = TablePlan(minimum: [120, 120], maximum: [120, 120], scrolls: true)
+        #expect(FittedTable.fittedWidth(for: scrolling, chrome: TablePlan.chrome(columns: 2)) == nil)
+        let fitting = TablePlan(minimum: [80, 120], maximum: [80, 120], scrolls: false)
+        #expect(FittedTable.fittedWidth(for: fitting, chrome: TablePlan.chrome(columns: 2)) == 200 + TablePlan.chrome(columns: 2))
     }
 
     /// Each column's alignment from the delimiter row, as GFM reads it (#3863): `--:` trailing, `:-:` centered, `:--`

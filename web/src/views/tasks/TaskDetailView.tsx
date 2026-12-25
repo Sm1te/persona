@@ -27,6 +27,7 @@ import {
 } from "../../features/external-sources/api";
 import { itemRoute } from "../../lib/inbox";
 import { href, navigate, onLinkClick } from "../../lib/router";
+import { useComposition } from "../../lib/ime";
 import { composing } from "../../lib/send-history";
 import { todoStageIndex } from "../../lib/todo-stage";
 import type { TodoDecisionOption } from "../../lib/todo-board-wire";
@@ -35,7 +36,8 @@ import { usePublicUIPlacements } from "../../lib/ui-placements-client";
 import { ONE_PANE, useMedia } from "../../lib/viewport";
 import { onTodoReadsChanged } from "../../lib/todo-read-changes";
 import { useTodoLookup } from "../../lib/todo-owner-needs";
-import { askOptions, askTake, laterRound, openAsk, type AskResponse, type Todo, type TodoAgent, type TodoImage } from "../../lib/todos";
+import { reviewState } from "../../lib/supervision";
+import { askOptions, askTake, laterRound, openAsk, type AskResponse, type Todo, type TodoAgent, type TodoAsk, type TodoImage } from "../../lib/todos";
 import {
   deliveryGateSettingsHref,
   findPRAuthReadFailure,
@@ -48,10 +50,14 @@ import { coreTaskGlance } from "../../features/tasks/glance";
 import { useReachableTask } from "../../features/tasks/todo-reads";
 import { agentName } from "../../lib/agent-kind";
 import { CriterionLine } from "../assistant/CriterionLine";
+import { acceptanceRecheckText } from "../assistant/acceptance-recheck";
 import { TaskGlanceCard } from "../assistant/TaskGlance";
 import RolePipelineUpgradeDialog from "../assistant/RolePipelineUpgradeDialog";
 import { FindingDropScope } from "../assistant/FindingDropScope";
 import { EvidenceLinks } from "../assistant/EvidenceLink";
+import { TaskStoryDiagramScene, TaskStoryJourney, TaskStoryJourneyProvider, TaskStoryServedCriteria, TaskStorySummary, taskDetailStoryTodo } from "../assistant/TaskStory";
+import { taskStory } from "../../lib/task-story";
+import { evidenceAuthorLabel } from "../../lib/evidence-author";
 import { ExecutionPermission, primaryExecutionOption, useExecutionChoice } from "../assistant/ExecutionPermission";
 import { DecisionLaterNotice, useDecisionLater } from "../../features/tasks/DecisionLater";
 import { Button, cx, Dialog, IconButton, Loading, Menu, Pill, toast, useMenu, useNow } from "../../ui/atoms";
@@ -128,7 +134,7 @@ import { TaskPipelineUpgradeItem } from "./tasks-detail-toolbar-actions";
 import { TasksRailToggle, TasksSessionToggle } from "./TasksRailToggle";
 import { agentRefOf, paneAgentOf, paneDotState, primaryActiveAgent as primaryOf, splitLinkedAgents } from "./task-linked-agents";
 import { TaskPanes, TaskSessionPane } from "./TaskSessionPane";
-import { setTaskSessionFolded, showTaskAgent, useShownTaskAgentRef, type TaskPaneLayout } from "./tasks-session-layout";
+import { onTaskPaneUserAction, setTaskSessionFolded, showTaskAgent, useShownTaskAgentRef, withTaskDetailPreferred, type TaskPaneLayout } from "./tasks-session-layout";
 import {
   DEFAULT_VISIBLE_DECISION_GROUPS,
   groupTaskDecisions,
@@ -161,6 +167,7 @@ import {
 
 const TaskImageViewer = lazyPage(() => import("../chat/ImageViewer").then((m) => m.ImageViewer));
 const TodoProgressTimeline = lazyPage(() => import("../todos/TodoTimelineLazy").then((m) => m.TodoTimeline), { listed: false });
+const GoalReturn = lazyPage(() => import("../assistant/TaskGoal").then((m) => m.GoalReturn), { listed: false });
 
 /** The pill tone of a linked session's state: Needs you asks for the user, Working and Unread have something on,
  *  Seen and the rest are quiet. */
@@ -193,6 +200,10 @@ export interface TaskDetailViewProps {
   /** The Tasks page's detail and session panes (#30043): the layout worked out for the room beside the tree. Omitted
    *  (or not `available`) on phones, narrow windows and drawers, where the detail stands alone as before. */
   panes?: TaskPaneLayout;
+  /** Hint from the list/workspace selection that this task needs owner verification or an ask answer before cold detail loads. */
+  preferDetailWhileLoading?: boolean;
+  /** Monotonic selection tick bumped when a task row is explicitly clicked, re-revealing the detail pane if yielded. */
+  detailRevealTick?: number;
 }
 
 function taskDecisionReviewAt(task: TaskDetailRow | undefined): string {
@@ -561,7 +572,9 @@ export function TaskDetailView({
   onToggleSidebar,
   railCollapsed = false,
   onToggleRail,
-  panes,
+  panes: layoutPanes,
+  preferDetailWhileLoading = false,
+  detailRevealTick = 0,
 }: TaskDetailViewProps) {
   const { TaskDetailSlot } = useTasksSlotSurface();
   const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
@@ -629,6 +642,14 @@ export function TaskDetailView({
 
   // Loop 3: Ask reply & manual decision recording
   const [askReplyText, setAskReplyText] = useState("");
+  const [returnBusy, setReturnBusy] = useState(false);
+  const [userYieldedDetail, setUserYieldedDetail] = useState(false);
+  useEffect(() => onTaskPaneUserAction((action) => {
+    if (action === "open-session" || action === "fold-detail") {
+      setUserYieldedDetail(true);
+    }
+  }), []);
+  const askIme = useComposition();
   const [dismissReceipt, setDismissReceipt] = useState<{ dismissalId: string; reviewAt: string } | null>(null);
   const [decisionFormOpen, setDecisionFormOpen] = useState(false);
   const [decisionQuestion, setDecisionQuestion] = useState("");
@@ -709,6 +730,8 @@ export function TaskDetailView({
   useEffect(() => {
     setDismissReceipt(null);
     setAskReplyText("");
+    setReturnBusy(false);
+    setUserYieldedDetail(false);
     setDetailTab("overview");
     setProgress(undefined);
     setBreadcrumb(null);
@@ -739,6 +762,13 @@ export function TaskDetailView({
     setHistoryAgentsExpanded(true);
     setExtRunFormOpen(false);
   }, [taskId, effectiveManager, owner]);
+
+  useEffect(() => {
+    if (detailRevealTick > 0) {
+      setUserYieldedDetail(false);
+      setDetailTab("overview");
+    }
+  }, [detailRevealTick]);
 
   useEffect(() => () => {
     clearTimeout(titleSavedTimerRef.current);
@@ -1035,6 +1065,9 @@ export function TaskDetailView({
         if (err instanceof ApiError && err.code === "execution_permission_changed") {
           toast(t("assistant-decisionrow.execution_changed"), "error");
           reload();
+        } else if (err instanceof ApiError && err.code === "todo_accept_delivery_changed") {
+          reload();
+          onMutated?.();
         } else if (err instanceof ApiError && err.status === 409 && err.code === "ask_stale") {
           toast(t("tasks-core.ask_stale"), "ok");
           reload();
@@ -1138,7 +1171,27 @@ export function TaskDetailView({
       reload();
     },
   });
-  const visibleAsk = decisionIsDismissed || later ? undefined : ask;
+  const taskTodo = useMemo<Todo | undefined>(() => {
+    if (!task) return undefined;
+    const mapped = taskDetailStoryTodo(task);
+    return targetManager ? { ...mapped, manager: targetManager } : mapped;
+  }, [task, targetManager]);
+  const isUserCheck = Boolean(
+    task &&
+    taskTodo &&
+    !isTerminalTaskPhase(task.phase) &&
+    !task.done_at &&
+    reviewState(taskTodo) === "user_check",
+  );
+  const acceptanceRecheck = task?.supervision?.acceptance_recheck;
+  const userCheckFallbackAsk: TodoAsk | undefined =
+    isUserCheck && !ask && !activeDismissal && task
+      ? {
+          verdict: task.supervision?.reviews?.at(-1)?.note?.trim() || t("assistant-tasks.review_user_check"),
+          asked_at: "",
+        }
+      : undefined;
+  const visibleAsk = decisionIsDismissed || later ? undefined : (ask ?? userCheckFallbackAsk);
   const expiredQuestions = visibleAsk?.questions;
   const isExpiredQuestionAsk = Boolean(expiredQuestions?.length);
   const rawOptions = visibleAsk ? askOptions(visibleAsk) : [];
@@ -1157,6 +1210,18 @@ export function TaskDetailView({
   const decisionAskId = visibleAsk?.asked_at ? `todo:decision@${visibleAsk.asked_at}` : undefined;
   // a blocked round (#25490) takes only its recorded answer again; Don't handle hands it to the supervisor (#25534)
   const kept = blockedChoice(visibleAsk);
+  const showGoalReturn = Boolean(
+    visibleAsk &&
+    taskTodo &&
+    !kept &&
+    options.length === 0 &&
+    takeKind &&
+    (isUserCheck || takeKind === "accept") &&
+    (!visibleAsk.outcome || (isUserCheck && visibleAsk.outcome === "done")),
+  );
+  useEffect(() => {
+    if (showGoalReturn) void GoalReturn.preload();
+  }, [showGoalReturn]);
 
   // What an answer the hub took says (#25289): on its way while recorded and not yet with the Agent, recorded for the
   // supervisor when no Agent could take it, answered once the Agent has it.
@@ -1204,15 +1269,28 @@ export function TaskDetailView({
   };
 
   const acceptCurrentAsk = () => {
-    if (!task || !ask || !canWrite) return;
+    if (!task || !visibleAsk || !canWrite || returnBusy || acceptanceRecheck) return;
     void runAction("accept", async () => {
-      const reply = await acceptTask(task.id, { asked_at: ask.asked_at }, targetManager);
+      let stillRunning;
+      if (ask) {
+        const reply = await acceptTask(task.id, { asked_at: ask.asked_at }, targetManager);
+        stillRunning = reply?.still_running;
+      } else {
+        const reply = await editTask(task.id, { done: true }, targetManager);
+        applyTaskWrittenToCache(reply.task);
+        stillRunning = reply.still_running;
+      }
       const undo = () => void editTask(task.id, { done: false }, targetManager).then((r) => { applyTaskWrittenToCache(r.task); reload(); }, () => {});
-      if (!sayStillRunning(reply?.still_running, task.title, true, undo)) toast(t("tasks-core.ask_answered"), "ok");
+      if (!sayStillRunning(stillRunning, task.title, true, undo)) toast(t("tasks-core.ask_answered"), "ok");
       onMutated?.();
       reload();
     });
   };
+
+  const handleAskReturned = useCallback(() => {
+    onMutated?.();
+    reload();
+  }, [onMutated, reload]);
 
   const handleDismissAsk = () => {
     if (!task || !ask || !canWrite) return;
@@ -1507,7 +1585,18 @@ export function TaskDetailView({
   // The header's Open goes to the session that most needs a look, not just the first one linked.
   const primaryActiveAgent = useMemo(() => primaryOf(activeAgents), [activeAgents]);
   // The session pane beside the detail (#30043): the Agent picked with Show here while still linked, else the primary
-  // one, else the latest past one.
+  // one, else the latest past one. When the task needs owner verification or an ask answer in the detail view (#41235),
+  // keep the detail pane visible until the owner explicitly switches to the Agent session for this task.
+  const taskNeedsDetailReview = Boolean(
+    !later && (
+      isUserCheck ||
+      Boolean(visibleAsk) ||
+      (loading && !task && preferDetailWhileLoading)
+    ),
+  );
+  const panes = layoutPanes && taskNeedsDetailReview && !userYieldedDetail
+    ? withTaskDetailPreferred(layoutPanes)
+    : layoutPanes;
   const paneOn = Boolean(panes?.available);
   const paneTaskKey = taskCompositeKey(task?.manager || effectiveManager, taskId);
   const pickedAgent = useShownTaskAgentRef(paneTaskKey);
@@ -1516,6 +1605,7 @@ export function TaskDetailView({
   const paneDot = paneDotState(activeAgents.find((a) => agentRefOf(a.agent) === paneAgentRef)?.state);
   const showAgentHere = (ag: TodoAgent) => {
     showTaskAgent(paneTaskKey, agentRefOf(ag));
+    setUserYieldedDetail(true);
     if (panes && !panes.session) setTaskSessionFolded(false);
   };
   const taskTerminal = Boolean(task && isTerminalTaskPhase(task.phase));
@@ -1936,6 +2026,8 @@ export function TaskDetailView({
   ) : null;
   const lead = primaryActiveAgent && agentLookup(primaryActiveAgent.machine_id, primaryActiveAgent.session_id);
   const glance = coreTaskGlance(task, criteria, { now, machines, session: agentLookup, lead });
+  const storyTodo = taskDetailStoryTodo(task);
+  const legacyStory = taskStory({ todo: storyTodo, glance, now });
   const saidWait = WAIT_SAID.has(glance.state) || (tabbed && showProgressTimeline && progress?.latest.trim() === waitReasonText);
 
   const briefWords = <>
@@ -2258,12 +2350,13 @@ export function TaskDetailView({
         </header>
 
         <div className="tasks-core-scroll">
-          <TaskDetailSections
+          <TaskStoryJourneyProvider todo={storyTodo}><TaskDetailSections
             tab={tabbed ? detailTab : undefined}
             onTab={setDetailTab}
             progressCount={(showProgressTimeline && progress?.count) || events.length}
             parent={!!breadcrumb?.childProgress?.total}
             decisionCount={decisions.length}
+            decisionFormOpen={decisionFormOpen}
             header={<>
             {/* Transient refresh error notice when cached detail is still on screen */}
             {Boolean(error) && (
@@ -2383,7 +2476,11 @@ export function TaskDetailView({
               {!tabbed && stageBar}
             </section>
             </>}
-            glance={<TaskGlanceCard glance={glance} />}
+            glance={<>
+              <TaskGlanceCard glance={glance} />
+              <TaskStorySummary todo={storyTodo} glance={glance} />
+            </>}
+            storyDiagram={<TaskStoryDiagramScene todo={storyTodo} />}
             attention={<>
             {/* Keep failures and pending questions actionable above every tab. */}
             {task.start_error && (
@@ -2467,6 +2564,14 @@ export function TaskDetailView({
 
                 {visibleAsk && (
                   <>
+                    {acceptanceRecheck && (
+                      <div role="status" data-acceptance-recheck className="rounded-control border border-line bg-surface p-3 text-sm leading-relaxed">
+                        <div className="font-medium text-ink">{acceptanceRecheckText(task.supervision ?? undefined)}</div>
+                        <div className="mt-1 text-label text-ink-2">
+                          {t(acceptanceRecheck.queued ? "assistant-brief.recheck_queued" : "assistant-brief.recheck_retrying")}
+                        </div>
+                      </div>
+                    )}
                     <p className="text-sm font-medium text-ink [overflow-wrap:anywhere]">{visibleAsk.verdict}</p>
                     {(visibleAsk.link || visibleAsk.links?.length) && (
                       <div data-task-ask-links className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
@@ -2529,17 +2634,29 @@ export function TaskDetailView({
                         })}
                       </div>
                     ) : takeKind ? (
-                      <div className="flex flex-wrap gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         {/* acknowledges or accepts the active ask in task detail body */}
                         <Button
                           tone="primary"
                           size="sm"
-                          disabled={!canWrite}
+                          disabled={!canWrite || returnBusy || Boolean(busyAction) || Boolean(acceptanceRecheck)}
                           busy={busyAction === "accept"}
                           onClick={acceptCurrentAsk}
                         >
-                          {takeKind === "ack" ? t("tasks-core.ask_ack") : t("tasks-core.ask_accept")}
+                          {takeKind === "ack" && !isUserCheck ? t("tasks-core.ask_ack") : t("tasks-core.ask_accept")}
                         </Button>
+                        {showGoalReturn && taskTodo && (
+                          // returns a verification ask for rework in task detail body
+                          <Suspense fallback={null}>
+                            <GoalReturn
+                              key={`${task.id}:${visibleAsk.asked_at}`}
+                              todo={taskTodo}
+                              disabled={!canWrite || Boolean(busyAction)}
+                              onBusyChange={setReturnBusy}
+                              onReturned={handleAskReturned}
+                            />
+                          </Suspense>
+                        )}
                       </div>
                     ) : null}
 
@@ -2577,8 +2694,11 @@ export function TaskDetailView({
                               value={askReplyText}
                               placeholder={t("tasks-core.ask_reply_placeholder")}
                               onChange={(e) => setAskReplyText(e.target.value)}
+                              {...askIme.handlers}
+                              onFocus={askIme.reset} // the last question's field may have gone mid-word
+                              onBlur={askIme.onBlur}
                               onKeyDown={(e) => {
-                                if (e.key === "Enter" && askReplyText.trim()) {
+                                if (e.key === "Enter" && !askIme.busy(e.nativeEvent) && askReplyText.trim()) {
                                   e.preventDefault();
                                   answerAskText();
                                 }
@@ -2600,7 +2720,7 @@ export function TaskDetailView({
                       </>
                     )}
                     {laterAction.canDefer && (
-                      <div>{/* defers the active ask decision to later */}<Button tone="quiet" className="min-h-11" disabled={!!busyAction} busy={laterAction.busy} onClick={laterAction.defer}>
+                      <div>{/* defers the active ask decision to later */}<Button tone="quiet" className="min-h-11" disabled={Boolean(busyAction) || returnBusy} busy={laterAction.busy} onClick={laterAction.defer}>
                         {t("assistant-task-actions.later")}
                       </Button></div>
                     )}
@@ -2631,6 +2751,7 @@ export function TaskDetailView({
             {/* After the timeline: before the wait banner in the default layout, after it on the tabbed Progress tab. The wait slot stays falsy when there is no wait. */}
             <TaskCoveredByBanner taskId={task.id} onOpen={handleSlotOpenTask} />
             </>}
+            storyHistory={<TaskStoryJourney todo={storyTodo} />}
             wait={waitReasonText && (!saidWait || task.wait?.until) && !(waitKey === "dependency" && activeGates.length > 0) && (
               <div
                 className={tabbed ? "flex flex-wrap items-center gap-2 text-meta text-ink-2" : "task-detail-wait-banner"}
@@ -3236,9 +3357,8 @@ export function TaskDetailView({
                     {expectedTimeMeta}
                   </div>
                 )}
-                {tabbed && briefWords}
                 {criteria.length > 0 && (
-                  <div className="flex flex-col gap-1">
+                  <div className="flex flex-col gap-1" data-task-story-criteria>
                     <div className="tasks-core-section-heading">
                       <span className="inline-flex items-baseline gap-2">
                         <span>{t("tasks-core.brief_criteria")}</span>
@@ -3248,17 +3368,35 @@ export function TaskDetailView({
                       </span>
                       {expectedTimeMeta}
                     </div>
-                    <ul className="tasks-core-criteria-list" data-testid="task-criteria-list">
-                      {criteria.map((c, idx) => (
-                        <CriterionLine key={idx} text={c.criterion} mark={criterionMark(c.state)} state={criterionStateLabel(c.state)} evidence={c.evidence} />
-                      ))}
-                    </ul>
+                    <TaskStoryServedCriteria todo={storyTodo} glance={glance}>
+                    {(servedStory) => {
+                      const rows = servedStory
+                        ? servedStory.criteria.map((storyCriterion) => ({ storyCriterion, detail: criteria.find((c) => c.criterion === storyCriterion.entry.criterion) }))
+                        : criteria.map((detail) => ({ detail, storyCriterion: legacyStory.criteria.find((item) => item.entry.criterion === detail.criterion) }));
+                      return <ul className="tasks-core-criteria-list" data-testid="task-criteria-list">
+                        {rows.map(({ detail: c, storyCriterion }, idx) => {
+                          const fallbackMark = c ? criterionMark(c.state) : storyCriterion?.entry.mark ?? "open";
+                          const mark = storyCriterion?.entry.mark ?? fallbackMark;
+                          const state = mark === "dropped" ? t("task-story.criterion_dropped")
+                            : mark === "met" && storyCriterion?.confidence === "reported" ? t("task-story.criterion_reported_met")
+                              : mark === "met" && storyCriterion?.confidence === "unknown" ? t("task-story.criterion_met_unknown")
+                                : mark === "met" && storyCriterion?.confidence === "verified" ? t("task-story.criterion_verified_short")
+                                  : c && mark === fallbackMark ? criterionStateLabel(c.state) : t(`criterion-review.acceptance_${mark}`);
+                          return <CriterionLine key={idx} text={storyCriterion?.entry.criterion ?? c?.criterion ?? ""} mark={mark} state={state}
+                            evidence={storyCriterion?.entry.evidence || c?.evidence}
+                            confidence={storyCriterion?.confidence ?? "unknown"}
+                            byline={evidenceAuthorLabel(storyCriterion?.entry.by, { manager: task.manager, lookup: agentLookup })}
+                            bylineAt={storyCriterion?.entry.at} />;
+                        })}
+                      </ul>;
+                    }}
+                    </TaskStoryServedCriteria>
                   </div>
                 )}
 
-                {!tabbed && (showBriefGoal || outOfBounds.length > 0) && (
+                {(showBriefGoal || outOfBounds.length > 0) && (
                   <DisclosureSection testId="task-brief-fold" headerClassName="flex min-h-9 w-full min-w-0 items-center gap-2 text-meta font-medium text-ink pointer-coarse:min-h-11"
-                    header={t("tasks-core.brief_only")} bodyClassName="flex flex-col gap-2 pb-1 pl-5">
+                    header={t("task-story.origin")} bodyClassName="flex flex-col gap-2 pb-1 pl-5">
                     {briefWords}
                   </DisclosureSection>
                 )}
@@ -3861,7 +3999,7 @@ export function TaskDetailView({
             dates={<p className="text-label tabular-nums text-ink-3" data-testid="task-detail-dates">
               {t("tasks-core.meta_updated", { time: ago(task.updated_at) || formatDate(task.updated_at) })} · {t("tasks-core.meta_created", { time: formatDate(task.created_at) })}
             </p>}
-          />
+          /></TaskStoryJourneyProvider>
         </div>
 
         {unlinkAgent && (

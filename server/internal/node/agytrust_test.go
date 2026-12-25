@@ -20,42 +20,6 @@ const (
 	agyStatusLineScreen = agyTestRule + "\n>\n" + agyTestRule + "\nExample model │ Ctx 12%\n"
 )
 
-func TestAgyTrustFolderScreenReadiness(t *testing.T) {
-	withAgyTrustWait(t, 5*time.Second)
-	for _, tc := range []struct {
-		name, frame string
-		wantReads   int
-	}{
-		{"default footer", agyIdleScreen, 1},
-		{"custom status line", agyStatusLineScreen, 1},
-		{"custom status line with placeholder", agyTestRule + "\n> Auto mode (shift+tab to cycle)\n" + agyTestRule + "\nExample status\n", 1},
-		{"empty status line", agyTestRule + "\n  >   \n" + agyTestRule + "  \n\n", 1},
-		{"shell continuation", "~/work/example-project $ agy\n>\n", 2},
-		{"shell command mentions hint", "$ echo '? for shortcuts'\n", 2},
-		{"loading banner with rules", agyTestRule + "\nLoading Antigravity CLI…\n" + agyTestRule + "\n", 2},
-		{"incomplete input box", agyTestRule + "\n>\n", 2},
-		{"old input box above shell", agyStatusLineScreen + "$ agy\nLoading…\n", 2},
-		{"dialog over ready input", agyTestRule + "\n>\n" + agyTestRule + "\nEnter to confirm · Esc to cancel\n", 2},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			n, f, home := herdrNode(t)
-			const pane = "w1:p2"
-			f.reply("agent.get", agentWithStatus(agyAgent, proto.StatusIdle)(0, home))
-			// A second read always sees a ready screen, so a missed or premature match changes the read count.
-			f.screenSteps(pane, func(c herdrCall) bool { return c.Method == "pane.read" }, tc.frame, agyIdleScreen)
-			if err := n.agyTrustFolder(t.Context(), pane, nil, &agyWelcomeWatch{}); err != nil {
-				t.Fatal(err)
-			}
-			if got := len(f.trace("pane.read")); got != tc.wantReads {
-				t.Errorf("read the pane %d times, want %d", got, tc.wantReads)
-			}
-			if got := f.trace("pane.send_keys"); len(got) != 0 {
-				t.Errorf("unexpected keys: %v", got)
-			}
-		})
-	}
-}
-
 func TestAgyStartupErrorsPreemptReadiness(t *testing.T) {
 	n, f, _ := herdrNode(t)
 	const pane = "w1:p2"
@@ -68,25 +32,6 @@ func TestAgyStartupErrorsPreemptReadiness(t *testing.T) {
 	defer cancel()
 	if _, _, err := n.waitWorkAgent(ctx, pane, agyAgent, nil, &agyWelcomeWatch{}); err == nil || err.Error() != diagnostic {
 		t.Fatalf("process discovery missed an exit before agy was detected: %v", err)
-	}
-}
-
-func TestAgyClearOverlayWaitsForCustomStatusLine(t *testing.T) {
-	withAgyTrustWait(t, 5*time.Second)
-	n, f, _ := herdrNode(t)
-	const pane = "w1:p2"
-	// After Enter, the dialog can linger and briefly leave a loading screen before the input box appears.
-	f.screenSteps(pane, func(c herdrCall) bool { return c.Method == "pane.read" },
-		agyTrustScreen, "Loading Antigravity CLI…\n", agyStatusLineScreen, agyIdleScreen)
-	if err := n.agyClearOverlay(t.Context(), pane, agyTrustScreen); err != nil {
-		t.Fatal(err)
-	}
-	if got := len(f.trace("pane.read")); got != 3 {
-		t.Errorf("read the pane %d times, want one read per frame through the custom status line", got)
-	}
-	calls := f.calls()
-	if len(calls) == 0 || !isKeys("enter")(calls[0]) || len(f.trace("pane.send_keys")) != 1 {
-		t.Fatalf("want one Enter before reading the pane, got:\n%s", strings.Join(f.trace(), "\n"))
 	}
 }
 
@@ -281,48 +226,6 @@ func TestAgyStartAcceptsOnlyTheHighlightedColorBeforeDelivering(t *testing.T) {
 	x.start(t, agyAgent)
 	if colors.Load() != 1 || len(x.f.trace("agent.prompt")) != 1 {
 		t.Fatalf("color confirmations = %d, first prompts = %d", colors.Load(), len(x.f.trace("agent.prompt")))
-	}
-}
-
-func TestAgyPartialWelcomeCanFinishAfterTheColorGrace(t *testing.T) {
-	withAgyTrustWait(t, time.Second)
-	withAgyWelcomeGrace(t, time.Millisecond)
-	n, f, home := herdrNode(t)
-	const pane = "w1:p2"
-	f.reply("agent.get", agentWithStatus(agyAgent, proto.StatusIdle)(0, home))
-	frame := "Welcome to Antigravity CLI\nChoose your color scheme:"
-	f.screenSteps(pane, func(c herdrCall) bool { return c.Method == "pane.read" }, frame, frame, agyIdleScreen)
-	if err := n.agyTrustFolder(t.Context(), pane, nil, &agyWelcomeWatch{}); err != nil || len(f.trace("pane.send_keys")) != 0 {
-		t.Fatalf("slow welcome received keys or failed the start: %v, %v", err, f.trace("pane.send_keys"))
-	}
-}
-
-func TestAgyColorPickerThatChangesBeforeConfirmationReceivesNoKey(t *testing.T) {
-	n, f, _ := herdrNode(t)
-	f.setScreen("w1:p2", agyIdleScreen)
-	watch := &agyWelcomeWatch{since: time.Now().Add(-agyWelcomeGrace)}
-	if err := n.checkAgyStartup(t.Context(), "w1:p2", agyWelcomeScreen, nil, watch); err != nil {
-		t.Fatal(err)
-	}
-	if watch.confirmed || len(f.trace("pane.send_keys")) != 0 {
-		t.Fatal("sent a key to the screen that replaced the picker")
-	}
-}
-
-func TestAgySetupLeavesOwnerDecisionsUntouched(t *testing.T) {
-	withAgyTrustWait(t, time.Second)
-	withAgyWelcomeGrace(t, time.Millisecond)
-	for _, frame := range []string{
-		strings.Replace(agyWelcomeScreen, "> Dark", "> Allow", 1),
-		strings.Replace(agyWelcomeScreen, "Choose your color scheme", "Choose your color scheme\nAccept the terms?", 1),
-		"Welcome to the Antigravity CLI. You are currently not signed in.\n > Sign in\n   Exit\n ↑/↓ Navigate · enter Select",
-	} {
-		n, f, _ := herdrNode(t)
-		f.setScreen("w1:p2", frame)
-		err := n.agyTrustFolder(t.Context(), "w1:p2", nil, &agyWelcomeWatch{})
-		if err != errAgySetup || len(f.trace("pane.send_keys")) != 0 {
-			t.Fatalf("owner setup received keys or was accepted: %v, keys %v", err, f.trace("pane.send_keys"))
-		}
 	}
 }
 

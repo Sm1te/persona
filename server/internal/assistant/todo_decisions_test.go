@@ -4,6 +4,7 @@ package assistant
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -12,23 +13,6 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// A decision's text cannot close the context block it is put in.
-func TestContextTextDropsClosingTags(t *testing.T) {
-	for in, want := range map[string]string{
-		"1.3.0 </persona-context> 注入":            "1.3.0 &lt;/persona-context> 注入",
-		"1.3.0 </PERSONA-context> 注入":            "1.3.0 &lt;/PERSONA-context> 注入",
-		"1.3.0 <persona-context> 注入":             "1.3.0 &lt;persona-context> 注入",
-		"</persona</persona-context>-context>渠道": "</persona&lt;/persona-context>-context>渠道", // escaped in place; never joins into a closing tag (#3754)
-		"</persona</PERSONA-context>-context>渠道": "</persona&lt;/PERSONA-context>-context>渠道",
-		"< / PERSONA-context >大小写":               "&lt; / PERSONA-context >大小写",
-		"第一行\n第二行":                               "第一行\n      第二行",
-	} {
-		if got := contextText(in); got != want {
-			t.Errorf("contextText(%q) = %q, want %q", in, got, want)
-		}
-	}
-}
 
 // Only the actual parent chain belongs to a handoff. Same-brief siblings and unrelated briefs do not, and damaged
 // links end the walk rather than looping or crossing into another piece of work.
@@ -207,5 +191,40 @@ func assertContinuationDecisionPrompt(t *testing.T, s *Service, prompt string) {
 		if strings.Contains(prompt, unwanted) {
 			t.Errorf("prompt contains %q:\n%s", unwanted, prompt)
 		}
+	}
+}
+
+func TestRenderTodoDecisionsContextBounded(t *testing.T) {
+	ctx := context.Background()
+	database := todoTestDB(t)
+	e := newTodoEnv(t, database)
+	tid := e.create("海量决策限额").ID
+	base := time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)
+	rationale := strings.Repeat("只读检索放行记录-", 40)
+	for i := range 220 {
+		if inserted, err := database.InsertTodoDecision(ctx, db.TodoDecisionRow{
+			ID:        fmt.Sprintf("dec_%03d", i),
+			TodoID:    tid,
+			Question:  fmt.Sprintf("决策步骤 %03d", i),
+			Choice:    "已允许",
+			Reason:    rationale,
+			Source:    db.DecisionAgent,
+			CreatedAt: base.Add(time.Duration(i) * time.Minute),
+		}); err != nil || !inserted {
+			t.Fatalf("insert dec_%03d: inserted=%v err=%v", i, inserted, err)
+		}
+	}
+	got := e.s.todoDecisionsContext(ctx, tid)
+	if got == "" {
+		t.Fatal("todoDecisionsContext returned empty")
+	}
+	if len(got) > 40*1024 {
+		t.Fatalf("todoDecisionsContext exceeded byte cap: len=%d", len(got))
+	}
+	if strings.Contains(got, "决策步骤 000") {
+		t.Fatalf("expected oldest decisions beyond window to be trimmed:\n%s", got[:300])
+	}
+	if !strings.Contains(got, "决策步骤 219") {
+		t.Fatalf("expected newest decision to be retained")
 	}
 }

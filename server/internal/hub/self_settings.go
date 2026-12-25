@@ -14,9 +14,9 @@ import (
 	"github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // The hub's own settings persona_settings offers (docs/assistant/assistant.md "Current structure", the "Control Persona
@@ -173,14 +173,6 @@ func (h *Hub) toolPersonaSettings(ctx context.Context, from string, m *Machine, 
 	return out.Text, err
 }
 
-func (m *Machine) settingComputerName() string {
-	name := m.name()
-	if name == m.cfg.ID {
-		return textfmt.Clip(name, 12)
-	}
-	return name
-}
-
 func orNone(s string) string {
 	if strings.TrimSpace(s) == "" {
 		return "（无）"
@@ -228,12 +220,8 @@ func (h *Hub) managerSettings(ctx context.Context, id string) []extwire.Setting 
 // (claudedirs.go). Same as the machine settings page (PUT /api/v1/machines/{mid}/claude-dirs/blocked).
 
 func (h *Hub) blockedClaudeDirsSetting() selfSetting {
-	return selfSetting{key: "agents.blocked_claude_dirs", title: i18n.T(h.userLang(), "hub-self_settings_claudedirs.title"),
-		about: "per machine, Claude Code config directories (CLAUDE_CONFIG_DIR) whose sessions are kept out of Agents: " +
-			"not scanned, not remembered, their sessions not listed (for automations that run claude with a directory of " +
-			"their own). get lists each machine's directories and patterns",
-		value: `add: {"machine": machine id, "pattern": a path or glob starting with / or ~/ (~ is that machine's home) or, on Windows, ` +
-			`with a drive or share (C:\…, \\server\share\…), e.g. "~/.automation/*"}; remove: "<machine id>:<pattern>"`,
+	title, about, value := httpauth.BlockedClaudeDirsMeta(h.userLang())
+	return selfSetting{key: "agents.blocked_claude_dirs", title: title, about: about, value: value,
 		get: h.getBlockedClaudeDirs, add: h.addBlockedClaudeDir, remove: h.removeBlockedClaudeDir}
 }
 
@@ -282,7 +270,7 @@ func (h *Hub) addBlockedDir(ctx context.Context, v json.RawMessage, valid func(s
 	if slices.Contains(now, p) {
 		return &selfChange{summary: p + " is already blocked on " + m.cfg.ID + "."}, nil
 	}
-	return &selfChange{summary: i18n.T(h.userLang(), msgKey, i18n.Args{"machine": m.settingComputerName(), "path": p}),
+	return &selfChange{summary: i18n.T(h.userLang(), msgKey, i18n.Args{"machine": httpauth.SettingComputerName(m.cfg.ID, m.name()), "path": p}),
 		apply: func(ctx context.Context, _ map[string]string) (string, error) {
 			now, err := read(m, ctx)
 			if err != nil {
@@ -312,7 +300,7 @@ func (h *Hub) removeBlockedDir(ctx context.Context, id, msgKey string, read func
 	if !slices.Contains(now, p) {
 		return nil, fmt.Errorf("%s is not blocked on %s (get lists the patterns)", p, m.cfg.ID)
 	}
-	return &selfChange{summary: i18n.T(h.userLang(), msgKey, i18n.Args{"machine": m.settingComputerName(), "path": p}),
+	return &selfChange{summary: i18n.T(h.userLang(), msgKey, i18n.Args{"machine": httpauth.SettingComputerName(m.cfg.ID, m.name()), "path": p}),
 		apply: func(ctx context.Context, _ map[string]string) (string, error) {
 			now, err := read(m, ctx)
 			if err != nil {
@@ -339,16 +327,9 @@ func (h *Hub) removeBlockedClaudeDir(ctx context.Context, id string) (*selfChang
 // machine (codex_dirs.go, #24650). Same as PUT /api/v1/machines/{mid}/codex-dirs/blocked.
 
 func (h *Hub) blockedCodexDirsSetting() selfSetting {
-	return selfSetting{
-		key:   "agents.blocked_codex_dirs",
-		title: i18n.T(h.userLang(), "hub-self_settings_codexdirs.title"),
-		about: "per machine, Codex home directories (CODEX_HOME) kept out of Agents: " +
-			"not discovered, not remembered in codex_inventory, not hooked, not scanned with sqlite3, their sessions not listed " +
-			"(for automations that run codex with ephemeral CODEX_HOME directories). get lists each machine's directories and patterns",
-		value: `add: {"machine": machine id, "pattern": a path or glob starting with /, ~/ or * (~ is that machine's home) or, on ` +
-			`Windows, with a drive or share (C:\…, \\server\share\…), e.g. "~/multica_workspaces_*/**/codex-home"}; remove: "<machine id>:<pattern>"`,
-		get: h.getBlockedCodexDirs, add: h.addBlockedCodexDir, remove: h.removeBlockedCodexDir,
-	}
+	title, about, value := httpauth.BlockedCodexDirsMeta(h.userLang())
+	return selfSetting{key: "agents.blocked_codex_dirs", title: title, about: about, value: value,
+		get: h.getBlockedCodexDirs, add: h.addBlockedCodexDir, remove: h.removeBlockedCodexDir}
 }
 
 func (h *Hub) getBlockedCodexDirs(ctx context.Context) (string, error) {

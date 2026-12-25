@@ -2,15 +2,9 @@ package node
 
 import (
 	"context"
-	"encoding/json"
 
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/node/localext"
 )
-
-func mcpToolsParams(input json.RawMessage, session string, assistant, guest bool) assistantwire.MCPToolsQuery {
-	return localext.Query(input, session, assistant, guest)
-}
 
 // Read the launch snapshot under the same lock as runner handover.
 func (p *assistantProc) startupCatalog() string {
@@ -19,9 +13,8 @@ func (p *assistantProc) startupCatalog() string {
 	return p.catalogDigest
 }
 
-func (n *Node) staleCatalog(ctx context.Context, p *assistantProc) bool {
-	digest := localext.Probe(ctx, n.discoverMCP, n.guestMCPSessionID(p.id), p.cwd, p.toolSet, p.guest)
-	return digest != "" && digest != p.startupCatalog()
+func (n *Node) staleCatalog(ctx context.Context, p *assistantProc, idleSend bool) bool {
+	return localext.Stale(ctx, n.discoverMCP, n.guestMCPSessionID(p.id), p.cwd, p.toolSet, p.guest, idleSend, p.startupCatalog)
 }
 
 // Every launch, including retries and cold compactions, starts with a fresh snapshot.
@@ -32,4 +25,8 @@ func (n *Node) launchCatalog(ctx context.Context, id, cwd, set string, guest, cl
 			n.prewarmMCPDiscovery(id, true, localext.ClaudePrewarmQuery(id, cwd, set))
 		}
 	})
+}
+
+func (n *Node) keepUnpersistedTraexCatalog(p *assistantProc, id string) bool {
+	return p != nil && localext.PreserveUnpersistedTraex(p.agent, p.alive(), n.traexPath(id) != "")
 }

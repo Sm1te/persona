@@ -10,7 +10,8 @@ import { supersededFailedStartTargets } from "../../lib/todo-triage";
 import { reviewReportLab, subscribeReviewReportLab, useSidebarDerivedNav } from "../../lib/labs";
 import { decisionLaterKey } from "../../lib/assistant-entries";
 import { TodoAskLine } from "../TodoAsk";
-import { decisionDismissed, reviewState } from "../../lib/supervision";
+import { openDecisionAsk } from "../../lib/decision-card";
+import { reviewState } from "../../lib/supervision";
 import { progressLine } from "../../lib/supervision-more";
 import { VerificationReport } from "./VerificationReport";
 import { getPanel, openPanel, useSidePanelHeader, type TaskPanelAgent } from "../../lib/panel";
@@ -70,10 +71,11 @@ function openInWindow(to: Route): MenuItem {
 function TaskOverview({ todo, glance, action, hideOrigin, verification, children }: {
   todo: Todo; glance: TaskGlance; action?: ReactNode; hideOrigin?: boolean; verification?: boolean; children?: ReactNode;
 }) {
-  const top = <><TaskGlanceCard glance={glance} action={action} />{children}</>;
+  const current = <TaskGlanceCard glance={glance} action={action} />;
+  const top = <>{current}{children}</>;
   return (
     <Suspense fallback={<div className="min-w-0 space-y-3 p-4">{top}<Loading /></div>}>
-      <TaskPanelDetails todo={todo} hideOrigin={hideOrigin} verification={verification}>{top}</TaskPanelDetails>
+      <TaskPanelDetails todo={todo} glance={glance} current={current} decision={children} hideOrigin={hideOrigin} verification={verification} />
     </Suspense>
   );
 }
@@ -121,7 +123,7 @@ export function TaskPanel({ todoId, manager, agent, onClose }: { todoId: string;
   const agents = todo ? taskChatAgents(todo) : [];
   const defaultAgent = useStore((s) => todo ? mostUrgentAgent({ ...todo, agents }, taskSessionLookup(s))?.agent : undefined);
   const plans = useFeed((s) => s.plans);
-  const deferred = useFeed((s) => todo?.part_of ? s.later[decisionLaterKey(todo)] : undefined);
+  const deferred = useFeed((s) => todo ? s.later[decisionLaterKey(todo)] : undefined);
   const planned = Object.values(plans).flatMap((p) => p.tasks).find((t) => t.todo_id === todoId);
   // The collaboration-role stage rail (Labs: collaboration_roles). Read before any early return: hooks run in order.
   const rolesOn = useStore((s) => s.assistant?.collaboration_roles === true);
@@ -223,7 +225,7 @@ export function TaskPanel({ todoId, manager, agent, onClose }: { todoId: string;
   const shown = target && (sessions[target.mid] ?? []).find((x) => x.session_id === target.sid);
   // The chat header prepends the usage-limit line of the agent it shows, so the status word is not said twice.
   const ask = openAsk(todo);
-  const hasStepAction = todo.part_of && todo.view?.section === "needs_you" && ask && !deferred && !decisionDismissed(todo);
+  const hasStepAction = !deferred && Boolean(openDecisionAsk(todo));
   const supersededTarget = todo.start_error ? supersededFailedStartTargets(todos, Date.now()).get(todo.id) : undefined;
   const supersededInfo = supersededSummary(todo, {
     superseded: Boolean(supersededTarget) || isSupersededFailedStart(todo),
@@ -257,7 +259,7 @@ export function TaskPanel({ todoId, manager, agent, onClose }: { todoId: string;
     return { key, label: s?.title || a.title || a.agent || a.session_id.slice(0, 8), state: s ? stateOf(s) : undefined, checked: chosen === a,
       onSelect: () => openPanel({ kind: "task", todo: todoId, ...(owner ? { manager: owner } : {}), agent: { mid: a.machine_id, sid: a.session_id } }, { replace: true }) };
   });
-  // Steps opened from Needs you use the same complete, round-bound action as the tray.
+  // Decisions opened in the task panel use the same complete, round-bound action as the tray (without tray-only deferral).
   const stepAction = hasStepAction ? (
     <div className="p-2.5">
       <NeedsYouBody item={{ kind: "task", key: todo.id, todo, status: st.status, asks: [], countsOpen: true }} nested />

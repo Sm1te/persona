@@ -58,6 +58,7 @@ internal/node/agentexec/termhost/orcahost/orcawire
 internal/nodegraphwire
 internal/nodeproto
 internal/noderunner/runnerproto
+internal/orcart/journalwire
 internal/outboundhookwire
 internal/proto
 internal/readonlycmd/readonlywire

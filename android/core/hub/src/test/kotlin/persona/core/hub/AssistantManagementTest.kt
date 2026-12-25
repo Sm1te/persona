@@ -252,10 +252,14 @@ class AssistantManagementTest {
             server.enqueue(MockResponse().setBody("""{"ok":true}"""))
             api.setModelPick(SessionKey("mac", "c2"), persona.core.contracts.ModelPick("claude"))
             assertEquals(buildJsonObject { put("launcher", "claude"); put("machine_id", "mac") }, JsonCodec.parseToJsonElement(server.takeRequest().body.readUtf8()))
-            server.enqueue(MockResponse().setBody("""{"ok":true}"""))
-            api.clearModelPick(SessionKey("mac", "c2"))
-            val delete = server.takeRequest()
-            assertEquals("DELETE" to "/api/v1/assistant/conversations/c2/model", delete.method to delete.path)
+            for (machine in listOf("mac", "a +&?/#%", "")) {
+                server.enqueue(MockResponse().setBody("""{"ok":true}"""))
+                api.clearModelPick(SessionKey(machine, "c2"))
+                val delete = server.takeRequest()
+                assertEquals("DELETE", delete.method)
+                assertEquals("/api/v1/assistant/conversations/c2/model", delete.requestUrl?.encodedPath)
+                assertEquals(machine.ifEmpty { null }, delete.requestUrl?.queryParameter("machine_id"))
+            }
             server.enqueue(MockResponse().setResponseCode(409).setBody("""{"error":"这台电脑不在这个服务商的范围内","code":"launcher_out_of_scope"}"""))
             val refused = runCatching { api.setModelPick(SessionKey("mac", "c2"), persona.core.contracts.ModelPick("team")) }.exceptionOrNull() as HubFailure
             assertEquals(409 to "launcher_out_of_scope", refused.status to refused.code)
@@ -335,6 +339,20 @@ class AssistantManagementTest {
             api.deleteConversation(target)
             server.takeRequest()
 
+            server.enqueue(MockResponse().setResponseCode(404).setBody("""{"code":"conversation_deleted"}"""))
+            api.deleteConversation(target)
+            server.takeRequest()
+            for ((status, body) in listOf(
+                500 to """{"code":"conversation_deleted"}""",
+                410 to """{"code":"conversation_deleted","machine_id":"other"}""",
+                404 to """{"code":"conversation_deleted","session_id":"other"}""",
+                200 to """{"ok":true,"deleted":true,"session_id":"other"}""",
+            )) {
+                server.enqueue(MockResponse().setResponseCode(status).setBody(body))
+                assertTrue(runCatching { api.deleteConversation(target) }.exceptionOrNull() is HubFailure)
+                server.takeRequest()
+            }
+
             // A 404 without conversation_deleted stays a real HubFailure.
             server.enqueue(MockResponse().setResponseCode(404).setBody("""{"error":"not found"}"""))
             assertEquals(404, (runCatching { api.deleteConversation(target) }.exceptionOrNull() as HubFailure).status)
@@ -357,9 +375,10 @@ class AssistantManagementTest {
             server.takeRequest()
 
             // Stale pairing guard stops requests before sending.
+            val beforeRefusal = server.requestCount
             current = false
             assertTrue(runCatching { api.deleteConversation(target) }.exceptionOrNull() is CancellationException)
-            assertEquals(6, server.requestCount)
+            assertEquals(beforeRefusal, server.requestCount)
         }
     }
 
@@ -557,7 +576,7 @@ class AssistantManagementTest {
             api.clearModelPick(SessionKey("mac", "main-1"))
             val delete = server.takeRequest()
             assertEquals("DELETE", delete.method)
-            assertEquals("/api/v1/assistant/conversations/main-1/model", delete.path)
+            assertEquals("/api/v1/assistant/conversations/main-1/model?machine_id=mac", delete.path)
         }
     }
 

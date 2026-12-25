@@ -176,7 +176,7 @@ struct UploadRow: View {
     var boxed = true
 
     var body: some View {
-        AttachmentRow(symbol: Theme.Icon.file, name: item.name,
+        AttachmentRow(symbol: FileViewer.symbol(for: item.name), symbolTint: FileGlyph(item.name).tint, name: item.name,
                       status: item.waiting ? String(localized: "Waiting [File Attach 26c8cf]") : "\(item.sent.storageText) / \(item.size.storageText)",
                       progress: item.size > 0 ? Double(min(item.sent, item.size)) / Double(item.size) : 0,
                       removeLabel: String(localized: "Cancel upload of \(item.name)"), boxed: boxed) { uploads.cancel(item.id) }
@@ -188,6 +188,8 @@ struct UploadRow: View {
 /// an input box; off, a form's row (New Agent's attachments, #2321).
 struct AttachmentRow: View {
     var symbol: String
+    /// The symbol's own color (a file's kind, `FileGlyph.tint`).
+    var symbolTint: Color? = nil
     var name: String
     var status: String
     var progress: Double?
@@ -208,7 +210,7 @@ struct AttachmentRow: View {
 
     private var row: some View {
         HStack(spacing: Theme.Space.m) {
-            ThemedIcon(symbol).font(Theme.Font.body).foregroundStyle(.secondary)
+            ThemedIcon(symbol).font(Theme.Font.body).foregroundStyle(symbolTint ?? Color.secondary)
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
                 HStack {
                     Text(name).font(Theme.Font.secondary).lineLimit(1).truncationMode(.middle)
@@ -279,6 +281,9 @@ final class FileAttachments {
 
     /// The files on the machine, in the order picked: what the message carries.
     var ready: [AttachedFile] { items.compactMap(\.file) }
+    var readyItems: [(id: UUID, file: AttachedFile)] {
+        items.compactMap { item in item.file.map { (item.id, $0) } }
+    }
     /// One still on its way: the message waits for it.
     var busy: Bool { items.contains { $0.step == .waiting || $0.step == .uploading } }
 
@@ -342,6 +347,13 @@ final class FileAttachments {
     func sent() {
         for item in items where item.file != nil { drop(item.id) }
         items.removeAll { $0.file != nil }
+    }
+
+    /// Removes only the ready files captured in a completed send snapshot; failed or newly added items stay.
+    func sent(ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        for item in items where ids.contains(item.id) && item.file != nil { drop(item.id) }
+        items.removeAll { ids.contains($0.id) && $0.file != nil }
     }
 
     /// Files already on the machine, ready cards again (a queued message taken back to edit, #3022), as many as fit;
@@ -482,12 +494,13 @@ struct FileAttachmentCard: View {
     private var failed: Bool { item.step == .failed }
 
     var body: some View {
+        let tint = failed ? Theme.danger : FileGlyph(item.name).tint
         HStack(spacing: Theme.Space.s) {
             ZStack {
                 RoundedRectangle(cornerRadius: Theme.Radius.badge, style: .continuous)
-                    .fill((failed ? Theme.danger : Theme.accent).opacity(0.14))
+                    .fill(tint.map { AnyShapeStyle($0.opacity(0.14)) } ?? AnyShapeStyle(Theme.Fill.chip))
                 ThemedIcon(failed ? Theme.Icon.error : FileViewer.symbol(for: item.name)).font(Theme.Font.secondary)
-                    .foregroundStyle(failed ? Theme.danger : Theme.accent)
+                    .foregroundStyle(tint ?? Color.secondary)
             }
             .scaledFrame(width: Theme.Size.well, height: Theme.Size.well)
             VStack(alignment: .leading, spacing: Theme.Space.xxs) {

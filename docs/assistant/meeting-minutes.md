@@ -73,12 +73,12 @@ Stored on the recording, and returned by `GET /api/v1/kb/recordings/{id}` inside
 
 `GET /api/v1/recordings` (reconciliation) carries the same `minutes_state` on each recording when it is set, so the phone knows when to fetch a detail, and `trimmed_at` on a trimmed one. Since #8873 each row and the upload's `200` also carry the recording's `name` and `name_source` ("Titles (#8873)" below).
 
-The minutes themselves are `detail.minutes`, present once minutes have been written. While newer ones are `pending` or `failed` (a re-transcription, a regenerate), the previous minutes stay; their `revision` is then below `meta.revision`:
+The minutes themselves are `detail.minutes`, present once minutes have been written. While newer ones are `pending` or `failed` (a re-transcription, a regenerate), the previous minutes stay, and `meta.minutes_state` says so. The document's own `revision` is not read by any app: the recording extension stores 0 there, because installed Android apps read it as 32 bits and could not open a recording numbered by a phone's clock:
 
 ```jsonc
 {
   "version": 2,                      // increases each time the minutes are rewritten; sent back when confirming to-dos
-  "revision": 7,                     // the recording revision they were made from
+  "revision": 0,                     // the recording revision they were made from, or 0 (above)
   "generated_at": "2026-11-10T07:12:03Z",
   "title": "Design review",
   "when": "2026-11-10 14:00–15:10",  // in the user's time zone, one fixed format: for older clients and the Markdown
@@ -1241,35 +1241,50 @@ A meeting Persona is not in still gets its live view. Since #8731 a meeting star
 - `409 meeting_ended` once the room is `ended`, right after the `409 not_attending` check: ask in the follow-up.
 - `Ask` gains `via` (`room` or `material`; absent on #2981 meetings, which are `material`, and while the ask waits for a `starting` room), `heard` (`[{start, end, text}]`, heard asks in a room meeting), `question_source` `spoken`, and `error` `no_answer` and `room_unavailable`.
 
-#### Explicit writer trial and rollback
+#### Default candidate writer and legacy rollback
 
-The normal writer is still the legacy recording module. The candidate standard extension is **not** the default and is not selected by installing or enabling it. A Manager changes the writer only through the explicit, generation-bound drain command, and one Manager's knowledge-base directory has exactly one writable owner at a time. Do not start both writers against the same directory or change the saved setting by hand.
+When `assistant.recording_writer` is absent or its `mode` is empty, the Manager selects the standalone recording standard extension (`candidate`), and the bundled recording extension is enabled by default. An explicit `legacy` selection keeps the previous recording module as the single writer. One Manager's knowledge-base directory has exactly one writable owner at a time. Do not start both writers against the same directory or change the saved setting by hand.
 
-Before a trial, update the Hub and the Manager to versions that understand the same recording routes and private host ports. In a rolling-upgrade window, a newer Hub keeps using the native recording route for an older Manager that publishes no candidate API report, and an older Hub does not relay a route absent from its own route table. Candidate trial operations require the current Manager; mixed-version read compatibility is not permission to run both writers.
+**Two numbers.** A recording's `revision` numbers its content. The phones and the web number their uploads by the clock in milliseconds and send a recording again while the server says less than that, and the minutes, the summary and the calendar match remember the revision they were made from. `doc_commits` counts the saves that left the content alone: a name, the minutes themselves, a live title. A writer that saves through `kbdoc` compares and swaps by the sum of the two (`kbdocToken`, `server/internal/kb/kbdoc_revision.go`), so every save still shows. A save never raises `revision` by itself. Its writer says the revision in the record it sends, and only text sent without a record gets the next one. A recording saved before the two were apart needs no change: it has no `doc_commits`, and minutes behind their recording are made once more. An older server put back later ignores `doc_commits` and raises `revision` again; it does not touch finished minutes until it saves something else into the recording.
 
-1. Confirm there is no active phone capture, meeting-bot join, commit/confirmation boundary, or unresolved outbound delivery. Start the trial with the Manager id shown by `personad extension list`:
+**What has minutes made again.** New text, a request (`POST /api/v1/recordings/{id}/minutes`), a photo added or deleted, and a document shared with the meeting. One that comes while the model writes is not settled by the minutes of the one before: the next round makes them again, and only those are announced. Finished minutes made again for a photo or a document are not announced.
 
-   ```sh
-   personad extension drain --manager <manager-id> --id recording \
-     --recording-writer candidate --timeout 30s
-   ```
+**One call per text.** Once the candidate has saved a meeting's minutes, only new text or a new request calls the model for it again. An upload that says the same text once more (the phone renamed the meeting) keeps them.
 
-   The command refuses the switch unless the candidate reports a drained, supported, non-committing state with zero active captures, open feeds, in-flight writes and deliveries, and unless the current writer lease and knowledge-base directory identity match. On success it saves the next-start selection and asks the supervised Manager to restart. The output reports `recording_writer=candidate previous=legacy restart_required=true`; the candidate does not become writable in the old process.
+- A minutes or recap call may take 600 seconds, the most the host gives one call.
+- What counts against a recording is what the host's error code says about the model: it refused, it ran out of time, it answered no JSON. Each text has its own tries: new text starts at none, and a try that ends after new text came does not count. A call that failed on the way (the provider's error, no connection, the host's settings or database out of reach) never does. The recording waits 2, 4, 8 and then every 15 minutes, and the others go on. With no model to call, or a paused one, the round ends and the next one tries again. The words of an error message are never read.
+- Minutes the store did not take (a full disk) are kept in memory and only saved again, with the same waits. A new process asks the model once more.
+- Failed minutes get another chance with the phone's next upload.
 
-2. After the supervised restart, verify that the Manager is ready, the same knowledge-base directory is mounted, and a short test meeting can enter, append live lines, confirm its audio position, transcribe, list/read shared artifacts and use all seven room tools. Check that repeated uploads or live positions do not create duplicate segments or room messages. Keep the trial under observation for the planned meeting and reconnect/rollback drills.
+Before changing the writer, update the Hub and the Manager to versions that understand the same recording routes and private host ports. In a rolling-upgrade window, a newer Hub keeps using the native recording route for an older Manager that publishes no candidate API report, and an older Hub does not relay a route absent from its own route table. Writer-switch operations require the current Manager; mixed-version read compatibility is not permission to run both writers.
 
-3. Roll back on the **same directory**, without copying or restoring the knowledge base, by draining the candidate back to the legacy writer:
+**Roll back to the legacy writer.** Use this when a candidate-mode installation must return to the previous writer on the same knowledge base:
+
+1. Confirm there is no active phone capture, meeting-bot join, commit/confirmation boundary, or unresolved outbound delivery. Drain the candidate and save the explicit legacy selection:
 
    ```sh
    personad extension drain --manager <manager-id> --id recording \
      --recording-writer legacy --timeout 30s
    ```
 
-   The same quiescence and directory checks apply. Let the supervised restart finish, then verify that the legacy writer sees recordings, transcripts, speaker turns, artifacts, audio ranges, tombstones and pending minutes/follow-up state written by the candidate. A rollback does not rewrite those files into an older layout; it resumes from their current revisions.
+   The command refuses the switch unless the candidate reports a drained, supported, non-committing state with zero active captures, open feeds, in-flight writes and deliveries, and unless the current writer lease and knowledge-base directory identity match. On success it asks the supervised Manager to restart and reports `recording_writer=legacy previous=candidate restart_required=true`; the old process remains frozen until then.
 
-If either switch is refused because work is active or its outcome is unknown, leave the current writer running, finish or stop the meeting and resolve the reported delivery/commit state, then retry. Do not delete the drain receipt, edit `assistant.recording_writer`, remove the directory identity, or kill the Manager to force the switch. A failed candidate start closes recording writes rather than silently allowing a second writer; restore the legacy selection through the same command after the candidate is stopped. Until the physical iPhone and real Lark meeting gates are recorded, new installations and existing installations without an explicit trial remain on `legacy`.
+2. Let the supervised restart finish. Run `personad extension list` and verify that the recording candidate is stopped or held off by the legacy selection, then record and read back a short test meeting. Check existing recordings, transcripts, speaker turns, artifacts, audio ranges, tombstones and pending minutes/follow-up state. A rollback does not rewrite candidate-written files into an older layout; the legacy writer resumes from their current revisions.
 
-The automated same-directory continuation and independent-directory differential replay live in `server/internal/modules/all/recording_cutover_replay_test.go`; the entry, idempotent confirmation and final-transcription comparison benchmarks live in `server/internal/modules/all/recording_cutover_bench_test.go`. With an isolated `PERSONA_TEST_DATABASE_URL`, the continuation test also owns and migrates a disposable PostgreSQL database for the durable writer selection.
+3. Restart the Manager once more and repeat the read check to verify that the explicit `legacy` setting survives a normal restart.
+
+**Return to the candidate writer.** From an explicit legacy selection, apply the same quiescence and directory checks and run:
+
+   ```sh
+   personad extension drain --manager <manager-id> --id recording \
+     --recording-writer candidate --timeout 30s
+   ```
+
+The success output reports `recording_writer=candidate previous=legacy restart_required=true`. If the recording extension was explicitly disabled in the registry, enable it before returning; the writer switch does not override that owner choice. After the supervised restart, verify with `personad extension list` that the recording extension is running, then check a short meeting's entry, live lines, audio position confirmation, transcription, shared artifacts and all seven room tools. Repeated uploads or live positions must not create duplicate segments or room messages. Keep the candidate under observation for the planned meeting and reconnect/rollback drills.
+
+If either switch is refused because work is active or its outcome is unknown, leave the current writer running, finish or stop the meeting and resolve the reported delivery/commit state, then retry. Do not delete the drain receipt, edit `assistant.recording_writer`, remove the directory identity, or kill the Manager to force the switch. A failed candidate start closes recording writes rather than silently starting a second writer in the same process.
+
+The automated default-selection and zero-legacy-construction checks are in `server/internal/modules/all/recording_cutover_replay_test.go` (`TestRecordingCutoverDefaultWriterIsCandidate`); the real-process no-fallback and explicit-legacy round-trip evidence is in `recording_c5d_roundtrip_test.go`. Independent-directory differential replay and same-directory continuation are in `recording_cutover_replay_test.go`; the entry, idempotent confirmation and final-transcription comparison benchmarks live in `server/internal/modules/all/recording_cutover_bench_test.go`. With an isolated `PERSONA_TEST_DATABASE_URL`, the continuation test also owns and migrates a disposable PostgreSQL database for the durable writer selection.
 
 #### Just me
 

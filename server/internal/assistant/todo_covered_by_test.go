@@ -23,11 +23,9 @@ func seedCoveringTask(t *testing.T, s *Service, title string) Todo {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.todos.mu.Lock()
-	if cur := s.todos.todos[target.ID]; cur != nil {
-		cur.Agents = append(cur.Agents, TodoAgent{MachineID: "box", SessionID: "cover-agent-1"})
+	if err := s.linkTodoAgent(context.Background(), target.ID, "box", "cover-agent-1", "", "", ""); err != nil { // stored too: a database rechecks it
+		t.Fatal(err)
 	}
-	s.todos.mu.Unlock()
 	return todoNow(s, target.ID)
 }
 
@@ -139,9 +137,9 @@ func TestCoveredByTerminalTargetEmitsOneLookback(t *testing.T) {
 	}
 	target := seedCoveringTask(t, s, "Landing work")
 	enableCoveredByTask(t, s)
-	if err := s.persistCoveredBy(ctx, source.ID, target.ID); err != nil {
-		t.Fatal(err)
-	}
+	s.todos.mu.Lock()
+	s.todos.todos[source.ID].CoveredBy = target.ID
+	s.todos.mu.Unlock()
 	// Completing the covering task fires the terminal hook.
 	mustComplete(t, s, target.ID)
 	g, ok := pendingCoveredBy(s, source.ID)

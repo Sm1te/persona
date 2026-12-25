@@ -289,8 +289,8 @@ func (n *Node) searchTranscript(id, path string) (*transcript.File, []proto.Item
 		return nil, nil, err
 	}
 	if n.state != nil {
-		if st, ok := n.state.get(id); ok && st.PendingRewindCutUUID != "" {
-			f.RewoundAt(st.PendingRewindCutUUID)
+		if st, ok := n.state.get(id); ok && st.hasRewound() {
+			st.restoreRewound(f)
 		}
 	}
 	items, _ := f.LoadedItems()

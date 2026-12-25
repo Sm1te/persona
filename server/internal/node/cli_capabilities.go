@@ -23,7 +23,6 @@ func (n *Node) cliCapabilityEngine(launcher string) assistantwire.CLIEngine {
 	if runtime := n.runtimes.launcherRuntime(launcher); runtime != nil {
 		return assistantwire.EngineForCLIName(runtime.agent())
 	}
-	// A previously observed shell launcher is safe to classify without running any startup scripts.
 	probeCache.Lock()
 	defer probeCache.Unlock()
 	return assistantwire.EngineForCLIName(probeCache.got[launcher].Agent)
@@ -44,49 +43,49 @@ func (n *Node) addContextInventory(s *proto.Session, p *codexListPass) {
 	if s.ContextBreakdown() == nil || s.Status == proto.StatusOffline || !filepath.IsAbs(n.home) || s.SourceInstanceID == agyRemoteRuntimeID {
 		return
 	}
-	src := n.contextSources(s, false)
+	profile, _, tools, _ := n.contextSources(s, false)
 	if p == nil {
 		p = newCodexListPass()
 	}
-	p.inventory.Add(s, n.home, src.Profile, src.Tools, p.stat)
+	p.inventory.Add(s, n.home, profile, tools, p.stat)
 }
 
-func (n *Node) contextSources(s *proto.Session, detail bool) localext.ContextSources {
-	src := localext.ContextSources{Home: n.home}
+func (n *Node) contextSources(s *proto.Session, detail bool) (profile, transcriptPath string, tools, deferred []string) {
+	if detail && (s.Agent == "codex" || s.Agent == "claude") {
+		transcriptPath = n.transcriptPath(s.SessionID)
+	}
 	switch s.Agent {
 	case "codex":
-		src.Profile = n.codexHomeOf(s.SessionID)
+		profile = n.codexHomeOf(s.SessionID)
 	case "claude":
-		// Use the most recent process scan without triggering another one.
 		if dirs := n.cdirs; dirs != nil {
 			dirs.mu.Lock()
-			src.Profile = dirs.bySession[s.SessionID].ConfigDir
+			profile = dirs.bySession[s.SessionID].ConfigDir
 			dirs.mu.Unlock()
 		}
-		if src.Profile == "" && !s.Assistant && (n.sessionScope != nil || os.Getenv("CLAUDE_CONFIG_DIR") != "") {
-			src.Profile = n.defaultClaudeDir()
-		}
-		var path string
-		if detail {
-			path = n.transcriptPath(s.SessionID)
+		if profile == "" && !s.Assistant && (n.sessionScope != nil || os.Getenv("CLAUDE_CONFIG_DIR") != "") {
+			profile = n.defaultClaudeDir()
 		}
 		n.mu.Lock()
-		if path != "" {
-			src.Deferred = n.metas[path].contextStats.DeferredMCPTools()
+		if transcriptPath != "" {
+			deferred = n.metas[transcriptPath].contextStats.DeferredMCPTools()
 		}
-		src.Tools = n.ctxTools[s.SessionID]
+		tools = n.assistantState.ctxTools[s.SessionID]
 		n.mu.Unlock()
 	case agyAgent:
 		if detail || len(s.ContextBreakdown().MCPServers) == 0 {
-			conversation, _, _ := agyswarm.ExtractConversationID(s.SessionID, s.SourceInstanceID)
-			src.Profile = n.agyRootKnownFor(conversation)
+			conv, _, _ := agyswarm.ExtractConversationID(s.SessionID, s.SourceInstanceID)
+			if detail {
+				conv = cmp.Or(conv, n.agyHandoffConversation(s.SessionID))
+				transcriptPath = n.agyTranscriptFilePath(conv)
+			}
+			profile = n.agyRootKnownFor(conv)
 		}
 	}
-	return src
+	return profile, transcriptPath, tools, deferred
 }
 
-// Resolve only published sessions. A request never supplies a path.
-func (n *Node) sessionContextDetail(ctx context.Context, id string) (*localext.ContextDetail, error) {
+func (n *Node) sessionContextDetail(ctx context.Context, id string) (any, error) {
 	n.mu.Lock()
 	var s *proto.Session
 	if !n.sessionProbeAt.IsZero() {
@@ -95,10 +94,11 @@ func (n *Node) sessionContextDetail(ctx context.Context, id string) (*localext.C
 	n.mu.Unlock()
 	if s != nil {
 		if guest, _, _, _, _ := n.guestSessionInfoFast(id, s.Cwd); !guest {
-			src := n.contextSources(s, true)
-			src.AssistantDir = n.assistantDirOf(".persona/assistant")
-			src.MemoryDir = n.memoryDir(cmp.Or(s.Cwd, src.AssistantDir))
-			return src.Collect(ctx, s)
+			profile, transcriptPath, tools, deferred := n.contextSources(s, true)
+			assistantDir := n.assistantDirOf(".persona/assistant")
+			return localext.NewContextSources(n.home, profile, transcriptPath, tools, deferred).
+				InAssistant(assistantDir, n.memoryDir(cmp.Or(s.Cwd, assistantDir)), n.isVisitorSession(s.SessionID), n.canonicalAssistantSession(s.SessionID), n.discoverMCP).
+				Collect(ctx, s)
 		}
 	}
 	return nil, refusal("not_found", i18n.T(i18n.From(ctx), "assistant-conversation_segments.unavailable"), nil)

@@ -19,6 +19,18 @@ func legacySessionEngineAgent(row proto.Session) string {
 	return row.Agent
 }
 
+func TestExecutionNowOfflineFirstSegment(t *testing.T) {
+	conv := &db.LogicalConversation{Epoch: 1, Segments: []logwire.Segment{{
+		ID: "first", State: "active", MachineID: "source", Launcher: "agy", Model: "saved", Effort: "high", PermissionMode: "plan",
+	}}, Routes: map[string]db.SegmentRoute{"first": {Runtime: "agy", Channel: "native:agy"}}}
+	want := ConversationExecution{Machine: "source", Launcher: "agy", Runtime: "agy", Channel: "native:agy", Model: "saved", Effort: "high", PermissionMode: "plan"}
+	for _, row := range []proto.Session{{}, {LogicalPlaceholder: true, Launcher: "claude"}} {
+		if got := ExecutionNow("source", row, conv); got != want {
+			t.Fatalf("row %+v: got %+v, want %+v", row, got, want)
+		}
+	}
+}
+
 func TestAgyAccountSwitchRequiresHandoff(t *testing.T) {
 	d := switchDecl()
 	account := proto.ShellChannel("agy@work")
@@ -179,6 +191,13 @@ func TestExecutionNowEngineDefaultDifferential(t *testing.T) {
 			wantMachine:  "m1",
 			wantLauncher: "claude",
 			wantModel:    "reported-model",
+		},
+		{
+			name:         "nil RequestedModel prefers explicit ModelPick over polluted row.Model",
+			row:          proto.Session{MachineID: "m1", Agent: "agy", Launcher: "agy", Model: "gemini-helium-high", ModelPick: &proto.ModelPick{Launcher: "agy", Model: "gemini-4-neon-xhigh"}},
+			wantMachine:  "m1",
+			wantLauncher: "agy",
+			wantModel:    "gemini-4-neon-xhigh",
 		},
 		{
 			name:           "active segment wins over the row at epoch above one",

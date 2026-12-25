@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
@@ -31,7 +32,7 @@ type watch struct {
 	ticks int // the pump's ticks since the watch was armed; only the pump touches it
 	// reading: new lines are being read and pushed in a goroutine of their own; the pump skips the watch meanwhile.
 	reading atomic.Bool
-	live    liveWatch
+	live    claude.LiveTracker
 	tools   toolWatch
 	// A TRAE or Codex transcript that may need a fresh database projection on a follow tick.
 	dbHistory    bool
@@ -175,11 +176,11 @@ func (n *Node) watchFor(parent context.Context, id string, since int) (err error
 	mu := n.pushLock(id)
 	mu.Lock()
 	readBefore := f.LastSeq() > 0
-	fresh, span, err := f.RefreshSpan()
+	fresh, span, refreshErr := f.RefreshSpan()
 	catchUp := func() {
 		defer w.armed.Store(true)
 		defer mu.Unlock()
-		if err == nil && ctx.Err() == nil {
+		if refreshErr == nil && ctx.Err() == nil {
 			if since > 0 {
 				_, _ = n.catchUp(id, f, since)
 			} else if readBefore && span.To > span.From {

@@ -30,14 +30,11 @@ var statusWindows = []statusWindowDef{{Key: "five_hour", Minutes: 5 * 60}, {Key:
 // ClaudeUsagePrefix is the source prefix for CLI-probed Claude readings.
 const ClaudeUsagePrefix = "claude-cli:"
 
-// ClaudeBeginMarker / ClaudeEndMarker frame the interactive shell output.
 const (
-	ClaudeBeginMarker = "__PERSONA_CLAUDE_USAGE_BEGIN__"
-	ClaudeEndMarker   = "__PERSONA_CLAUDE_USAGE_END__"
-	// ClaudeResetSlack is clock-skew slack when inferring year/day for text reset times.
-	ClaudeResetSlack = 2 * time.Hour
-	// ClaudeStatusFresh is how long a status-line drop wins over a CLI probe.
-	ClaudeStatusFresh = 15 * time.Minute
+	// claudeResetSlack is clock-skew slack when inferring year/day for text reset times.
+	claudeResetSlack = 2 * time.Hour
+	// claudeStatusFresh is how long a status-line drop wins over a CLI probe.
+	claudeStatusFresh = 15 * time.Minute
 )
 
 var (
@@ -198,13 +195,13 @@ func ParseClaudeGetUsage(data []byte, fallbackPlan string, now time.Time) (acct 
 	if resp.RateLimits == nil {
 		return acct, true, true
 	}
-	acct.Windows = ParseClaudeRateLimitsPayload(resp.RateLimits, now)
+	acct.Windows = parseClaudeRateLimitsPayload(resp.RateLimits, now)
 	return acct, true, true
 }
 
-// ParseClaudeRateLimitsPayload expands every supported Claude window shape, de-duplicating on
+// parseClaudeRateLimitsPayload expands every supported Claude window shape, de-duplicating on
 // (minutes, lower model) and dropping expired windows.
-func ParseClaudeRateLimitsPayload(rl *claudeRateLimitsPayload, now time.Time) []proto.UsageWindow {
+func parseClaudeRateLimitsPayload(rl *claudeRateLimitsPayload, now time.Time) []proto.UsageWindow {
 	if rl == nil {
 		return nil
 	}
@@ -280,10 +277,10 @@ func ParseClaudeRateLimitsPayload(rl *claudeRateLimitsPayload, now time.Time) []
 // ExtractClaudeUsageOutput strips interactive login-shell rc banners and exit lines outside the
 // framing markers.
 func ExtractClaudeUsageOutput(data []byte) []byte {
-	if _, after, ok := bytes.Cut(data, []byte(ClaudeBeginMarker)); ok {
+	if _, after, ok := bytes.Cut(data, []byte(claudeUsageBeginMarker)); ok {
 		data = after
 	}
-	if before, _, ok := bytes.Cut(data, []byte(ClaudeEndMarker)); ok {
+	if before, _, ok := bytes.Cut(data, []byte(ClaudeUsageEndMarker)); ok {
 		data = before
 	}
 	return bytes.TrimSpace(data)
@@ -306,8 +303,8 @@ type claudePrintItem struct {
 	} `json:"usage_report"`
 }
 
-// ParseClaudePrintJSON finds a JSON array or one/more JSON objects, skipping banner lines.
-func ParseClaudePrintJSON(trimmed []byte) (items []claudePrintItem, found bool) {
+// parseClaudePrintJSON finds a JSON array or one/more JSON objects, skipping banner lines.
+func parseClaudePrintJSON(trimmed []byte) (items []claudePrintItem, found bool) {
 	for i := 0; i < len(trimmed); {
 		line := bytes.TrimLeft(trimmed[i:], " \t\r")
 		offset := len(trimmed) - len(line)
@@ -352,7 +349,7 @@ func ParseClaudePrintUsage(data []byte, now time.Time) (acct proto.UsageAccount,
 	if len(trimmed) == 0 {
 		return proto.UsageAccount{}, false, false
 	}
-	if items, found := ParseClaudePrintJSON(trimmed); found {
+	if items, found := parseClaudePrintJSON(trimmed); found {
 		var resultText string
 		var isErr bool
 		var structured []proto.UsageWindow
@@ -371,7 +368,7 @@ func ParseClaudePrintUsage(data []byte, now time.Time) (acct proto.UsageAccount,
 					return proto.UsageAccount{}, false, true
 				}
 				if item.UsageReport.RateLimits != nil && len(structured) == 0 {
-					structured = ParseClaudeRateLimitsPayload(item.UsageReport.RateLimits, now)
+					structured = parseClaudeRateLimitsPayload(item.UsageReport.RateLimits, now)
 				}
 			}
 			if item.Type == "result" {
@@ -391,17 +388,17 @@ func ParseClaudePrintUsage(data []byte, now time.Time) (acct proto.UsageAccount,
 			}, true, false
 		}
 		if resultText != "" {
-			a, ok := ParseClaudeUsageText(resultText, now)
+			a, ok := parseClaudeUsageText(resultText, now)
 			return a, ok, false
 		}
 		return proto.UsageAccount{}, false, false
 	}
-	a, ok := ParseClaudeUsageText(string(trimmed), now)
+	a, ok := parseClaudeUsageText(string(trimmed), now)
 	return a, ok, false
 }
 
-// ParseClaudeUsageText parses human-readable /usage lines into a Claude UsageAccount.
-func ParseClaudeUsageText(text string, now time.Time) (proto.UsageAccount, bool) {
+// parseClaudeUsageText parses human-readable /usage lines into a Claude UsageAccount.
+func parseClaudeUsageText(text string, now time.Time) (proto.UsageAccount, bool) {
 	clean := strings.TrimSpace(terminalEscapesRE.ReplaceAllString(text, ""))
 	if clean == "" {
 		return proto.UsageAccount{}, false
@@ -454,7 +451,7 @@ func ParseClaudeUsageText(text string, now time.Time) (proto.UsageAccount, bool)
 			UsedPercent:   ClampPercent(used),
 			Model:         model,
 		}
-		if t, ok := ParseClaudeResetTime(m[4], now, span); ok {
+		if t, ok := parseClaudeResetTime(m[4], now, span); ok {
 			u := t.UTC()
 			w.ResetsAt = &u
 		}
@@ -478,8 +475,8 @@ func ParseClaudeUsageText(text string, now time.Time) (proto.UsageAccount, bool)
 	}, true
 }
 
-// ParseClaudeResetTime parses /usage reset strings ("Nov 21 at 6:30pm (UTC)", "3pm (UTC)", RFC3339).
-func ParseClaudeResetTime(s string, now time.Time, span time.Duration) (time.Time, bool) {
+// parseClaudeResetTime parses /usage reset strings ("Nov 21 at 6:30pm (UTC)", "3pm (UTC)", RFC3339).
+func parseClaudeResetTime(s string, now time.Time, span time.Duration) (time.Time, bool) {
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return time.Time{}, false
@@ -496,7 +493,7 @@ func ParseClaudeResetTime(s string, now time.Time, span time.Duration) (time.Tim
 	}
 	s = strings.ReplaceAll(strings.ReplaceAll(s, "AM", "am"), "PM", "pm")
 	ref := now.In(loc)
-	latest := ref.Add(span + ClaudeResetSlack)
+	latest := ref.Add(span + claudeResetSlack)
 
 	for _, layout := range []string{
 		"Jan 2 at 3:04pm", "Jan 2 at 3pm", "Jan 2, 2006 at 3:04pm", "Jan 2, 2006 at 3pm",

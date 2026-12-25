@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
 // The Tasks page's detail and session panes (#30043): what is drawn for the owner's choices and the room there, and how
 // the choices are kept in this browser.
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   clearShownTaskAgents,
   commitTaskSessionWidth,
+  onTaskPaneUserAction,
   resetTaskPanesForTest,
   resetTaskSessionWidth,
   resolveTaskPanes,
@@ -20,6 +21,7 @@ import {
   TASKS_SESSION_FOLDED_KEY,
   TASKS_SESSION_MIN,
   TASKS_SESSION_WIDTH_KEY,
+  withTaskDetailPreferred,
   type TaskPanePrefs,
 } from "./tasks-session-layout";
 
@@ -74,18 +76,112 @@ describe("resolveTaskPanes", () => {
   });
 });
 
+describe("withTaskDetailPreferred", () => {
+  it("reveals the detail alone on a medium room when the session pane auto-folded it, without changing storage", () => {
+    const room = TASKS_DETAIL_MIN + TASKS_SESSION_MIN - 1;
+    const autoFolded = resolveTaskPanes({ narrow: false, room, prefs: open });
+    expect(autoFolded).toMatchObject({ available: true, detail: false, session: true, detailAutoFolded: true });
+    expect(withTaskDetailPreferred(autoFolded)).toMatchObject({
+      available: true,
+      detail: true,
+      session: false,
+      detailAutoFolded: false,
+      room,
+    });
+    expect(localStorage.getItem(TASKS_DETAIL_FOLDED_KEY)).toBeNull();
+    expect(localStorage.getItem(TASKS_SESSION_FOLDED_KEY)).toBeNull();
+  });
+
+  it("reveals the detail alongside the session on a wide room when detail was explicitly folded", () => {
+    const folded = resolveTaskPanes({ narrow: false, room: wide, prefs: { ...open, detailFolded: true } });
+    expect(folded).toMatchObject({ available: true, detail: false, session: true, detailAutoFolded: false });
+    expect(withTaskDetailPreferred(folded)).toMatchObject({
+      available: true,
+      detail: true,
+      session: true,
+      detailAutoFolded: false,
+      room: wide,
+    });
+  });
+
+  it("returns the same layout object when the detail is already open or panes are unavailable", () => {
+    const alreadyOpen = resolveTaskPanes({ narrow: false, room: wide, prefs: open });
+    expect(withTaskDetailPreferred(alreadyOpen)).toBe(alreadyOpen);
+    const narrow = resolveTaskPanes({ narrow: true, room: wide, prefs: open });
+    expect(withTaskDetailPreferred(narrow)).toBe(narrow);
+  });
+
+  it("emits user pane toggle actions even when storage already holds that fold flag", () => {
+    localStorage.setItem(TASKS_SESSION_FOLDED_KEY, "0");
+    resetTaskPanesForTest();
+    const seen: string[] = [];
+    const stop = onTaskPaneUserAction((action) => seen.push(action));
+    try {
+      setTaskSessionFolded(false);
+      setTaskDetailFolded(true);
+      setTaskDetailFolded(true);
+      setTaskSessionFolded(true);
+    } finally {
+      stop();
+    }
+    expect(seen).toEqual(["open-session", "fold-detail", "fold-detail", "fold-session"]);
+  });
+});
+
 describe("the stored choices", () => {
   it("keeps the folds in this browser, one pane always open", () => {
     setTaskDetailFolded(true);
     expect(localStorage.getItem(TASKS_DETAIL_FOLDED_KEY)).toBe("1");
+    // folding the detail opens the session and records that explicit open as "0"
+    expect(localStorage.getItem(TASKS_SESSION_FOLDED_KEY)).toBe("0");
     expect(taskPanePrefs()).toMatchObject({ detailFolded: true, sessionFolded: false });
     // folding the session brings the detail back rather than leaving nothing
     setTaskSessionFolded(true);
     expect(taskPanePrefs()).toMatchObject({ detailFolded: false, sessionFolded: true });
     expect(localStorage.getItem(TASKS_SESSION_FOLDED_KEY)).toBe("1");
     expect(localStorage.getItem(TASKS_DETAIL_FOLDED_KEY)).toBeNull();
+    // opening the session is an explicit choice too: "0" is kept, not removed (#40321)
     setTaskSessionFolded(false);
+    expect(localStorage.getItem(TASKS_SESSION_FOLDED_KEY)).toBe("0");
+    expect(taskPanePrefs()).toMatchObject({ detailFolded: false, sessionFolded: false });
+  });
+
+  it("defaults the session pane to folded in a fresh browser (#40321)", () => {
+    // beforeEach cleared localStorage and reset the module: no stored choice at all
     expect(localStorage.getItem(TASKS_SESSION_FOLDED_KEY)).toBeNull();
+    expect(taskPanePrefs()).toEqual({ detailFolded: false, sessionFolded: true, sessionWidth: TASKS_SESSION_DEFAULT });
+    // the desktop layout then shows the detail alone, never the empty session panel
+    const layout = resolveTaskPanes({ narrow: false, room: wide, prefs: taskPanePrefs() });
+    expect(layout).toMatchObject({ available: true, detail: true, session: false });
+  });
+
+  it('keeps an explicit open ("0") and an explicit fold ("1") across the next visit', () => {
+    localStorage.setItem(TASKS_SESSION_FOLDED_KEY, "0");
+    resetTaskPanesForTest();
+    expect(taskPanePrefs()).toMatchObject({ sessionFolded: false });
+    expect(resolveTaskPanes({ narrow: false, room: wide, prefs: taskPanePrefs() })).toMatchObject({ detail: true, session: true });
+
+    localStorage.setItem(TASKS_SESSION_FOLDED_KEY, "1");
+    resetTaskPanesForTest();
+    expect(taskPanePrefs()).toMatchObject({ sessionFolded: true });
+    expect(resolveTaskPanes({ narrow: false, room: wide, prefs: taskPanePrefs() })).toMatchObject({ detail: true, session: false });
+  });
+
+  it('writes "0" when folding the detail links the session open, and keeps it after reload', () => {
+    setTaskDetailFolded(true);
+    expect(taskPanePrefs()).toMatchObject({ detailFolded: true, sessionFolded: false });
+    resetTaskPanesForTest();
+    expect(taskPanePrefs()).toMatchObject({ detailFolded: true, sessionFolded: false });
+    expect(resolveTaskPanes({ narrow: false, room: wide, prefs: taskPanePrefs() })).toMatchObject({ detail: false, session: true });
+  });
+
+  it("falls back to the folded default when storage is unreadable", () => {
+    const getItem = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new Error("blocked");
+    });
+    resetTaskPanesForTest();
+    expect(taskPanePrefs().sessionFolded).toBe(true);
+    getItem.mockRestore();
   });
 
   it("reads the folds and the width back on the next visit", () => {
@@ -116,9 +212,10 @@ describe("the stored choices", () => {
     for (const bad of ["abc", "-100", "0", "Infinity", ""]) {
       localStorage.setItem(TASKS_SESSION_WIDTH_KEY, bad);
       localStorage.setItem(TASKS_DETAIL_FOLDED_KEY, "true");
+      // an unrecognized session value is not an explicit open: the folded default applies (#40321)
       localStorage.setItem(TASKS_SESSION_FOLDED_KEY, "yes");
       resetTaskPanesForTest();
-      expect(taskPanePrefs()).toEqual({ detailFolded: false, sessionFolded: false, sessionWidth: TASKS_SESSION_DEFAULT });
+      expect(taskPanePrefs()).toEqual({ detailFolded: false, sessionFolded: true, sessionWidth: TASKS_SESSION_DEFAULT });
     }
     localStorage.setItem(TASKS_SESSION_WIDTH_KEY, "120");
     resetTaskPanesForTest();

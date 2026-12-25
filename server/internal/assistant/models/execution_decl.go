@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/devicelist"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -72,6 +73,13 @@ func snapshotChannel(l proto.Launcher, runtime string) (string, proto.ChannelKin
 func wrapsOwnRuntime(l proto.Launcher, runtime string) bool {
 	_, kind := snapshotChannel(l, runtime)
 	return kind != proto.ChannelNative && l.Name == runtime
+}
+
+// localChannel is a local launcher's channel: the shell's kind, so a conversation switches to and from it as with the
+// computer's own launcher by that name.
+func localChannel(l StoredLauncher) proto.ChannelSupply {
+	return proto.ChannelSupply{Name: proto.ShellChannel(l.Name), DisplayName: l.DisplayName, Kind: proto.ChannelExternalShell,
+		Runtime: l.AgentType(), Rev: l.SavedRev()}
 }
 
 // execAdd is list with v added at its end unless it is there.
@@ -259,6 +267,27 @@ func (c *Component) ExecDeclFor(ctx context.Context, purpose string) ExecDecl {
 
 func (s *Component) ExecDeclOf(ctx context.Context, computers bool, purpose string, preloaded []assistantwire.Device) ExecDecl {
 	ctx = WithSettingsMemo(ctx)
+	d := s.buildExecDecl(ctx, computers, false, purpose, preloaded)
+	if computers {
+		now := time.Now()
+		for _, rec := range s.HealthRecords(ctx, "", "") {
+			d.foldDispatchHealth(rec, now)
+		}
+	}
+	return d
+}
+
+// execDeclNoHealth is ExecDecl without the launchers' health, which HealthRecords reads the hub's inventory again for
+// (#40002). Only for what asks no readiness: judging on a computer (Judge, Resolve), the catalog and a start's facts
+// need ExecDecl.
+func (c *Component) execDeclNoHealth(ctx context.Context) ExecDecl {
+	return c.buildExecDecl(ctx, true, false, "", nil)
+}
+
+// buildExecDecl is ExecDeclOf before the launchers' health is folded in. recent: the declaration is only shown, so its
+// computers may come from an inventory the hub gave a few seconds ago (devicelist.WithCachedDevices).
+func (s *Component) buildExecDecl(ctx context.Context, computers, recent bool, purpose string, preloaded []assistantwire.Device) ExecDecl {
+	ctx = WithSettingsMemo(ctx)
 	modelCtx := WithLauncherPurpose(ctx, cmp.Or(purpose, launcherPurpose(ctx)))
 	d := ExecDecl{
 		Runtimes:                 MergeRuntimeCaps(BuiltinRuntimeCaps(), s.executionSettings(ctx).Runtimes),
@@ -305,6 +334,9 @@ func (s *Component) ExecDeclOf(ctx context.Context, computers bool, purpose stri
 		storedByName[l.Name] = l
 		runtime := l.AgentType()
 		addRuntime(runtime)
+		if l.Local {
+			continue // a shell channel, on the computers it is registered for (below)
+		}
 		channel := cmp.Or(l.Channel, l.Name)
 		if runtime == "claude" {
 			a := execModelAliases{}
@@ -355,8 +387,14 @@ func (s *Component) ExecDeclOf(ctx context.Context, computers bool, purpose stri
 	var seen []ZshrcLaunchers
 	var devs []assistantwire.Device
 	if computers {
+		inventoryCtx := ctx
+		if recent {
+			// Not ctx itself: a binding resolved above can refresh a gateway's catalog, which is then pushed to the
+			// computers.
+			inventoryCtx = devicelist.WithCachedDevices(ctx)
+		}
 		var haveInventory bool
-		seen, _, devs, haveInventory = s.zshrcLaunchersLastSeen(ctx, preloaded...)
+		seen, _, devs, haveInventory = s.zshrcLaunchersLastSeen(inventoryCtx, preloaded...)
 		// An account with a manager always has a device, so an empty inventory read failed.
 		if !haveInventory || len(devs) == 0 {
 			devs = s.host.DeviceList(ctx)
@@ -395,6 +433,15 @@ func (s *Component) ExecDeclOf(ctx context.Context, computers bool, purpose stri
 				continue
 			}
 			channel := cmp.Or(l.Channel, l.Name)
+			if l.Local {
+				// The computer's own CLI, registered: the shell channel its launcher by that name has, on a computer that
+				// has no claude of its own too.
+				channel = proto.ShellChannel(l.Name)
+				mr.Runtimes = execAdd(mr.Runtimes, l.AgentType())
+				if _, ok := d.Channels[channel]; !ok {
+					d.Channels[channel] = localChannel(l)
+				}
+			}
 			mr.Channels = execAdd(mr.Channels, channel)
 			if ch, ok := d.Channels[channel]; ok {
 				learnModels(ch, l.AgentType(), l.Name)
@@ -417,6 +464,9 @@ func (s *Component) ExecDeclOf(ctx context.Context, computers bool, purpose stri
 				}
 				if l.Source == "persona" || proto.IsExternalLauncher(l.Name) {
 					continue // a managed one is listed above; an external adapter is not a runtime
+				}
+				if local, ok := storedByName[l.Name]; ok && local.Local && s.RegisteredOn(local, dev.ID) {
+					continue // the registered one is what that name runs there, listed above when it can run
 				}
 				if !s.IsDiscoveredAllowed(ctx, dev.ID, l) {
 					continue
@@ -495,14 +545,22 @@ func (s *Component) ExecDeclOf(ctx context.Context, computers bool, purpose stri
 			}
 		}
 	}
+	// A local launcher's alias is one for every computer, so it names no model or effort: where it is registered the
+	// computer passes the registered ones, and another computer's launcher by that name keeps its own.
+	for name, l := range storedByName {
+		if !l.Local {
+			continue
+		}
+		channel := proto.ShellChannel(name)
+		if _, ok := d.Channels[channel]; !ok {
+			d.Channels[channel] = localChannel(l)
+		}
+		if a, taken := aliases[name]; !taken || a.Spec.Runtime == l.AgentType() {
+			aliases[name] = ExecAlias{Name: name, Spec: proto.ExecutionSpec{Runtime: l.AgentType(), Channel: channel}}
+		}
+	}
 	for _, name := range slices.Sorted(maps.Keys(aliases)) {
 		d.Aliases = append(d.Aliases, aliases[name])
-	}
-	if computers {
-		now := time.Now()
-		for _, rec := range s.HealthRecords(ctx, "", "") {
-			d.foldDispatchHealth(rec, now)
-		}
 	}
 	d.Channels = RunnableRuntimes(d.Channels, d.Runtimes)
 	// Keep the shared catalog hydrated for callers without a target machine. Machine-specific reads use their own rows.

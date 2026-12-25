@@ -81,7 +81,7 @@ function ChatPane({
   text: string;
   version?: string;
   hidden?: boolean;
-  jump?: (words: Range, topOffset: number) => void;
+  jump?: (words: HTMLElement | Range, topOffset: number) => void;
   visitMessage?: ComponentProps<typeof CommentMarks>["visitMessage"];
   lightMessage?: (message: HTMLElement) => void;
   actions?: Partial<ChatActions>;

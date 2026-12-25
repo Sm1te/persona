@@ -14,6 +14,8 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantskills"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 )
 
@@ -62,8 +64,8 @@ func TestAssistantPreparePerDirectory(t *testing.T) {
 				env, release := n.assistantLarkEnv(cwd, "")
 				release()
 				wantPath := n.assistantBin(cwd) + string(os.PathListSeparator) + os.Getenv("PATH")
-				if opGuardActive(n.dir) {
-					wantPath = n.assistantBin(cwd) + string(os.PathListSeparator) + prependPathList(os.Getenv("PATH"), opGuardBinDir(n.dir))
+				if secgate.OpGuardActive(n.dir) {
+					wantPath = n.assistantBin(cwd) + string(os.PathListSeparator) + prependPathList(os.Getenv("PATH"), secgate.OpGuardBinDir(n.dir))
 				}
 				if !slices.Contains(env, "PERSONA_ASSISTANT_BIN="+n.assistantBin(cwd)) ||
 					!slices.Contains(env, "PATH="+wantPath) {
@@ -205,14 +207,14 @@ func TestAssistantPrepareSettingsSkill(t *testing.T) {
 		}
 	}
 	check(main, true)
-	enabled := &assistantProc{agent: "claude", cwd: main, instructions: instructionsDigest(main)}
+	enabled := &assistantProc{agent: "claude", cwd: main, instructions: nodeassistant.InstructionsDigest(main)}
 	prepareMain(false)
 	check(main, false)
 	check(other, true)
 	if !enabled.instructionsStale() {
 		t.Fatal("disabling the guide did not invalidate the warm process")
 	}
-	disabled := &assistantProc{agent: "claude", cwd: main, instructions: instructionsDigest(main)}
+	disabled := &assistantProc{agent: "claude", cwd: main, instructions: nodeassistant.InstructionsDigest(main)}
 	prepareMain(true)
 	check(main, true)
 	if !disabled.instructionsStale() || enabled.instructionsStale() {
@@ -438,7 +440,7 @@ func TestViewsGuideRuntimeReplacementRestoresFullInstructions(t *testing.T) {
 	assertInstructions("short instructions")
 
 	ordinary := t.TempDir()
-	for name, text := range map[string]string{assistantInstructionMode: assistantInstructionModeViews, assistantInstructionFallback: "user text"} {
+	for name, text := range map[string]string{nodeassistant.AssistantInstructionMode: nodeassistant.AssistantInstructionModeViews, nodeassistant.AssistantInstructionFallback: "user text"} {
 		if err := os.WriteFile(filepath.Join(ordinary, name), []byte(text), 0o600); err != nil {
 			t.Fatal(err)
 		}

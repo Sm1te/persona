@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/decisionformat"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/botcard"
@@ -623,21 +624,9 @@ func TestIssue17981SplitAndCrossDirectionFollowUps(t *testing.T) {
 	s, todo := findingTask(t, todoTestDB(t))
 	report := reportFindings(t, s, todo, []investigationFinding{investigateLogs})
 
-	exact, err := s.newTodo(ctx, "Fix the missing log", "", "conv1", "", false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := s.superviseTodo(ctx, exact.ID, "conv1", []string{investigateLogs.Next}, 0, "plan"); err != nil {
-		t.Fatal(err)
-	}
+	exact := findingReceiver(t, s, "Fix the missing log", "", "conv1", investigateLogs.Next, "plan")
 
-	cross, err := s.newTodo(ctx, "Harden request logging", "Completes: "+investigateLogs.Next, "conv1", "", false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := s.superviseTodo(ctx, cross.ID, "lead2", []string{"Logging hardening is deployed"}, 0, "plan"); err != nil {
-		t.Fatal(err)
-	}
+	cross := findingReceiver(t, s, "Harden request logging", "Completes: "+investigateLogs.Next, "lead2", "Logging hardening is deployed", "plan")
 	if _, _, err := s.updateSupervision(ctx, cross.ID, func(v *Supervision) bool {
 		v.SupervisorSource = "plan"
 		return true
@@ -680,13 +669,7 @@ func TestIssue17981FollowUpBindingRejectsSpoofAndKeepsLegacy(t *testing.T) {
 	t.Run("legacy_single_id", func(t *testing.T) {
 		s, todo := findingTask(t, todoTestDB(t))
 		report := reportFindings(t, s, todo, []investigationFinding{investigateLogs})
-		child, err := s.newTodo(ctx, "Fix the missing log", "", "conv1", "", false)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := s.superviseTodo(ctx, child.ID, "conv1", []string{investigateLogs.Next}, 0, "plan"); err != nil {
-			t.Fatal(err)
-		}
+		child := findingReceiver(t, s, "Fix the missing log", "", "conv1", investigateLogs.Next, "plan")
 		if _, err := confirmTestFindings(s, todo.ID, report.Version, findingDisposition{
 			ID: investigateLogs.ID, FollowUp: child.ID,
 		}); err != nil {
@@ -697,13 +680,7 @@ func TestIssue17981FollowUpBindingRejectsSpoofAndKeepsLegacy(t *testing.T) {
 	t.Run("part_of_binding_with_own_criteria", func(t *testing.T) {
 		s, todo := findingTask(t, todoTestDB(t))
 		report := reportFindings(t, s, todo, []investigationFinding{investigateLogs})
-		child, err := s.newTodo(ctx, "Production logging follow-up", "Owned by another direction", "conv1", "", false)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := s.superviseTodo(ctx, child.ID, "conv1", []string{"Dedicated logging policy is live"}, 0, "plan"); err != nil {
-			t.Fatal(err)
-		}
+		child := findingReceiver(t, s, "Production logging follow-up", "Owned by another direction", "conv1", "Dedicated logging policy is live", "plan")
 		part := todo.ID
 		if _, err := s.editTodo(ctx, child.ID, db.TodoEdit{PartOf: &part}); err != nil {
 			t.Fatal(err)
@@ -718,20 +695,8 @@ func TestIssue17981FollowUpBindingRejectsSpoofAndKeepsLegacy(t *testing.T) {
 	t.Run("unrelated_second_receiver_rejects_split", func(t *testing.T) {
 		s, todo := findingTask(t, todoTestDB(t))
 		report := reportFindings(t, s, todo, []investigationFinding{investigateLogs})
-		good, err := s.newTodo(ctx, "Fix the missing log", "", "conv1", "", false)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := s.superviseTodo(ctx, good.ID, "conv1", []string{investigateLogs.Next}, 0, "plan"); err != nil {
-			t.Fatal(err)
-		}
-		spoof, err := s.newTodo(ctx, "Unrelated production task", "No finding reference", "conv1", "", false)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := s.superviseTodo(ctx, spoof.ID, "conv1", []string{"Some unrelated criterion"}, 0, "plan"); err != nil {
-			t.Fatal(err)
-		}
+		good := findingReceiver(t, s, "Fix the missing log", "", "conv1", investigateLogs.Next, "plan")
+		spoof := findingReceiver(t, s, "Unrelated production task", "No finding reference", "conv1", "Some unrelated criterion", "plan")
 		if _, err := confirmTestFindings(s, todo.ID, report.Version, findingDisposition{
 			ID: investigateLogs.ID, FollowUps: []string{good.ID, spoof.ID},
 		}); err == nil {
@@ -928,7 +893,7 @@ func TestStructuredFindingDropReview(t *testing.T) {
 	if len(app.Options) != 2 || !strings.Contains(app.Options[1].LeadsTo, "logs") || strings.Contains(app.Options[0].LeadsTo, "logs") || app.Default != defaultNever {
 		t.Fatalf("App consent: %+v", app)
 	}
-	notice := findingDropNotice(s.botLang(t.Context()), 1, a.Options[1])
+	notice := decisionformat.FindingDropNotice(s.botLang(t.Context()), 1, a.Options[1])
 	card := s.decisionConclusionCard(t.Context(), todo, *a)
 	visible := false
 	for _, el := range card.Body.Elements {
@@ -1124,7 +1089,7 @@ func TestStructuredFindingDropFullScope(t *testing.T) {
 	a := askOf(s, todo.ID)
 	app := s.todoAsks(t.Context())[todo.ID]
 	o := app.Options[1]
-	notice := findingDropNotice(s.botLang(t.Context()), 1, a.Options[1])
+	notice := decisionformat.FindingDropNotice(s.botLang(t.Context()), 1, a.Options[1])
 	if !slices.Equal(o.DropsFindings, ids) || o.FindingDropNotice != notice || !strings.Contains(notice, strings.Join(ids, ", ")) ||
 		app.Question != decisionFullQuestion(a)+"\n\n"+notice || o.LeadsTo != notice+"\n"+a.Options[1].LeadsTo {
 		t.Fatalf("incomplete or duplicated fallback: %+v", app)

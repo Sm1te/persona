@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	claudedesktop "github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -77,7 +78,7 @@ func (n *Node) appendOffline(dst []proto.Session, live map[string]bool) []proto.
 			}
 		}
 		for id := range desktop.Earlier {
-			if _, has := desktop.Visible[id]; !has && wentOn(desktop.Earlier[id], nil) {
+			if _, has := desktop.Visible[id]; !has && claudedesktop.WentOn(desktop.Earlier[id], nil) {
 				archived[id] = true
 			}
 		}
@@ -285,30 +286,24 @@ func (n *Node) scanOffline() []proto.Session {
 			cands = append(cands, cand{p, st, count})
 			continue
 		}
-		// For transcripts older than the ordinary window, avoid opening every coding workspace just to classify it.
-		// Node state can decide directly; otherwise only a project that can encode a Space directory needs a head read.
-		if age > offlineWindow {
-			if n.state != nil {
-				if state, ok := n.state.get(id); ok && state.Cwd != "" {
-					if !identity.InSpace(state.Cwd) {
-						continue
-					}
-					cands = append(cands, cand{p, st, spaceOnes})
-					continue
-				}
-			}
-			if !assistantSpace && !spaceProjectPossible(base) {
-				continue
+		var stateCwd string
+		if n.state != nil {
+			if state, ok := n.state.get(id); ok {
+				stateCwd = state.Cwd
 			}
 		}
-		// A Space directory is known from the transcript's start/current directory, not from the lossy encoded
-		// project name. Read the cached meta before applying the ordinary seven-day cutoff so a 7–30 day old Space
-		// conversation is neither dropped nor charged to the others' budget.
-		m := n.meta(p, st)
-		cwd := m.cwd
-		if cwd == "" {
-			cwd = m.start
+		switch sessionexec.OfflineBucket(age, stateCwd, assistantSpace, base) {
+		case -1:
+			continue
+		case 0:
+			cands = append(cands, cand{p, st, others})
+			continue
+		case 1:
+			cands = append(cands, cand{p, st, spaceOnes})
+			continue
 		}
+		m := n.metaQuick(p, st)
+		cwd := cmp.Or(m.cwd, m.start)
 		inSpace := identity.InSpace(n.assistantHome(id, cwd))
 		if age > offlineWindow && !inSpace {
 			continue
@@ -324,8 +319,8 @@ func (n *Node) scanOffline() []proto.Session {
 	slices.SortStableFunc(cands, func(a, b cand) int {
 		return cmp.Or(b.st.ModTime().Compare(a.st.ModTime()), cmp.Compare(a.path, b.path))
 	})
-	limit := [...]int{others: 80, assistants: maxAssistantOffline, keptOnes: len(cands), desktopOnes: maxDesktopOffline,
-		desktopFolded: maxDesktopFolded, spaceOnes: maxSpaceOffline}
+	limit := [...]int{others: 80, assistants: maxAssistantOffline, keptOnes: len(cands), desktopOnes: claudedesktop.MaxOffline,
+		desktopFolded: claudedesktop.MaxFolded, spaceOnes: maxSpaceOffline}
 	var counted, ownedCounted [len(limit)]int
 	listed := map[string]bool{}
 	shown := map[string]bool{} // what the desktop app's rules look at: rows are left out before they are counted
@@ -356,6 +351,7 @@ func (n *Node) scanOffline() []proto.Session {
 			Agent: "claude", AgentSurface: m.surface,
 			Subagents: subagentsInPass(id, subagentDirectory(c.path), nil, n.backgroundScan(c.path)),
 			LastText:  snippet(m.lastText), UpdatedAt: lastUsed(m, c.st), Rev: c.st.Size(),
+			Goal: m.goal,
 		}
 		m.putActivity(&s)
 		n.setSessionContext(&s, m)
@@ -438,7 +434,7 @@ func (n *Node) codexAssistantsAtRestIn(seen map[string]bool, pass *codexListPass
 		m := n.meta(c.path, c.st)
 		s := proto.Session{
 			SessionID: c.id, Title: m.title, Cwd: c.cwd, Status: proto.StatusOffline, Model: m.model, Agent: "codex",
-			LastText: snippet(m.lastText), UpdatedAt: lastUsed(m, c.st), Rev: c.st.Size(), Plan: m.plan,
+			LastText: snippet(m.lastText), UpdatedAt: lastUsed(m, c.st), Rev: c.st.Size(), Goal: m.goal, Plan: m.plan,
 		}
 		m.putActivity(&s)
 		setContext(&s, m)

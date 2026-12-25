@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // PushGradingKey is the canonical persona_settings key for the hub's push-grading switch.
@@ -191,4 +192,32 @@ func ManualReadSet(
 		}
 		return summary, apply, nil
 	}
+}
+
+// BlockedClaudeDirsMeta returns the title, about prose, and value hint for agents.blocked_claude_dirs.
+func BlockedClaudeDirsMeta(lang i18n.Lang) (title, about, value string) {
+	return i18n.T(lang, "hub-self_settings_claudedirs.title"),
+		"per machine, Claude Code config directories (CLAUDE_CONFIG_DIR) whose sessions are kept out of Agents: " +
+			"not scanned, not remembered, their sessions not listed (for automations that run claude with a directory of " +
+			"their own). get lists each machine's directories and patterns",
+		`add: {"machine": machine id, "pattern": a path or glob starting with / or ~/ (~ is that machine's home) or, on Windows, ` +
+			`with a drive or share (C:\…, \\server\share\…), e.g. "~/.automation/*"}; remove: "<machine id>:<pattern>"`
+}
+
+// BlockedCodexDirsMeta returns the title, about prose, and value hint for agents.blocked_codex_dirs.
+func BlockedCodexDirsMeta(lang i18n.Lang) (title, about, value string) {
+	return i18n.T(lang, "hub-self_settings_codexdirs.title"),
+		"per machine, Codex home directories (CODEX_HOME) kept out of Agents: " +
+			"not discovered, not remembered in codex_inventory, not hooked, not scanned with sqlite3, their sessions not listed " +
+			"(for automations that run codex with ephemeral CODEX_HOME directories). get lists each machine's directories and patterns",
+		`add: {"machine": machine id, "pattern": a path or glob starting with /, ~/ or * (~ is that machine's home) or, on ` +
+			`Windows, with a drive or share (C:\…, \\server\share\…), e.g. "~/multica_workspaces_*/**/codex-home"}; remove: "<machine id>:<pattern>"`
+}
+
+// SettingComputerName is how a settings card names a computer: its name, or a short form of its id when it has none.
+func SettingComputerName(id, name string) string {
+	if name == id {
+		return textfmt.Clip(name, 12)
+	}
+	return name
 }

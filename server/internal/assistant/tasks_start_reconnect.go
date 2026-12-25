@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -50,6 +51,9 @@ func (s *Service) supportsStartIdempotency(m Device) bool {
 }
 func (s *Service) supportsTodoCreationID(m Device) bool {
 	return s.nodeCapability(m, nodeproto.TodoCreationID, m.TodoCreationID)
+}
+func (s *Service) supportsBoundaryConstraints(m Device) bool {
+	return s.nodeCapability(m, nodeproto.BoundaryConstraints, m.BoundaryConstraints)
 }
 
 func (t PlanTask) canWaitForReconnect() bool {
@@ -139,13 +143,13 @@ func (s *Service) parkReconnectStart(ctx context.Context, t PlanTask, retry bool
 }
 
 func todoWaitsForStart(todo Todo, since time.Time) bool {
-	return startfailure.TodoWaitsForStart(todo.Origin, todo.StartError, todo.DoneAt != nil, todo.Cancelled(), todoHasActiveAgent(todo), todo.ReopenedAt, since)
+	return startfailure.TodoWaitsForStart(todo.Origin, todo.StartError, todo.DoneAt != nil, todo.Cancelled(), db.TodoPutOff(todo.SomedayUntil), todoHasActiveAgent(todo), todo.ReopenedAt, since)
 }
 
 func (s *Service) checkReconnectTodo(ctx context.Context, t PlanTask) error {
 	todo, ok := s.todoNow(t.TodoID)
 	return startfailure.CheckReconnectTodo(ok && todoWaitsForStart(todo, t.Queue.QueuedAt),
-		func() error { _, err := s.queueTodoRun(ctx, t.TodoID, false, t.run); return err },
+		func() error { _, err := taskapp.StartTodoRun(ctx, s.store(), t.TodoID, t.run, false); return err },
 		db.ErrTodoNotFound, db.ErrTodoRunChanged, db.ErrTodoStateConflict, db.ErrTodoCompleted)
 }
 

@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona/sdk/go/ext"
 )
 
 // The hub's own API, for the watches (watch.go): a notification on the user's phone (POST /api/v1/notify, scope
@@ -21,6 +23,22 @@ type hubAPI struct {
 	url, token string
 	scopes     []string
 	http       *http.Client
+}
+
+// newHubAPI builds the Hub client the extension was initialized with.
+func newHubAPI(url, token string, scopes []string) *hubAPI {
+	return &hubAPI{
+		url:    url,
+		token:  token,
+		scopes: scopes,
+		http: &http.Client{
+			Timeout: 20 * time.Second,
+			// Never follow a redirect: the hub token is attached to every request, and Go keeps the
+			// Authorization header when the redirect stays on the same host but moves to another port.
+			// A 3xx answer is reported as a non-2xx error by post instead.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+	}
 }
 
 func (h *hubAPI) can(scope string) bool {
@@ -51,7 +69,8 @@ func (h *hubAPI) post(ctx context.Context, scope, path string, body, out any) er
 	req.Header.Set("Content-Type", "application/json")
 	c := h.http
 	if c == nil {
-		c = http.DefaultClient
+		// Same timeout and redirect refusal as newHubAPI; the request context also bounds it.
+		c = ext.NewSafeHTTPClient(20 * time.Second)
 	}
 	resp, err := c.Do(req)
 	if err != nil {

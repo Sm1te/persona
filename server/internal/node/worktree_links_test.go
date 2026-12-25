@@ -111,10 +111,11 @@ func TestWorktreeAddAndReviewSnapshotWriteHomeSpelledLinks(t *testing.T) {
 // On a home that is no link the links stay byte for byte as git wrote them.
 func TestPortableWorktreeLinksNoopWithoutLinkedHome(t *testing.T) {
 	w := worktreeNode(t)
-	if realHome(w.home) != "" {
-		t.Skip("the temporary directory is itself reached through a link here")
-	}
-	dest := filepath.Join(w.home, "trees", "plain")
+	// The short socket fixture uses /tmp even on systems where it is a link.
+	// Exercise the plain-home case with the filesystem's canonical spelling.
+	home := resolved(t, w.home)
+	w.n.home = home
+	dest := filepath.Join(home, "trees", "plain")
 	runPullGit(t, w.repo, "worktree", "add", "-b", "plain", "--", dest)
 	forward, back := gitLinks(t, dest)
 	w.n.localWorkspace().PortableWorktreeLinks(dest)

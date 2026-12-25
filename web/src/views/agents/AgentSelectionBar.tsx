@@ -115,7 +115,7 @@ export function AgentSelectionBar({ selection, containerRef, compact = false, de
     [controlledDeps, selection.lookupSession],
   );
 
-  // Clear stale confirmation/result dialogs if the user changed list filter or grouping scope.
+  // Real scope change (filter, grouping, search): always clear both stale confirmation and prior batch result.
   const prevScopeVersion = useRef(selection.scopeVersion);
   useEffect(() => {
     if (prevScopeVersion.current === selection.scopeVersion) return;
@@ -123,6 +123,15 @@ export function AgentSelectionBar({ selection, containerRef, compact = false, de
     setClosePlan(null);
     setResult(null);
   }, [selection.scopeVersion]);
+
+  // Ordinary hidden-row prune (e.g. Show less / Earlier fold within the same scope):
+  // invalidate stale close confirmation, but preserve prior failure feedback (Retry stays scoped to visible rows).
+  const prevHiddenVersion = useRef(selection.hiddenVersion);
+  useEffect(() => {
+    if (prevHiddenVersion.current === selection.hiddenVersion) return;
+    prevHiddenVersion.current = selection.hiddenVersion;
+    setClosePlan(null);
+  }, [selection.hiddenVersion]);
 
   const lastPrunedSeqRef = useRef(0);
   const prunedNotice = useMemo(() => {
@@ -150,15 +159,16 @@ export function AgentSelectionBar({ selection, containerRef, compact = false, de
   }, [selection.active]);
 
   const filterActiveVisibleTargets = useCallback((items: readonly Session[]): Session[] => {
-    // Intersect with currently selected sessions so filtered/unselected items are never acted on.
+    // Intersect with currently selected sessions, logical visible set (when reported), and unfolded DOM rows.
     const currentSelected = selection.selected;
     const stillSelected = items.filter((s) => currentSelected.has(agentSelectionKey(s)));
     const foldedDomKeys = findFoldedSelectionDomKeys(containerRef?.current);
-    if (foldedDomKeys.size === 0) return stillSelected;
     const hiddenKeys: string[] = [];
     const kept: Session[] = [];
     for (const s of stillSelected) {
-      if (foldedDomKeys.has(agentSelectionDomKey(s))) {
+      const logicallyHidden = selection.isVisible ? !selection.isVisible(s) : false;
+      const foldedHidden = foldedDomKeys.has(agentSelectionDomKey(s));
+      if (logicallyHidden || foldedHidden) {
         hiddenKeys.push(agentSelectionKey(s));
       } else {
         kept.push(s);
@@ -297,6 +307,26 @@ export function AgentSelectionBar({ selection, containerRef, compact = false, de
   const noCount = selection.count === 0;
   const bothHidden = !showArchive && !showClose;
 
+  // Exit selection mode if the active viewport/form-factor hides core/agents.row-select
+  // (e.g. enabled for web:regular, hidden for web:compact when resizing below PHONE),
+  // so rows never remain stuck intercepting clicks without a visible toolbar or Cancel button.
+  useEffect(() => {
+    if (!showSelect && selection.active && !busy) {
+      setClosePlan(null);
+      selection.exit();
+    }
+  }, [showSelect, selection, busy]);
+
+  const visibleRetryableCount = useMemo(() => {
+    if (!result) return 0;
+    return result.failed.filter(
+      (item) =>
+        item.retryable
+        && selection.selected.has(item.key)
+        && (!selection.isVisible || selection.isVisible(item.session)),
+    ).length;
+  }, [result, selection]);
+
   const visibleKinds: readonly { kind: BatchActionKind }[] = [
     ...(showArchive ? [{ kind: "archive" as const }] : []),
     ...(showClose ? [{ kind: "close" as const }] : []),
@@ -395,6 +425,7 @@ export function AgentSelectionBar({ selection, containerRef, compact = false, de
       {result && (
         <BatchResultDialog
           summary={result}
+          retryableCount={visibleRetryableCount}
           busy={busy}
           machines={machines}
           onRetry={() => void retryFailed()}
@@ -518,18 +549,19 @@ function BatchCloseConfirmDialog({
 
 function BatchResultDialog({
   summary,
+  retryableCount,
   busy,
   machines,
   onRetry,
   onClose,
 }: {
   summary: BatchExecutionSummary;
+  retryableCount: number;
   busy: boolean;
   machines: Machine[];
   onRetry: () => void;
   onClose: () => void;
 }) {
-  const retryableCount = summary.failed.filter((item) => item.retryable).length;
   const title = summary.action === "archive"
     ? t("agentmenus.batch_result_title_archive")
     : t("agentmenus.batch_result_title_close");

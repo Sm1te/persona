@@ -2,6 +2,7 @@ package recordingext
 
 import (
 	"context"
+	"time"
 
 	"github.com/nwverse/persona/server/extensions/recording/docwriter"
 	"github.com/nwverse/persona/server/extensions/recording/materialalgo"
@@ -131,6 +132,30 @@ func (a *runtimeApp) photoImage(ctx context.Context, id string, n int) (string, 
 	return st.PhotoImage(ctx, id, n)
 }
 
+// materialChanged has the minutes of recording id made again after a photo came or went or a document was shared.
+func (a *runtimeApp) materialChanged(ctx context.Context, id string) {
+	if a.summaries != nil {
+		_ = a.summaries.MaterialChanged(context.WithoutCancel(ctx), id) // what was sent is stored either way
+	}
+	if a.background != nil {
+		a.background.wakeUp()
+	}
+}
+
+// captureDocs is the document writer of a live capture: a document shared after the minutes has them made again.
+type captureDocs struct {
+	*docwriter.Service
+	app *runtimeApp
+}
+
+func (d captureDocs) AddArtifact(ctx context.Context, id string, in docwriter.ArtifactInput) (*docwriter.ArtifactOutcome, error) {
+	out, err := d.Service.AddArtifact(ctx, id, in)
+	if err == nil && out != nil && out.Material {
+		d.app.materialChanged(ctx, id)
+	}
+	return out, err
+}
+
 func (a *runtimeApp) mediaRevs(ctx context.Context, id string) (photos, artifacts int64) {
 	reader, ok := a.docs.(mediaRevisionReader)
 	if !ok || reader == nil {
@@ -158,4 +183,44 @@ func (a *runtimeApp) meetingPhotos(ctx context.Context, id string) ([]materialal
 		return nil, nil
 	}
 	return st.MeetingPhotos(ctx, id)
+}
+
+func (a *runtimeApp) setExplainerConfig(ctx context.Context, id string, enabled *bool, contextVal *string, now time.Time) (docwriter.Live, bool, error) {
+	st, ok := a.docs.(interface {
+		SetExplainerConfig(context.Context, string, *bool, *string, time.Time) (docwriter.Live, bool, error)
+	})
+	if !ok || st == nil {
+		return docwriter.Live{}, false, docwriter.ErrNotFound
+	}
+	return st.SetExplainerConfig(ctx, id, enabled, contextVal, now)
+}
+
+func (a *runtimeApp) appendExplanations(ctx context.Context, id string, cursor int, items []docwriter.LiveExplanation, now time.Time, maxItems int) (docwriter.Live, int, error) {
+	st, ok := a.docs.(interface {
+		AppendExplanations(context.Context, string, int, []docwriter.LiveExplanation, time.Time, int) (docwriter.Live, int, error)
+	})
+	if !ok || st == nil {
+		return docwriter.Live{}, 0, docwriter.ErrNotFound
+	}
+	return st.AppendExplanations(ctx, id, cursor, items, now, maxItems)
+}
+
+func (a *runtimeApp) replacePrivateAsk(ctx context.Context, id string, ask docwriter.PrivateAsk, maxItems int) (docwriter.Live, error) {
+	st, ok := a.docs.(interface {
+		ReplacePrivateAsk(context.Context, string, docwriter.PrivateAsk, int) (docwriter.Live, error)
+	})
+	if !ok || st == nil {
+		return docwriter.Live{}, docwriter.ErrNotFound
+	}
+	return st.ReplacePrivateAsk(ctx, id, ask, maxItems)
+}
+
+func (a *runtimeApp) updatePrivateAsk(ctx context.Context, id, askID string, fn func(*docwriter.PrivateAsk) error) (docwriter.Live, error) {
+	st, ok := a.docs.(interface {
+		UpdatePrivateAsk(context.Context, string, string, func(*docwriter.PrivateAsk) error) (docwriter.Live, error)
+	})
+	if !ok || st == nil {
+		return docwriter.Live{}, docwriter.ErrNotFound
+	}
+	return st.UpdatePrivateAsk(ctx, id, askID, fn)
 }

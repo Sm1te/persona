@@ -24,7 +24,8 @@ type PhysicalCtx struct {
 	// (RetiredAtEpoch / MinSegmentEpoch); 0 sends none.
 	epoch int64
 	// lease is the execution lease a leased call runs under; its local validity is checked before dispatch.
-	lease *logicalhistory.HeldLease
+	lease      *logicalhistory.HeldLease
+	dispatched *bool
 }
 
 type physicalBasis struct{ kind uint8 }
@@ -57,6 +58,12 @@ func readOnlyPhysical(ctx context.Context) PhysicalCtx {
 func leasedPhysical(lease *logicalhistory.HeldLease) PhysicalCtx {
 	return PhysicalCtx{ctx: lease.LeaseCtx(), basis: physicalLeased, epoch: lease.LeaseEpoch(), lease: lease}
 }
+func (pc PhysicalCtx) trackDispatch(flag *bool) PhysicalCtx { pc.dispatched = flag; return pc }
+func (pc PhysicalCtx) noteDispatched() {
+	if pc.dispatched != nil {
+		*pc.dispatched = true
+	}
+}
 
 // logicalHistoryPhysicalCall is the single raw boundary from logical history's write port to a physical segment. It
 // rebuilds the root's PhysicalCtx basis from the port descriptor and the lease the component holds (any other
@@ -82,7 +89,7 @@ var physicalMethods = map[physicalBasis]map[string]bool{
 		"session.watch": true, "session.unwatch": true,
 	},
 	physicalReadOnly: {
-		DeviceSessionItems: true, "session.item": true, "session.image": true, DeviceAssistantHandoff: true,
+		DeviceSessionItems: true, "session.item": true, "session.image": true, "session.visualization": true, DeviceAssistantHandoff: true,
 		"assistant.execution":            true,
 		"assistant.segment.turn":         true,
 		proto.MethodSessionInputPreviews: true, proto.MethodSessionItemsWindow: true, "assistant.segment.input": true,

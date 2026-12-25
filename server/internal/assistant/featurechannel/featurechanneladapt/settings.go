@@ -19,9 +19,11 @@ type managerField struct {
 // clients may still send) but that no longer back a registered feature choice. Their feature was
 // removed, graduated to the default or withdrawn, so the key is ignored by the decision rather than
 // reported as settings/spec drift. Keep this set explicit: any other leftover name still means the
-// settings and spec/features.yaml disagree (#35466, Phase 3B of #28869; todo_detail_layout #36568).
+// settings and spec/features.yaml disagree (#35466, Phase 3B of #28869; todo_detail_layout #36568;
+// sidebar_derived_nav #41320).
 var retiredSettingNames = map[string]struct{}{
 	"hide_leader_view_bar": {},
+	"sidebar_derived_nav":  {},
 	"todo_detail_layout":   {},
 }
 
@@ -29,8 +31,23 @@ var retiredSettingNames = map[string]struct{}{
 // the Labs choices in labs and the settings in r, and which keeps the previous behaviors r lists (an id this version
 // does not register is passed over). A field that stores no registered feature's choice, or a feature
 // managerFields lists that neither holds, is a defect: the manager's settings and spec/features.yaml disagree.
+//
+// The answer is a pure function of the arguments, and the hub asks it on every read of a feature switch, so it is
+// kept by the arguments' value (decisionCache): a changed setting is a different key, never a stale answer.
 func FromSettings(c featurechannel.Channel, labs assistantwire.UILabs, r Record,
 	modules ...featurechannel.Module) featurechannel.Features {
+	key := keyOf(c, labs, r, modules)
+	if fs, ok := settingsDecisions.get(key); ok {
+		return fs
+	}
+	fs := decideFromSettings(c, labs, r, modules)
+	settingsDecisions.put(key, fs)
+	return fs
+}
+
+// decideFromSettings is FromSettings without the cache.
+func decideFromSettings(c featurechannel.Channel, labs assistantwire.UILabs, r Record,
+	modules []featurechannel.Module) featurechannel.Features {
 	all := choicesByName(labs, r)
 	choices := featurechannel.NewChoices(c)
 	for _, m := range modules {
@@ -61,7 +78,7 @@ func FromSettings(c featurechannel.Channel, labs assistantwire.UILabs, r Record,
 		}
 		defect.Raise("featurechanneladapt.FromSettings", "a setting that stores no registered feature's choice: "+name)
 	}
-	return featurechannel.Decide(featurechannel.RegistryAll(), choices)
+	return featurechannel.Decide(registryAll(), choices)
 }
 
 // choicesByName is every choice labs and r hold, by the setting's name; a name both hold is a defect.

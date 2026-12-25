@@ -72,7 +72,7 @@ func buildBuiltinPolicies() map[string]ToolPolicy {
 		"agent_autoname_receipt", "agent_read", "agents_list", "machines_list", "task_start_screen",
 		// assistant
 		"conversation_read", "conversations_list", "expand_event", "extension_discover",
-		"direction_get", "external_sources_read", "model_profile_get", "model_profiles_list", "owner_messages",
+		"direction_get", "external_sources_read", "model_profile_get", "model_profiles_list", "outbound_doc_prepare", "owner_messages",
 		"repositories_list", "repository_get", "view_get",
 		// browser, cloud, computer, dispatch, entries, fold
 		"browser_fetch_download", "browser_look",
@@ -95,8 +95,9 @@ func buildBuiltinPolicies() map[string]ToolPolicy {
 		"meeting_bookings", "meeting_upcoming",
 		"lark_image",
 		"orca_bot_list", "orca_bot_read",
-		// personal-todos, phone, places, resource, schedule, space, subscriptions
+		// personal-todos, health device reads, phone, places, resource, schedule, space, subscriptions
 		"personal_todo_list",
+		"health_devices_query", "health_tell_list", "health_workout_receipt",
 		"phone_write_queue_list",
 		"list_places",
 		"resource_get", "resource_status",
@@ -106,7 +107,7 @@ func buildBuiltinPolicies() map[string]ToolPolicy {
 		"subscription_list", "subscription_sources",
 		// task-workspace, task, todo, voice
 		"workspace_decision_groups", "workspace_hierarchy_get", "workspace_merge_train",
-		"workspace_progress_read", "workspace_sorting_items", "workspace_task_trace",
+		"workspace_okr_get", "workspace_progress_read", "workspace_sorting_items", "workspace_task_trace",
 		"workspace_write_conflicts",
 		"task_get", "task_list",
 		"todo_decisions", "todo_get", "todo_list", "todo_repositories_get",
@@ -172,6 +173,7 @@ func buildBuiltinPolicies() map[string]ToolPolicy {
 		// entries, health, inbox, kb, mail, meeting, personal-todos, places, space
 		"decision_record",
 		"health_intake", "health_strength",
+		"health_tell_receive", "health_workout_report",
 		"inbox_move", "inbox_post",
 		"kb_update", "kb_relations",
 		"mail_move",
@@ -181,7 +183,9 @@ func buildBuiltinPolicies() map[string]ToolPolicy {
 		"space_state_update",
 		// task-workspace, task, todo, voice
 		"workspace_decisions_batch", "workspace_directions", "workspace_hierarchy_set",
-		"workspace_merge", "workspace_reorganize", "workspace_retitle", "workspace_split",
+		"workspace_merge", "workspace_okr_artifact_ingest", "workspace_okr_controls_set", "workspace_okr_cycle_rollover", "workspace_okr_cycle_save",
+		"workspace_okr_guidance_propose", "workspace_okr_observation_record", "workspace_okr_proposal_decide",
+		"workspace_reorganize", "workspace_retitle", "workspace_split",
 		"task_complete", "task_create", "task_decisions", "task_delete", "task_reopen", "task_update",
 		"concern_report", "todo_complete", "todo_create", "todo_decision_add",
 		"bgjob_register", "bgjob_update", "bgjob_ack", "todo_delete", "todo_merge", "todo_reopen", "todo_split", "todo_update", "todo_visual",

@@ -84,6 +84,7 @@ extensions.call:{id} /api/v1/extensions/{id}/
 -                    DELETE /api/v1/assistant/autonomy/grants/{id}
 -                    DELETE /api/v1/assistant/conversations/{id}
 -                    DELETE /api/v1/assistant/conversations/{id}/always/{hash}
+-                    DELETE /api/v1/assistant/conversations/{id}/compact-window
 -                    DELETE /api/v1/assistant/conversations/{id}/model
 -                    DELETE /api/v1/assistant/conversations/{id}/pin
 -                    DELETE /api/v1/assistant/conversations/{id}/undelivered/{msg}
@@ -91,6 +92,7 @@ extensions.call:{id} /api/v1/extensions/{id}/
 -                    DELETE /api/v1/assistant/external-source-bindings/{id}
 -                    DELETE /api/v1/assistant/followups/{id}
 -                    DELETE /api/v1/assistant/health/intake/{id}
+-                    DELETE /api/v1/assistant/health/offline-cache
 agents.control       DELETE /api/v1/assistant/live-calls/{id}
 -                    DELETE /api/v1/assistant/memory/{name}
 -                    DELETE /api/v1/assistant/overview-outline/nodes/{id}/ack
@@ -150,6 +152,7 @@ inbox.write          DELETE /api/v1/inbox/policies/{id}
 -                    DELETE /api/v1/machines/{mid}/held-starts/{op}
 -                    DELETE /api/v1/machines/{mid}/launchers/{name}/models/custom
 -                    DELETE /api/v1/managers/{id}
+-                    DELETE /api/v1/managers/{id}/navigation/placements/usage
 -                    DELETE /api/v1/meetings/bookings/{id}
 -                    DELETE /api/v1/meetings/joins/{id}
 -                    DELETE /api/v1/model-config/direction-pins/{direction}
@@ -159,6 +162,7 @@ inbox.write          DELETE /api/v1/inbox/policies/{id}
 -                    DELETE /api/v1/modules/personal-todos/items/{id}
 -                    DELETE /api/v1/modules/personal-todos/items/{id}/someday
 -                    DELETE /api/v1/modules/task-workspace/hierarchy/{task_id}
+-                    DELETE /api/v1/navigation/placements/usage
 push.grading         DELETE /api/v1/push/grading/layer
 -                    DELETE /api/v1/push/web/{device}
 -                    DELETE /api/v1/recordings/{id}
@@ -285,6 +289,7 @@ assistant.ask        GET /api/v1/assistant/capabilities
 -                    GET /api/v1/assistant/conversation-switches/{batch}
 -                    GET /api/v1/assistant/conversations/{id}/always
 spaces               GET /api/v1/assistant/conversations/{id}/categories
+-                    GET /api/v1/assistant/conversations/{id}/compact-window
 -                    GET /api/v1/assistant/conversations/{id}/delete-preview
 assistant.ask        GET /api/v1/assistant/conversations/{id}/feed
 -                    GET /api/v1/assistant/conversations/{id}/model/last-good
@@ -326,6 +331,7 @@ health.archive.read  GET /api/v1/assistant/health/history/samples/export
 -                    GET /api/v1/assistant/health/intake
 -                    GET /api/v1/assistant/health/intake/changes
 -                    GET /api/v1/assistant/health/items
+-                    GET /api/v1/assistant/health/offline-cache/settings
 -                    GET /api/v1/assistant/history
 -                    GET /api/v1/assistant/inbox-automation
 -                    GET /api/v1/assistant/integrations
@@ -592,6 +598,7 @@ machines.read        GET /api/v1/machines/{id}/usage
 -                    GET /api/v1/machines/{mid}/live-replies
 -                    GET /api/v1/machines/{mid}/network
 -                    GET /api/v1/machines/{mid}/omp-settings
+-                    GET /api/v1/machines/{mid}/op-guard
 -                    GET /api/v1/machines/{mid}/orca-chat-starts
 -                    GET /api/v1/machines/{mid}/panes
 -                    GET /api/v1/machines/{mid}/persona-session-filter
@@ -612,6 +619,7 @@ machines.read        GET /api/v1/machines/{mid}/stat
 -                    GET /api/v1/machines/{mid}/toolchain
 -                    GET /api/v1/managers
 -                    GET /api/v1/managers/{id}/navigation/placements
+-                    GET /api/v1/managers/{id}/navigation/placements/usage
 -                    GET /api/v1/meetings/bookings
 -                    GET /api/v1/meetings/joins/{id}
 -                    GET /api/v1/meetings/lark/join/{id}
@@ -649,6 +657,9 @@ todos.read           GET /api/v1/modules/personal-todos/items
 -                    GET /api/v1/modules/task-workspace/hierarchy/{task_id}
 -                    GET /api/v1/modules/task-workspace/history
 -                    GET /api/v1/modules/task-workspace/mergetrain
+-                    GET /api/v1/modules/task-workspace/okr/directions/{id}
+-                    GET /api/v1/modules/task-workspace/okr/directions/{id}/guidance
+-                    GET /api/v1/modules/task-workspace/okr/directions/{id}/history
 -                    GET /api/v1/modules/task-workspace/places
 -                    GET /api/v1/modules/task-workspace/tasks/{id}/repositories
 -                    GET /api/v1/modules/task-workspace/tasks/{id}/trace
@@ -660,12 +671,25 @@ todos.read           GET /api/v1/modules/personal-todos/items
 -                    GET /api/v1/mutes
 -                    GET /api/v1/navigation
 -                    GET /api/v1/navigation/placements
+-                    GET /api/v1/navigation/placements/usage
 -                    GET /api/v1/ops/{id}
 -                    GET /api/v1/overview/attention-metrics
 -                    GET /api/v1/personas
 -                    GET /api/v1/personas/{id}/{file...}
 -                    GET /api/v1/phone/write-queue
 -                    GET /api/v1/pins
+-                    GET /api/v1/project-todos-admin/scopes/{scope}
+-                    GET /api/v1/project-todos-admin/scopes/{scope}/adopt-evidence
+-                    GET /api/v1/project-todos-admin/scopes/{scope}/approvals/{digest}
+-                    GET /api/v1/project-todos-admin/scopes/{scope}/catchup-window
+-                    GET /api/v1/project-todos-admin/scopes/{scope}/catchup-window/{claim}
+-                    GET /api/v1/project-todos-admin/scopes/{scope}/export
+-                    GET /api/v1/project-todos-admin/scopes/{scope}/integrity
+-                    GET /api/v1/project-todos/{binding}/ops/{op_id}
+-                    GET /api/v1/project-todos/{binding}/preview
+-                    GET /api/v1/project-todos/{binding}/scope
+-                    GET /api/v1/project-todos/{binding}/todos
+-                    GET /api/v1/project-todos/{binding}/todos/{todo_id}
 notify               GET /api/v1/push/grading
 push.grading         GET /api/v1/push/grading/layer
 notify               GET /api/v1/push/intercepts
@@ -804,6 +828,8 @@ agents.read          GET /api/v1/ws
 -                    GET {base}/market-settings
 -                    GET {base}/markets
 -                    GET {base}/markets/{mid}/keys
+-                    GET {base}/preflight
+-                    GET {base}/recovery
 -                    GET {bus.Path}
 -                    GET {devicewire.DevelopmentPackagesPath}/{commit}/{version}/{file}
 -                    GET {devicewire.RelayPath}
@@ -826,10 +852,13 @@ inbox.write          PATCH /api/v1/inbox/policies/{id}
 -                    PATCH /api/v1/machines/{mid}/files/entry
 -                    PATCH /api/v1/managers/{id}
 -                    PATCH /api/v1/managers/{id}/navigation/placements
+-                    PATCH /api/v1/managers/{id}/navigation/placements/usage
 -                    PATCH /api/v1/model-config/purposes/{id}
 todos.write          PATCH /api/v1/modules/personal-todos/items/{id}
 -                    PATCH /api/v1/navigation
 -                    PATCH /api/v1/navigation/placements
+-                    PATCH /api/v1/navigation/placements/usage
+-                    PATCH /api/v1/project-todos/{binding}/todos/{todo_id}
 -                    PATCH /api/v1/review-shares/{id}
 -                    PATCH /api/v1/review-shares/{id}/comments/{comment_id}/resolution
 todos.write          PATCH /api/v1/tasks/{id}
@@ -1050,6 +1079,8 @@ decisions.raise      POST /api/v1/bots/feishu/todo-confirmations
 -                    POST /api/v1/collab/groups/{id}/messages/{msg}/relay
 -                    POST /api/v1/collab/groups/{id}/messages/{msg}/request-revision
 -                    POST /api/v1/collab/groups/{id}/roundtable
+-                    POST /api/v1/collab/groups/{id}/runs/{run}/advice
+-                    POST /api/v1/collab/groups/{id}/runs/{run}/next-round
 -                    POST /api/v1/collab/groups/{id}/runs/{run}/pause
 -                    POST /api/v1/collab/groups/{id}/runs/{run}/stop
 -                    POST /api/v1/collab/groups/{id}/runs/{run}/summary
@@ -1082,8 +1113,6 @@ agents.control       POST /api/v1/execution/pools/resolve
 -                    POST /api/v1/extensions/-/operations/{op}/retry
 -                    POST /api/v1/extensions/-/preview
 market.refresh_own   POST /api/v1/extensions/-/self/market/refresh
--                    POST /api/v1/extensions/-/speech-setup/calls
--                    POST /api/v1/extensions/-/speech-setup/meetings
 -                    POST /api/v1/extensions/{id}/-/assistant-data/apply
 -                    POST /api/v1/extensions/{id}/-/attach
 -                    POST /api/v1/extensions/{id}/-/auth/logout
@@ -1237,6 +1266,7 @@ agents.control       POST /api/v1/interactions/{id}/resolve
 -                    POST /api/v1/managers
 -                    POST /api/v1/managers/{id}/code
 -                    POST /api/v1/managers/{id}/machines
+-                    POST /api/v1/managers/{id}/navigation/placements/usage
 -                    POST /api/v1/managers/{id}/restart
 -                    POST /api/v1/managers/{id}/sources
 -                    POST /api/v1/meetings/bookings
@@ -1261,6 +1291,14 @@ todos.write          POST /api/v1/modules/personal-todos/items
 -                    POST /api/v1/modules/task-workspace/decisions/batch
 -                    POST /api/v1/modules/task-workspace/directions
 -                    POST /api/v1/modules/task-workspace/directions/{id}/end
+-                    POST /api/v1/modules/task-workspace/okr/directions/{id}/artifacts
+-                    POST /api/v1/modules/task-workspace/okr/directions/{id}/cycles
+-                    POST /api/v1/modules/task-workspace/okr/directions/{id}/cycles/{cycle_id}/rollover
+-                    POST /api/v1/modules/task-workspace/okr/directions/{id}/guidance
+-                    POST /api/v1/modules/task-workspace/okr/directions/{id}/guidance/unmute
+-                    POST /api/v1/modules/task-workspace/okr/directions/{id}/observations
+-                    POST /api/v1/modules/task-workspace/okr/directions/{id}/proposals
+-                    POST /api/v1/modules/task-workspace/okr/directions/{id}/proposals/{proposal_id}/decide
 -                    POST /api/v1/modules/task-workspace/progress
 -                    POST /api/v1/modules/task-workspace/reorganize
 -                    POST /api/v1/modules/task-workspace/retitle
@@ -1270,9 +1308,33 @@ todos.write          POST /api/v1/modules/personal-todos/items
 -                    POST /api/v1/modules/task-workspace/tasks/{id}/workspace-naming/preview
 -                    POST /api/v1/modules/task-workspace/triage/corrections
 -                    POST /api/v1/modules/task-workspace/triage/window
+-                    POST /api/v1/navigation/placements/usage
 notify               POST /api/v1/notify
 -                    POST /api/v1/phone/runtime-cli
 -                    POST /api/v1/phone/write-queue/{id}/cancel
+-                    POST /api/v1/project-todos-admin/scopes
+-                    POST /api/v1/project-todos-admin/scopes/{scope}/adopt
+-                    POST /api/v1/project-todos-admin/scopes/{scope}/approvals
+-                    POST /api/v1/project-todos-admin/scopes/{scope}/catchup-window/close
+-                    POST /api/v1/project-todos-admin/scopes/{scope}/catchup-window/open
+-                    POST /api/v1/project-todos-admin/scopes/{scope}/catchup-window/resume
+-                    POST /api/v1/project-todos-admin/scopes/{scope}/credentials
+-                    POST /api/v1/project-todos-admin/scopes/{scope}/credentials/{credential}/revoke
+-                    POST /api/v1/project-todos-admin/scopes/{scope}/enable
+-                    POST /api/v1/project-todos-admin/scopes/{scope}/finalizations
+-                    POST /api/v1/project-todos-admin/scopes/{scope}/finalizations/check
+-                    POST /api/v1/project-todos-admin/scopes/{scope}/freeze
+-                    POST /api/v1/project-todos-admin/scopes/{scope}/handover-export
+-                    POST /api/v1/project-todos-admin/scopes/{scope}/integrity/decide
+-                    POST /api/v1/project-todos-admin/scopes/{scope}/mark-stopped
+-                    POST /api/v1/project-todos-admin/scopes/{scope}/open-delivery
+-                    POST /api/v1/project-todos-admin/scopes/{scope}/owner
+-                    POST /api/v1/project-todos-admin/scopes/{scope}/release
+-                    POST /api/v1/project-todos-admin/scopes/{scope}/release-verify
+-                    POST /api/v1/project-todos-admin/scopes/{scope}/stop
+-                    POST /api/v1/project-todos-admin/scopes/{scope}/verify
+-                    POST /api/v1/project-todos-admin/scopes/{scope}/verify/{seq}/approve
+-                    POST /api/v1/project-todos/{binding}/todos
 push.grading         POST /api/v1/push/grading/preview
 -                    POST /api/v1/push/web/{device}/test
 -                    POST /api/v1/recordings/{id}/ask
@@ -1375,6 +1437,8 @@ todos.write          POST /api/v1/tasks/{id}/decisions
 -                    POST /api/v1/tasks/{id}/pipeline/dispatch
 -                    POST /api/v1/tasks/{id}/pipeline/hot-swap
 -                    POST /api/v1/tasks/{id}/pipeline/receipt
+-                    POST /api/v1/tasks/{id}/pipeline/recover
+-                    POST /api/v1/tasks/{id}/pipeline/resume
 tasks.plan           POST /api/v1/tasks/{id}/plans
 -                    POST /api/v1/tasks/{id}/reconcile/confirm
 -                    POST /api/v1/tasks/{id}/reconcile/dismiss
@@ -1385,6 +1449,7 @@ tasks.plan           POST /api/v1/tasks/{id}/plans
 -                    POST /api/v1/tasks/{id}/watch/stop
 -                    POST /api/v1/telemetry/envelope
 -                    POST /api/v1/telemetry/web
+-                    POST /api/v1/templates/settings
 -                    POST /api/v1/text-lookup/lookup
 -                    POST /api/v1/text-lookup/words
 todos.write          POST /api/v1/todos
@@ -1416,6 +1481,8 @@ todos.write          POST /api/v1/todos/{id}/decisions
 -                    POST /api/v1/todos/{id}/pipeline/dispatch
 -                    POST /api/v1/todos/{id}/pipeline/hot-swap
 -                    POST /api/v1/todos/{id}/pipeline/receipt
+-                    POST /api/v1/todos/{id}/pipeline/recover
+-                    POST /api/v1/todos/{id}/pipeline/resume
 tasks.plan           POST /api/v1/todos/{id}/plans
 -                    POST /api/v1/todos/{id}/reconcile/confirm
 -                    POST /api/v1/todos/{id}/reconcile/dismiss
@@ -1435,6 +1502,8 @@ todos.write          POST /api/v1/todos/{id}/workspace-naming/preview
 -                    POST /api/v1/weekly-reviews/{id}/meeting
 -                    POST /api/v1/workspace-board
 -                    POST {adminUploadPath}
+-                    POST {base}
+-                    POST {base}/abort
 -                    POST {base}/bindings/{key}/run
 -                    POST {base}/bots
 -                    POST {base}/bots/{bot}/authorize
@@ -1446,6 +1515,7 @@ todos.write          POST /api/v1/todos/{id}/workspace-naming/preview
 -                    POST {base}/markets/{mid}/keys
 -                    POST {base}/markets/{mid}/refresh
 -                    POST {base}/oauth
+-                    POST {base}/resume
 -                    POST {bus.JoinPath}
 -                    POST {peerPairPath}
 -                    PUT /api/v1/admin/artifacts/pause
@@ -1474,6 +1544,7 @@ todos.write          POST /api/v1/todos/{id}/workspace-naming/preview
 -                    PUT /api/v1/assistant/collaboration-roles
 -                    PUT /api/v1/assistant/conversation-groups
 spaces               PUT /api/v1/assistant/conversations/{id}/categories
+-                    PUT /api/v1/assistant/conversations/{id}/compact-window
 -                    PUT /api/v1/assistant/conversations/{id}/group
 -                    PUT /api/v1/assistant/conversations/{id}/model
 -                    PUT /api/v1/assistant/conversations/{id}/placement
@@ -1490,6 +1561,8 @@ assistant.dispatch_policy PUT /api/v1/assistant/dispatch-policy
 -                    PUT /api/v1/assistant/feishu/companions
 -                    PUT /api/v1/assistant/health/archive/settings
 -                    PUT /api/v1/assistant/health/items
+-                    PUT /api/v1/assistant/health/offline-cache/settings
+-                    PUT /api/v1/assistant/health/offline-cache/summary
 -                    PUT /api/v1/assistant/history
 agents.control       PUT /api/v1/assistant/live-calls/{id}
 -                    PUT /api/v1/assistant/memory/settings
@@ -1519,6 +1592,7 @@ spaces               PUT /api/v1/assistant/tracks/{slug}/space-md
 -                    PUT /api/v1/bots/feishu
 -                    PUT /api/v1/bots/feishu/group-access
 -                    PUT /api/v1/channels/{id}
+-                    PUT /api/v1/collab/groups/{id}/runs/{run}/links
 -                    PUT /api/v1/connectors/github/auth
 -                    PUT /api/v1/connectors/sent/chat-rules/{id}
 -                    PUT /api/v1/connectors/{id}/settings
@@ -1538,6 +1612,7 @@ agents.control       PUT /api/v1/entities/resources/{id}
 -                    PUT /api/v1/extensions/{id}/-/sandbox
 -                    PUT /api/v1/extensions/{id}/-/secrets/{name}
 -                    PUT /api/v1/extensions/{id}/-/uploads/{upload}
+-                    PUT /api/v1/extensions/{id}/-/write-approval
 -                    PUT /api/v1/hub/changelog/settings
 -                    PUT /api/v1/hub/update/settings
 -                    PUT /api/v1/imessage/settings
@@ -1577,6 +1652,7 @@ kb.write             PUT /api/v1/kb/{kind}/{id}
 -                    PUT /api/v1/machines/{mid}/iphone
 -                    PUT /api/v1/machines/{mid}/live-replies
 -                    PUT /api/v1/machines/{mid}/omp-settings
+-                    PUT /api/v1/machines/{mid}/op-guard
 -                    PUT /api/v1/machines/{mid}/orca-chat-starts
 -                    PUT /api/v1/machines/{mid}/persona-session-filter
 -                    PUT /api/v1/meetings/rules
@@ -1593,6 +1669,7 @@ kb.write             PUT /api/v1/kb/{kind}/{id}
 -                    PUT /api/v1/modules/task-workspace/directions/{id}/name
 -                    PUT /api/v1/modules/task-workspace/directions/{id}/notes
 -                    PUT /api/v1/modules/task-workspace/hierarchy/{task_id}
+-                    PUT /api/v1/modules/task-workspace/okr/directions/{id}/controls
 -                    PUT /api/v1/modules/task-workspace/tasks/{id}/repositories
 -                    PUT /api/v1/modules/task-workspace/tasks/{id}/repositories/{repo_id}/links
 -                    PUT /api/v1/modules/task-workspace/tasks/{id}/workspace-rules
@@ -1610,6 +1687,7 @@ push.grading         PUT /api/v1/push/grading/layer
 -                    PUT /api/v1/recordings/{id}
 -                    PUT /api/v1/recordings/{id}/attendance
 -                    PUT /api/v1/recordings/{id}/audio
+-                    PUT /api/v1/recordings/{id}/explainer
 -                    PUT /api/v1/recordings/{id}/private
 -                    PUT /api/v1/recordings/{id}/speakers/turns
 -                    PUT /api/v1/recordings/{id}/title

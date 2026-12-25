@@ -42,8 +42,8 @@ older version can still use.
 | `managers/` | [Manager](../../server/internal/managerconf/managerconf.go) | Yes | Yes | Local Manager configurations, ownership, upgrade state, and keys paired with their database dumps. |
 | `assistant/` | [Manager and Node](../../server/internal/identity/paths.go) | Yes | Yes | The built-in Assistant's instructions, skills, and workspace state prepared by the Manager. |
 | `assistant-m-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]/` | [Manager and Node](../../server/internal/identity/paths.go) | Yes | Yes | Assistant workspace for another Manager on this computer. |
-| `tracks/` | [Manager and Node](../../server/internal/node/assistant_space.go) | Yes | Yes | Assistant track instructions, history, and files referenced by the Manager. |
-| `tracks-m-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]/` | [Manager and Node](../../server/internal/node/assistant_space.go) | Yes | Yes | Track workspaces for another Manager on this computer. |
+| `tracks/` | [Manager and Node](../../server/internal/node/assistant/space.go) | Yes | Yes | Assistant track instructions, history, and files referenced by the Manager. |
+| `tracks-m-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]/` | [Manager and Node](../../server/internal/node/assistant/space.go) | Yes | Yes | Track workspaces for another Manager on this computer. |
 | `assistant-settings.json` | [Node Assistant integration](../../server/internal/node/generated.go) | Yes | Yes | Assistant hooks and settings that the installed tooling loads. |
 | `assistant-hooks/` | [Node Assistant integration](../../server/internal/node/generated.go) | Yes | Yes | Assistant hook plugin used with the saved Assistant configuration. |
 | `mcp.json` | [Node Assistant integration](../../server/internal/node/generated.go) | Yes | Yes | MCP launch configuration for Assistant tools and the local runtime. |
@@ -66,8 +66,10 @@ example, a note named `meeting.log` stays in the archive. Socket and FIFO entrie
 | --- | --- | --- | --- | --- |
 | `extensions/cache/` | [Extension Manager](../../server/internal/extmgr/extension_market.go) | No | No | Downloaded extension packages can be fetched again. |
 | `extensions/run/` | [Extension Manager](../../server/internal/extmgr/extension_sandbox.go) | No | No | Extension sockets and work directories are recreated on launch. |
+| `extensions/machine-tools/` | [Extension Manager](../../server/internal/extension/toolinstall.go) | No | No | Links to host-installed tools used by extensions are recreated on launch. |
 | `plugins/cache/` | [Extension Manager](../../server/internal/extmgr/extension_market.go) | No | No | Download cache at the former extension location. |
 | `plugins/run/` | [Extension Manager](../../server/internal/extmgr/extension_sandbox.go) | No | No | Transient process directories at the former extension location. |
+| `plugins/machine-tools/` | [Extension Manager](../../server/internal/extension/toolinstall.go) | No | No | Links to host-installed tools at the former extension location. |
 | `health-assets/catalog/` | [Health module](../../server/internal/modules/health/offline_catalog.go) | No | No | Downloaded public exercise demonstrations survive in place. |
 | `managers/*/health-assets/catalog/` | [Health module](../../server/internal/modules/health/offline_catalog.go) | No | No | Downloaded public exercise demonstrations for a local Manager survive in place. |
 | `managers/*/cache/` | [Manager image and media services](../../server/internal/assistant/main.go) | No | No | Derived images and other rebuildable Manager caches. |
@@ -91,8 +93,10 @@ example, a note named `meeting.log` stays in the archive. Socket and FIFO entrie
 | `managers/*/update/development-manager/worker-*` | [Manager supervisor](../../server/internal/managerupdate/development.go) | No | No | Per-process Manager worker coordination and staging. |
 | `managers/*/extensions/cache/` | [Extension Manager](../../server/internal/extmgr/extension_market.go) | No | No | Download cache for a local Manager's extensions. |
 | `managers/*/extensions/run/` | [Extension Manager](../../server/internal/extmgr/extension_sandbox.go) | No | No | Local Manager's transient extension process directories. |
+| `managers/*/extensions/machine-tools/` | [Extension Manager](../../server/internal/extension/toolinstall.go) | No | No | Links to host-installed tools for a local Manager's extensions. |
 | `managers/*/plugins/cache/` | [Extension Manager](../../server/internal/extmgr/extension_market.go) | No | No | Download cache at the local Manager's former extension location. |
 | `managers/*/plugins/run/` | [Extension Manager](../../server/internal/extmgr/extension_sandbox.go) | No | No | Runtime files at the local Manager's former extension location. |
+| `managers/*/plugins/machine-tools/` | [Extension Manager](../../server/internal/extension/toolinstall.go) | No | No | Links to host-installed tools at the local Manager's former extension location. |
 | `uploads/terminal/` | [Node upload service](../../server/internal/node/upload_sweep.go) | No | No | Short-lived terminal paste files are removed by the Node's upload sweep. |
 | `docker/*` | [Container installer](../../deploy/docker/personad.sh) | Yes | No | Container setup and upgrade artifacts. Only the declared database password is archived here. |
 
@@ -185,6 +189,7 @@ older deployment paths such as `releases/`, `deps/`, and `hub.json.bak-*` on exi
 | `claude-hooks/` | [Node Assistant integration](../../server/internal/node/generated.go) | No | No | Node-generated Claude Code hooks for Agents. |
 | `claude-settings.json` | [Node Assistant integration](../../server/internal/node/generated.go) | No | No | Node-generated Claude Code fallback settings for Agents. |
 | `claude-live-replies/` | [Node Claude integration](../../server/internal/node/hooksplugin.go) | No | No | Generated integration for displaying live replies in Agent terminals. |
+| `op-guard/` | [Node 1Password CLI guard](../../server/internal/node/secgate/op_guard.go) | No | No | Node-generated 1Password CLI guard for Agent sessions and the owner's per-machine choice the hub sends again. |
 | `codex-app-history/` | [Node Codex integration](../../server/internal/node/codex_apphistory_shim.go) | No | No | Node-local projection of Codex App transcripts. |
 | `codex-start-*/` | [Node Codex launcher](../../server/internal/node/codex_start.go) | No | No | Node-local launch handoff for a pending Codex start. |
 | `ccd-session-presets.json` | [Node Claude Desktop integration](../../server/internal/node/agentexec/claude/desktop/claude_desktop_envs.go) | No | No | Optional Node-local Claude Desktop launch presets. |

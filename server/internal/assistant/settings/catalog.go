@@ -15,6 +15,7 @@ import (
 )
 
 const (
+	UIPlacementsUsageKey         = "appearance.ui_placements_usage"
 	UIPlacementsKey              = "appearance.ui_placements"
 	AutoFreshSegmentKey          = "assistant.auto_fresh_segment"
 	ExtensionInstructionsModeKey = "assistant.extension_instructions_mode"
@@ -52,12 +53,19 @@ const (
 	// TerminalCooldownKey is the terminal-model-unavailable cooldown document (#32524); the resolved config and
 	// validation live in internal/assistant/models.
 	TerminalCooldownKey = "assistant.model_terminal_cooldown"
+	// EmptyTurnNudgeKey enables bounded tool-free follow-ups when an owner turn ends without final text.
+	EmptyTurnNudgeKey = "assistant.empty_turn_nudge"
+	// EmptyTurnNudgeMaxAttemptsKey caps those follow-ups per original owner turn.
+	EmptyTurnNudgeMaxAttemptsKey = "assistant.empty_turn_nudge_max_attempts"
 	// ReportLinesKey paces, or turns off, the one-line paraphrase of a task's progress reports (agent.triage); the
 	// document and its checks live in internal/assistant/reportline, whose Key is this same literal.
 	ReportLinesKey = "assistant.report_lines"
 	// QuotaRoutingKey is the quota routing document (quotaroute.SettingKey): its mode (off, shadow, on) and the
 	// scorer's numbers. The resolved config, defaults and validation live in internal/assistant/quotaroute.
 	QuotaRoutingKey = "assistant.quota_routing"
+	// HideDispatchedAgentsKey keeps conversation-dispatched Agents attached only under their owning conversations and
+	// tasks, hiding them from the Agents list (#40686).
+	HideDispatchedAgentsKey = "agents.hide_dispatched_agents"
 	// VisualEvidenceAnyPathKey permits task_review screenshot paths anywhere on the manager host after the
 	// content/size/symlink/credential checks. Default off; the historical fixed roots stay the default.
 	VisualEvidenceAnyPathKey = "assistant.visual_evidence_any_path"
@@ -105,6 +113,11 @@ func CatalogKeys() []string {
 
 var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 	return map[string]assistantwire.Setting{
+		UIPlacementsUsageKey: {
+			Title: "Control usage counts",
+			About: "Read-only observed daily counts of accepted control activations for one owner and Web scope. Missing entries have no observations; an absent entry does not mean zero. Reading does not authorize changes.",
+			Value: `get with value {"owner":"hub_public","scope":"web:regular","window":"30d"}. Also supports assistant_private, web:compact, 7d, optional region_id and the opaque cursor from the previous page. Rows are id, direct, overflow and total.`,
+		},
 		UIPlacementsKey: {
 			Title: "Interface Layout",
 			About: "Appearance and placement of controls by screen. Get entry IDs, recommendations and legal choices.",
@@ -129,6 +142,16 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			Title: "Let Agents wait for external results",
 			About: "off (the default): execution Agents keep their existing report and polling behavior. on: a verified Agent bound to its own open supervised task may call wait_until for a command watch, PR event or deployment containment; the hub checks without a model, resumes that exact session on a hit or timeout, and suppresses ordinary supervisor nudges while the wait is active. Command watches keep the existing exact-command approval rules",
 			Value: "true or false (default false)",
+		},
+		EmptyTurnNudgeKey: {
+			Title: "Automatically ask for a missing reply",
+			About: "on (the default): when a normal owner turn ends without any final text, the hub sends a short, tool-free follow-up into the same conversation asking for a summary of what was done; it never replays the original message. After the attempt budget is spent, the usual No response returned row with Retry stays available. User stops, errors, /compact notices and silent supervision finishes are never nudged. off restores the manual Retry-only behavior.",
+			Value: "true or false (default true)",
+		},
+		EmptyTurnNudgeMaxAttemptsKey: {
+			Title: "Maximum automatic follow-ups for an empty reply",
+			About: "How many short follow-ups the hub sends per original owner turn before falling back to the Retry row. 1 to 5; 2 by default. Each follow-up is tool-free and asks for a written report without repeating side effects.",
+			Value: "a whole number from 1 to 5 (default 2)",
 		},
 		"assistant.watch_stall_guard": {
 			Title: "Watch stall guard",
@@ -184,6 +207,16 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			About: "default Lark message sender; bot preserves existing behavior; changing it never broadens a standing message grant",
 			Value: `"bot" or "user"; only supported identity-aware transports use this setting`,
 		},
+		OutboundUserConfirmKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_outbound_user_confirm"),
+			About: "on (the default): under autonomous orchestration, every message a gated command sends as the owner waits for " +
+				"the owner's card. off: a command that is exactly one send or reply and whose whole text the card could show " +
+				"goes through the same autonomous checks as other command cards and leaves the same audit entry. Scripts, " +
+				"several calls in one command, text past the preview limit, mentions of everyone, comments, mail, reactions and " +
+				"every other outward write keep their card, and so does message_send as the owner. Only the owner can change this " +
+				"key: even in autonomous mode persona_settings asks for the owner's card",
+			Value: "true or false (default true)",
+		},
 		"assistant.outbound_voice_gate": {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_outbound_voice_gate"),
 			About: "off (the default, or follows manager.json's assistant.outbound_voice_gate until changed here): skips outbound voice lint and auto-fixes while keeping silent SHA-256 tamper binding. " +
@@ -204,6 +237,14 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"shadow: runs deterministic local doc prechecks and single-pass Decision Brief generation for telemetry without modifying documents or approval cards. " +
 				"enforce: prepends a guarded Decision Brief to explicit proposal_review new/full drafts while keeping the body untouched, and shows non-blocking stale-doc hints from local write logs",
 			Value: `"off", "shadow" or "enforce" (default "off")`,
+		},
+		HideDispatchedAgentsKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_hide_dispatched_agents"),
+			About: "off (the default): Agents dispatched by Persona conversations appear both under their owning conversation/task " +
+				"and in the Agents list. on: conversation-dispatched Agents stay attached under their owning conversation and task " +
+				"(directions tree, related tasks, conversation cards, and direct session links) and are hidden from the Agents list " +
+				"and its counts; standalone manually opened Agents are unaffected. Syncs across devices and applies immediately",
+			Value: "true or false (default false)",
 		},
 		"modules": {
 			Title: "Built-in modules",
@@ -412,19 +453,33 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"Applies to new task starts and retries, not running agents. Switch back to sandbox to restore the default",
 			Value: "sandbox or prompt",
 		},
+		PermissionTierKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_permission_tier"),
+			About: "Persona's single four-tier global permission setting across Agents and Assistant. default (Ask per request) " +
+				"asks before editing files or running commands and confirms Assistant actions. acceptEdits (Auto accept edits) " +
+				"automatically allows file edits while still confirming commands (falling back safely to default on engines without acceptEdits) " +
+				"and keeps guided Assistant confirmations. auto (Auto) lets Agents auto-approve safe operations " +
+				"(falling back safely to default on engines without auto) and lets Assistant auto-approve low-risk internal reversible " +
+				"settings while keeping outward, irreversible, and credential confirmations. bypassPermissions (Full access) " +
+				"runs Agent file edits and commands without confirmation and enables autonomous Assistant orchestration while " +
+				"preserving all hard boundaries (passwords, login/2FA forms, physical locks, read-only tasks, guest/inbox/taint " +
+				"isolation, and anti-self-escalation). Escalating to bypassPermissions always requires explicit owner confirmation",
+			Value: "default, acceptEdits, auto, or bypassPermissions (legacy values plan, guided, model_led normalize to default; autonomous normalizes to bypassPermissions)",
+		},
 		"assistant.orchestration_policy": {
 			Title: "Task orchestration policy",
 			About: "two tiers. guided (Default) keeps step-by-step workflow instructions and strict ceremony checks. autonomous " +
-				"(full autonomy, opt-in) keeps all safety, ownership, delivery-gate, and anti-runaway guardrails while replacing " +
-				"tactical workflow scripts with concise principles, softening non-safety ceremony refusals into advisories, " +
-				"and surfacing unstarted backlog after task closeout; only the owner can enable it, directly in App or Web Settings " +
-				"with explicit confirmation, and it can never be escalated via persona_settings or any AI/MCP tool. Switching down " +
-				"to guided takes effect immediately. autonomous also keeps assistant.prompt_runtime_slim, assistant.prompt_context_dedup " +
-				"(both on by default when unset) and assistant.prompt_worker_slim (off by default when unset) on whatever they store, " +
-				"without rewriting them; under guided each applies its default when unset or its stored value when set. " +
-				"autonomous also gives the main conversation the direct prompt unless assistant.prompt_direct is stored false. " +
-				"The retired balanced tier model_led is accepted on write and saved as guided",
-			Value: "guided or autonomous (persona_settings may only set guided)",
+				"(full autonomy, opt-in) keeps all safety, physical password/login/2FA, privacy-space, ownership, delivery-gate, " +
+				"and anti-runaway guardrails while replacing tactical workflow scripts with concise principles, softening non-safety " +
+				"ceremony refusals into advisories, and surfacing unstarted backlog after task closeout; the owner can enable it " +
+				"via a persona_settings confirmation card (single or batch) or in App/Web Settings, and it can never be enabled " +
+				"cardlessly or self-escalated automatically. Switching back to guided takes effect anytime. autonomous also keeps " +
+				"assistant.prompt_runtime_slim, assistant.prompt_context_dedup (both on by default when unset) and " +
+				"assistant.prompt_worker_slim (off by default when unset) on whatever they store, without rewriting them; under " +
+				"guided each applies its default when unset or its stored value when set. autonomous also gives the main " +
+				"conversation the direct prompt unless assistant.prompt_direct is stored false. The retired balanced tier " +
+				"model_led is accepted on write and saved as guided",
+			Value: "guided or autonomous (enabling autonomous always requires an explicit owner confirmation card, never cardless)",
 		},
 		CapabilityPinningKey: {
 			Title: i18n.T(i18n.Default, "assistant-capabilities.pinning_title"),
@@ -646,6 +701,26 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_meeting_transcription_default"),
 			About: prompts.RenderMeetingTranscriptionSetting(),
 			Value: "device or hub",
+		},
+		MeetingLiveExplainerKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_meeting_live_explainer"),
+			About: "off (the default): real-time auto-explanations stay off unless turned on for a specific meeting. on: automatically spot difficult, specialized or unfamiliar terms and concepts from live captions and show concise private explanations alongside the meeting, without occupying the main chat",
+			Value: "true or false (default false)",
+		},
+		MeetingLiveExplainerContextKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_meeting_live_explainer_context"),
+			About: "optional default topic or filter guidance for real-time auto-explanations (for example, a technical domain, business context, or course subject). Leave empty to use general rules; can be overridden per meeting",
+			Value: "a string up to 600 characters (default empty)",
+		},
+		MeetingPrivateAskEnabledKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_meeting_private_ask_enabled"),
+			About: "on (the default): allow asking private questions during meetings (visible only to you, never shared with the meeting room). off: hide the private question box on the Meetings page and refuse private question requests",
+			Value: "true or false (default true)",
+		},
+		MeetingPrivateAskModeKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_meeting_private_ask_mode"),
+			About: "direct (the default): answer in-meeting private questions using the independent direct API model with live captions, explanations and private Q&A history, running in parallel without queuing behind the main chat. main_chat: send private questions to the main chat conversation as before",
+			Value: `"direct" (default) or "main_chat"`,
 		},
 		DeliveryGateKey: {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_delivery_gate"),
@@ -1418,6 +1493,7 @@ func DirectionAutoReviewPolicyID(key string) (string, bool) {
 
 // CardTitleKeys maps static persona_settings keys to assistant-settings_tool i18n title keys.
 var CardTitleKeys = map[string]string{
+	UIPlacementsUsageKey:                            "title_ui_placements_usage",
 	UIPlacementsKey:                                 "title_ui_placements",
 	"web.fonts.sans":                                "title_web_sans",
 	"web.fonts.mono":                                "title_web_mono",
@@ -1454,6 +1530,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.idle_release_minutes":                "title_idle_release_minutes",
 	"assistant.done_close_minutes":                  "title_done_close_minutes",
 	"assistant.readonly_mode":                       "title_readonly_mode",
+	PermissionTierKey:                               "title_permission_tier",
 	"assistant.orchestration_policy":                "title_orchestration_policy",
 	"assistant.leader_acceptance_prompt":            "title_leader_acceptance_prompt",
 	"assistant.auto_review_focus_prompt":            "title_auto_review_focus_prompt",
@@ -1491,6 +1568,8 @@ var CardTitleKeys = map[string]string{
 	"assistant.agent_tasks":                         "title_agent_tasks",
 	"assistant.switch_reference_handoff":            "title_switch_reference_handoff",
 	"assistant.wait_until":                          "title_wait_until",
+	EmptyTurnNudgeKey:                               "title_empty_turn_nudge",
+	EmptyTurnNudgeMaxAttemptsKey:                    "title_empty_turn_nudge_max_attempts",
 	"assistant.watch_stall_guard":                   "title_watch_stall_guard",
 	"assistant.watch_max_wait_minutes":              "title_watch_max_wait_minutes",
 	"assistant.watch_stall_after_minutes":           "title_watch_stall_after_minutes",
@@ -1502,6 +1581,8 @@ var CardTitleKeys = map[string]string{
 	"assistant.handoff_requires_structure":          "title_handoff_requires_structure",
 	"assistant.memory_dreaming":                     "title_memory_dreaming",
 	"assistant.memory_dreaming_leaders":             "title_memory_dreaming_leaders",
+	OutboundUserConfirmKey:                          "title_outbound_user_confirm",
+	HideDispatchedAgentsKey:                         "title_hide_dispatched_agents",
 	"assistant.outbound_voice_gate":                 "title_outbound_voice_gate",
 	"assistant.outbound_compose_mode":               "title_outbound_compose_mode",
 	"assistant.outbound_doc_brief_mode":             "title_outbound_doc_brief_mode",
@@ -1553,6 +1634,10 @@ var CardTitleKeys = map[string]string{
 	"assistant.tool_folding_sensitive":              "title_tool_folding_sensitive",
 	"assistant.meeting_transcription_default":       "title_meeting_transcription_default",
 	"assistant.meeting_attendance_default":          "title_meeting_attendance_default",
+	MeetingLiveExplainerKey:                         "title_meeting_live_explainer",
+	MeetingLiveExplainerContextKey:                  "title_meeting_live_explainer_context",
+	MeetingPrivateAskEnabledKey:                     "title_meeting_private_ask_enabled",
+	MeetingPrivateAskModeKey:                        "title_meeting_private_ask_mode",
 	"assistant.minutes_days":                        "title_minutes_days",
 	"assistant.kb_topics":                           "title_kb_topics",
 	"assistant.main_background_folded":              "title_main_background_folded",

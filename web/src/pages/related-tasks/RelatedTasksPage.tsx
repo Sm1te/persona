@@ -15,6 +15,7 @@ import { sameManager } from "../../lib/manager-choice";
 import { href, navigate, onLinkClick, type Route } from "../../lib/router";
 import { useStore } from "../../lib/store";
 import { reportText } from "../../lib/supervision-more";
+import { taskInConversation } from "../../lib/task-cards";
 import type { TaskSummary } from "../../lib/task-core-wire";
 import { isClosedForHistory, mostUrgentAgent, todoRank, type Todo, type TodoStatus } from "../../lib/todos";
 import { TODO_LIST_SECTIONS } from "../../lib/todo-view-wire";
@@ -65,12 +66,13 @@ function corePhase(todo: Todo): string | undefined {
 
 /** What a live copy built from a Core summary may change on the related read's row, field by field: true takes the
  *  summary's value whenever the summary carries the field. A Record over every summary field, so a new one has to be
- *  decided here. The rich fields a summary does not carry (view, agents, supervision, origin) always keep the read's. */
+ *  decided here. The rich fields a summary does not carry (view, agents, supervision) always keep the read's. */
 const FROM_SUMMARY: Record<Exclude<keyof TaskSummary, "id" | "manager">, boolean> = {
   title: true, phase: true, updated_at: true, created_at: true, done_at: true, cancelled_at: true, due_at: true,
   priority: true, quiet: true, project: true, effective_direction_id: true, effective_direction_name: true,
+  origin: true, supervisor: true,
   ask_pending: true, idle: true, working: true, needs: true, role_pipeline: true, failed_start_superseded: true,
-  seen_at: true, part_of: true,
+  seen_at: true, part_of: true, close_guard: true,
   // the summary's wait is the narrower Core wait (no waiting_on, no wake condition): handled in withLive
   wait: false,
 };
@@ -87,6 +89,10 @@ export function withLive(read: Todo, live: Todo): Todo {
   const next: Record<string, unknown> = { ...read };
   const from = live as unknown as Record<string, unknown>;
   for (const [key, take] of Object.entries(FROM_SUMMARY)) if (take && key in from) next[key] = from[key];
+  if (live.close_guard_known) {
+    next.close_guard = live.close_guard;
+    next.close_guard_known = true;
+  }
   if (live.wait != null) next.wait = read.wait ?? live.wait;
   else if (phase !== "waiting") next.wait = undefined;
   return next as unknown as Todo;
@@ -216,7 +222,7 @@ function useLiveRows(read: readonly Todo[], conversation: string, direction: str
       if (corePhase(todo) !== undefined) continue;
       if (direction && (todo.effective_direction_id || todo.direction_id) !== direction) continue;
       // the same ties TodoLinkList keeps for a hub without the related read
-      if (todo.origin === conversation || todo.conversation_id === conversation || todo.supervision?.supervisor === conversation) rows.push(todo);
+      if (taskInConversation(todo, conversation) || todo.conversation_id === conversation) rows.push(todo);
     }
     return rows;
   }, [read, todos, gone, conversation, direction, manager]);

@@ -2,6 +2,7 @@ package node
 
 import (
 	"bytes"
+	"cmp"
 	"io"
 	"os"
 	"path/filepath"
@@ -12,6 +13,8 @@ import (
 	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/modelretry"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/transcripttail"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -63,6 +66,11 @@ type quickMeta struct {
 	asks string
 	// lastTextAt is when the agent last wrote text (botmux's sentinel included: it said something, it is no probe).
 	lastTextAt time.Time
+	// byOrca: Orca runs the chat (transcript/orca.go); orcaRollout is what its rollout says of that on its first line.
+	// quietEnd: its latest turn ended with nothing to say (transcript.Meta.QuietEnd), so lastText, answer and asks are
+	// of what stands from before that turn, said at saidAt (zero: nothing known).
+	byOrca, orcaRollout, quietEnd bool
+	saidAt                        time.Time
 	// lastPromptAt is when the latest message to the agent came in: the tail's, else the latest known before it (the
 	// session's first when no nearer one is).
 	lastPromptAt time.Time
@@ -307,7 +315,7 @@ func readQuickMetaSince(path string, st os.FileInfo, prev quickMeta) quickMeta {
 	var head transcript.Meta
 	var start string
 	if prev.size > 0 && prev.size <= st.Size() && prev.first != "" {
-		head = transcript.Meta{Codex: prev.codex, Cwd: prev.cwd, FirstUser: prev.first, Surface: prev.surface, Version: prev.version, VersionAt: prev.versionAt, Model: prev.model, ModelAt: prev.modelAt, ServiceTier: prev.serviceTier, ServiceTierAt: prev.serviceTierAt, Effort: prev.effort, EffortAt: prev.effortAt, LastPromptAt: prev.lastPromptAt, PermissionMode: prev.mode, ModeAt: prev.modeAt, CodexSandbox: prev.sandbox}
+		head = transcript.Meta{Codex: prev.codex, Cwd: prev.cwd, FirstUser: prev.first, Surface: prev.surface, Version: prev.version, VersionAt: prev.versionAt, Model: prev.model, ModelAt: prev.modelAt, ServiceTier: prev.serviceTier, ServiceTierAt: prev.serviceTierAt, Effort: prev.effort, EffortAt: prev.effortAt, LastPromptAt: prev.lastPromptAt, PermissionMode: prev.mode, ModeAt: prev.modeAt, CodexSandbox: prev.sandbox, OrcaRollout: prev.orcaRollout}
 		start, m.agentIntroduced = prev.start, prev.agentIntroduced
 	} else {
 		head, start, m.agentIntroduced = transcriptHead(f)
@@ -316,7 +324,7 @@ func readQuickMetaSince(path string, st os.FileInfo, prev quickMeta) quickMeta {
 	// and effort once a turn. Nothing of the head's exchange, turn or mode.
 	tm := transcript.Meta{Codex: head.Codex, Cwd: head.Cwd, Version: head.Version, VersionAt: head.VersionAt, Surface: head.Surface,
 		Model: head.Model, ModelAt: head.ModelAt, ServiceTier: head.ServiceTier, ServiceTierAt: head.ServiceTierAt, Effort: head.Effort, EffortAt: head.EffortAt,
-		GoalTurn: prev.goalTurn}
+		GoalTurn: prev.goalTurn, OrcaRollout: head.OrcaRollout}
 	if prev.titleManual && prev.size <= st.Size() {
 		tm.Title, tm.TitleManual, tm.TitleSource = prev.title, true, "manual"
 	}
@@ -356,12 +364,12 @@ func readQuickMetaSince(path string, st os.FileInfo, prev quickMeta) quickMeta {
 			if len(line) == 0 {
 				continue
 			}
-			ts := lineTime(line)
+			ts := transcripttail.LineTime(line)
 			if ts.After(m.contentAt) {
 				m.contentAt = ts
 			}
 			prevOpen, prevClosed := tm.TurnOpen, tm.TurnClosed
-			quickLine(line, &tm, &tail)
+			transcripttail.Line(line, &tm, &tail)
 			tm.ObserveSpeed(line)
 			tm.ObserveClaudeModelSet(line)
 			if tm.Codex {
@@ -397,7 +405,7 @@ func readQuickMetaSince(path string, st os.FileInfo, prev quickMeta) quickMeta {
 		before = prev
 	} else if off > 0 {
 		// words: the tail has no words of the agent's (none, or only the rewound turn's).
-		words := tm.LastText == ""
+		words := tm.LastText == "" && !tm.QuietEnd
 		turn := !tm.TurnOpen && !tm.TurnClosed
 		// An unscoped Codex command may turn out to belong to a closed turn.
 		exchange := tm.LastActivity.IsZero() || tm.Codex && turn
@@ -405,7 +413,7 @@ func readQuickMetaSince(path string, st os.FileInfo, prev quickMeta) quickMeta {
 		// its turns outgrow the reach: its mode is taken when the lines read on the way say it, not looked for.
 		mode := !tm.Codex && tm.PermissionMode == ""
 		if words || exchange || turn || mode {
-			before = lookBack(f, whole, tm.Codex, words, exchange, turn, mode)
+			before = lookBack(f, whole, transcript.Meta{Codex: tm.Codex, OrcaRollout: tm.OrcaRollout}, words, exchange, turn, mode)
 		}
 	}
 	if tm.Codex && !tm.TurnOpen && !tm.TurnClosed && before.turnClosed {
@@ -473,6 +481,23 @@ func readQuickMetaSince(path string, st os.FileInfo, prev quickMeta) quickMeta {
 			m.lastPromptAt = head.LastPromptAt
 		}
 	}
+	m.byOrca, m.orcaRollout = tm.RunByOrca() || prev.byOrca, tm.OrcaRollout
+	// A tail with no words, no start and no end of a turn leaves a quiet end as it stood before it.
+	m.quietEnd = tm.QuietEnd || off > 0 && tm.LastText == "" && !tm.TurnOpen && !tm.TurnClosed && before.quietEnd
+	if m.quietEnd {
+		if covered && !rewound && prev.quietEnd && prev.lastTextAt.Equal(m.lastTextAt) {
+			m.lastText, m.answer, m.saidAt, m.asks = prev.lastText, prev.answer, prev.saidAt, prev.asks // the same end, read before
+		} else {
+			text, at, answered := transcripttail.StandingWords(f, st.Size(), transcript.Meta{Codex: tm.Codex, OrcaRollout: tm.OrcaRollout})
+			if assistantwire.CutOff(text) {
+				text, at = "", time.Time{} // a turn that failed: this one's end is past it
+			}
+			m.lastText, m.answer, m.saidAt = text, text, at
+			if !answered {
+				m.asks = closeout.AskOf(text)
+			}
+		}
+	}
 	// succeeded: the newest closed turn succeeded (transcript.Meta.TurnSucceeded, #6221). The tail can hold the closing
 	// record but not the reply that proves it, so for an error-looking preview both are read together, from the end
 	// (from the tail's start when a turn in it was gone back over: the hidden turn's words and outcome are no evidence).
@@ -492,7 +517,7 @@ func readQuickMetaSince(path string, st os.FileInfo, prev quickMeta) quickMeta {
 		// The old reply and its error remain untouched in the transcript.
 		m.lastText, m.answer = "", ""
 	}
-	if !m.lastPromptAt.After(m.lastTextAt) { // a message after the question answered it (#5096)
+	if !m.quietEnd && !m.lastPromptAt.After(m.lastTextAt) { // a message after the question answered it (#5096)
 		m.asks = closeout.AskOf(m.lastText)
 	}
 	if t := tm.LastTool; t != nil {
@@ -541,12 +566,11 @@ func readQuickMetaSince(path string, st os.FileInfo, prev quickMeta) quickMeta {
 	m.contextTokens, m.contextWindow, m.contextAt, m.cacheTTL = tm.ContextTokens, tm.ContextWindow, tm.ContextAt, tm.CacheTTL
 	m.codexContextTotal = tm.CodexContextTotal
 	if tm.Codex && covered && !rewound && prev.codexContextTotal > 0 {
-		// A bounded tail can start at a quota replay whose original request is outside it.
-		// Do not date that same request again or revive context already compacted away.
-		if tm.CodexContextTotal > 0 && tm.CodexContextTotal <= prev.codexContextTotal && !tm.ContextCompacted {
-			m.contextTokens, m.contextAt = prev.contextTokens, prev.contextAt
-		}
-		m.codexContextTotal = max(m.codexContextTotal, prev.codexContextTotal)
+		m.contextTokens, m.contextAt, m.codexContextTotal = codexhistory.CarryContextSample(
+			prev.contextTokens, prev.contextAt, prev.codexContextTotal,
+			m.contextTokens, m.contextAt, m.codexContextTotal,
+			tm.ContextCompacted,
+		)
 	}
 
 	m.contextStats = tm.ContextStats
@@ -653,50 +677,6 @@ func parseTranscriptHeadBytes(b []byte) (head transcript.Meta, start string, age
 	return head, start, agentIntroduced
 }
 
-// quickLine reads one line of a transcript's end into tm, as the quick read does: tail is the tree the line takes its
-// place in (nil when the lines are not followed in one: lookBack).
-func quickLine(line []byte, tm *transcript.Meta, tail *transcript.Tail) {
-	// Skip parsing big tool results; they still count as activity (a turn that ended on one would otherwise look
-	// finished earlier, and a look at it in the app in between would count as having seen the end). Not a compaction
-	// summary or a meta line: no prompt (Claude Code compacts on its own while idle, and its 17 KB summary read as one
-	// left the session working for hours, #5967); the parser reads them as what they are.
-	if bytes.Contains(line, []byte(`"type":"user"`)) && len(line) > 8<<10 && !notAPrompt(line) {
-		tm.ObserveSkippedUserLine(line)
-		ts := lineTime(line)
-		if ts.After(tm.LastActivity) {
-			tm.LastActivity = ts
-		}
-		if mode, modeTS, ok := transcript.TopLevelPermissionMode(line); ok {
-			tm.PermissionMode = mode
-			if !modeTS.IsZero() {
-				tm.ModeAt = modeTS
-			} else if !ts.IsZero() {
-				tm.ModeAt = ts
-			} else {
-				tm.ModeAt = tm.Updated
-			}
-		}
-		if !bytes.Contains(line, []byte(`"tool_result"`)) {
-			tm.LastTool = nil // a long prompt: a new turn
-			if !tm.Codex {
-				tm.TurnOpen, tm.TurnClosed = true, false
-				tm.ClaudeTurnStartedFromLine(bytes.Contains(line, []byte(`<task-notification>`)), line) // the last turn's error is over
-			}
-			if !bytes.Contains(line, []byte(`"isMeta":true`)) && ts.After(tm.LastPromptAt) {
-				tm.LastPromptAt = ts
-			}
-		}
-		if !tm.Codex && tail != nil {
-			tail.Skipped(line) // its place in the tree: a rewound turn with it in is still found, and hidden whole
-		}
-		return
-	}
-	items := transcript.ParseLine(0, line, tm)
-	if tail != nil {
-		tail.Line(tm, items)
-	}
-}
-
 // lookBackReach: how far before the tail lookBack reads.
 const lookBackReach = transcripttail.Reach
 
@@ -708,7 +688,7 @@ const lookBackReach = transcripttail.Reach
 // end: one window's turn, words or prompt is not kept beside another's, and a line read on its own does not stand for
 // what the lines before it say (a local command ends the turn it starts only where the state before it is known).
 // Only those fields and the last prompt's time are set; what is not found stays zero.
-func lookBack(f *os.File, end int64, codex, words, exchange, turn, mode bool) quickMeta {
+func lookBack(f *os.File, end int64, from transcript.Meta, words, exchange, turn, mode bool) quickMeta {
 	var b quickMeta
 	for chunk := int64(quickTail); end > 0; chunk = min(chunk*2, lookBackReach) {
 		start := max(end-chunk, 0)
@@ -720,14 +700,14 @@ func lookBack(f *os.File, end int64, codex, words, exchange, turn, mode bool) qu
 		if start > 0 && len(lines) > 0 {
 			lines = lines[1:] // a partial line: whole in the next, longer stretch
 		}
-		tm := transcript.Meta{Codex: codex}
+		tm := from
 		for _, line := range lines {
 			if len(line) > 0 {
-				quickLine(line, &tm, nil)
+				transcripttail.Line(line, &tm, nil)
 			}
 		}
 		b = quickMeta{lastText: tm.LastText, lastTextAt: tm.LastTextAt, activity: tm.LastActivity, lastPromptAt: tm.LastPromptAt,
-			claudeTurn: tm.TurnOpen, turnClosed: tm.TurnClosed, codexClosedTurnID: tm.CodexClosedTurnID,
+			claudeTurn: tm.TurnOpen, turnClosed: tm.TurnClosed, codexClosedTurnID: tm.CodexClosedTurnID, quietEnd: tm.QuietEnd,
 			mode: tm.PermissionMode, modeAt: tm.ModeAt, sandbox: tm.CodexSandbox}
 		if (!words || b.lastText != "") && (!exchange || !b.activity.IsZero()) && (!turn || b.claudeTurn || b.turnClosed) &&
 			(!mode || b.mode != "") || start == 0 || chunk == lookBackReach {
@@ -766,28 +746,6 @@ func (n *Node) codexTurnOverIn(id string, now time.Time, pass *codexListPass) bo
 	return n.meta(p, st).turnClosed && now.Sub(st.ModTime()) > codexStaleWorking
 }
 
-// lineTime reads a transcript line's own "timestamp" without decoding it (Claude Code writes it after the message, so
-// the last one; quotes inside the message are escaped and do not match).
-// notAPrompt: a user line that is not a message to the agent whatever its size: a compaction's summary or a meta line.
-func notAPrompt(line []byte) bool {
-	return bytes.Contains(line, []byte(`"isCompactSummary":true`)) || bytes.Contains(line, []byte(`"isMeta":true`))
-}
-
-func lineTime(line []byte) time.Time {
-	key := []byte(`"timestamp":"`)
-	i := bytes.LastIndex(line, key)
-	if i < 0 {
-		return time.Time{}
-	}
-	rest := line[i+len(key):]
-	j := bytes.IndexByte(rest, '"')
-	if j < 0 {
-		return time.Time{}
-	}
-	t, _ := time.Parse(time.RFC3339Nano, string(rest[:j]))
-	return t
-}
-
 // putActivity puts the session's activity on s for the list: what its latest tool call does, since when, and the
 // Agent's own words its line quotes, whole (Session.ActivityOriginal, #24758; the manager adds the summary).
 func (m quickMeta) putActivity(s *proto.Session) {
@@ -797,6 +755,27 @@ func (m quickMeta) putActivity(s *proto.Session) {
 		s.ActivityAt = &at
 	}
 	s.SetActivityParts(s.ActivitySummary(), m.doingWords)
+}
+
+// putQuietEnd puts on a runtime's row at rest that its latest turn ended with nothing to say, and what stands in its
+// place: the words from before that turn (the runtime's own, when none are known), and the question they still ask.
+func (m quickMeta) putQuietEnd(s *proto.Session) {
+	quiet := m.quietEnd && (s.Status == proto.StatusDone || s.Status == proto.StatusIdle)
+	s.SetQuietEnd(quiet, m.saidAt)
+	if quiet {
+		s.LastText = cmp.Or(snippet(m.lastText), s.LastText)
+		s.Asks, s.AsksRead = m.asks, true
+	}
+}
+
+// metaOfRow is meta for a runtime's row s. What a turn that just ended said is read now, not up to metaMinInterval
+// later: until then an Orca chat's NO_REPLY would stand as a finished turn nobody has seen.
+func (n *Node) metaOfRow(path string, st os.FileInfo, s *proto.Session) quickMeta {
+	m := n.meta(path, st)
+	if m.byOrca && s.Status == proto.StatusDone && (m.size != st.Size() || !m.mtime.Equal(st.ModTime())) {
+		return n.metaNow(path, st)
+	}
+	return m
 }
 
 // lastUsed is when the session was last really used: its last exchange, or the file time for transcripts
@@ -840,63 +819,8 @@ func promptTitle(first string) string {
 	return string(r)
 }
 
-const (
-	permissionModeScanReach int64 = 64 << 20
-	permissionModeScanChunk int64 = 512 << 10
-	permissionModeMaxLine         = 16 << 20
-)
-
-// lastTranscriptPermissionMode scans backwards from EOF (bounded by permissionModeScanReach)
-// for the newest non-sidechain user or permission-mode record carrying a top-level permissionMode.
-// Used when long turns (e.g. ultracode workflows / request blobs) push the last prompt past lookBackReach.
+// lastTranscriptPermissionMode scans backwards from EOF for the newest
+// non-sidechain user or permission-mode record carrying a top-level permissionMode.
 func lastTranscriptPermissionMode(path string, size int64) (string, time.Time) {
-	if path == "" || size <= 0 {
-		return "", time.Time{}
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return "", time.Time{}
-	}
-	defer f.Close()
-	floor := max(size-permissionModeScanReach, 0)
-	buf := make([]byte, permissionModeScanChunk)
-	var carry []byte
-	for end := size; end > floor; {
-		start := max(end-permissionModeScanChunk, floor)
-		chunk := buf[:end-start]
-		n, err := f.ReadAt(chunk, start)
-		if err != nil && n < len(chunk) {
-			break
-		}
-		chunk = chunk[:n]
-		lines := bytes.Split(chunk, []byte("\n"))
-		if len(carry) > 0 && len(lines) > 0 {
-			last := len(lines) - 1
-			if len(lines[last])+len(carry) <= permissionModeMaxLine {
-				joined := make([]byte, len(lines[last])+len(carry))
-				copy(joined, lines[last])
-				copy(joined[len(lines[last]):], carry)
-				lines[last] = joined
-			} else {
-				lines[last] = nil
-			}
-			carry = nil
-		}
-		firstComplete := 0
-		if start > 0 {
-			firstComplete = 1
-		}
-		for i := len(lines) - 1; i >= firstComplete; i-- {
-			if mode, ts, ok := transcript.TopLevelPermissionMode(lines[i]); ok {
-				return mode, ts
-			}
-		}
-		if start > 0 && len(lines) > 0 && len(lines[0]) <= permissionModeMaxLine {
-			carry = append(carry[:0], lines[0]...)
-		} else {
-			carry = nil
-		}
-		end = start
-	}
-	return "", time.Time{}
+	return claude.LastTranscriptPermissionMode(path, size)
 }

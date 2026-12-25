@@ -183,12 +183,14 @@ type FrozenPublishResult struct {
 	actionToken            string
 	finalText              string
 	baselineText           string
+	adopted                bool
 	composed               bool
 	usedBaseline           bool
 	degraded               bool
 	degradedExplicitIntent bool
 	candidateHash          string
 	preSendWarnings        []string
+	deterministicWarnings  []string
 	missingDecisionAsk     bool
 	dialectResidual        bool
 	rendererVersion        string
@@ -243,6 +245,34 @@ func (f FrozenPublishResult) EffectiveAnnotations(applied bool) (missingDecision
 		return false, false
 	}
 	return f.missingDecisionAsk, f.dialectResidual
+}
+
+// EffectivePreSendWarnings returns defensive-copied sender-only warnings for the
+// text that actually reached the card:
+//   - When !f.adopted or (f.composed && !applied): never leaks LLM-generated warnings
+//     from rejected, timed-out, breaker-open, shadow, or post-guard-discarded
+//     candidates; returns deterministic fallback warnings computed against the
+//     baseline that actually reached the card (such as missing required references
+//     in enforce mode), or nil when none apply.
+//   - Otherwise returns slices.Clone(f.preSendWarnings), covering both an
+//     adopted rewrite that applied and an adopted verbatim-baseline result
+//     carrying legitimate sender warnings (for example a missing URL or
+//     undefined term).
+func (f FrozenPublishResult) EffectivePreSendWarnings(applied bool) []string {
+	if !f.adopted || (f.composed && !applied) {
+		if len(f.deterministicWarnings) == 0 {
+			return nil
+		}
+		return slices.Clone(f.deterministicWarnings)
+	}
+	return slices.Clone(f.preSendWarnings)
+}
+
+// EffectiveCardSignals returns EffectiveAnnotations and EffectivePreSendWarnings together for the
+// text that actually reached the card.
+func (f FrozenPublishResult) EffectiveCardSignals(applied bool) (missingDecisionAsk, dialectResidual bool, preSendWarnings []string) {
+	missingDecisionAsk, dialectResidual = f.EffectiveAnnotations(applied)
+	return missingDecisionAsk, dialectResidual, f.EffectivePreSendWarnings(applied)
 }
 
 func (f FrozenPublishResult) RendererVersion() string      { return f.rendererVersion }
@@ -363,7 +393,7 @@ func (c *Component) classifyMessageSendAudience(
 			return outboundreceipt.AudienceSelf
 		}
 	}
-	if strings.EqualFold(strings.TrimSpace(target), "self") || isSelfChatLabel(chatTitle) {
+	if outboundvoice.IsSelfChatIdentifier(target) || outboundvoice.IsSelfChatLabel(chatTitle) {
 		return outboundreceipt.AudienceSelf
 	}
 	isGroup := false
@@ -389,6 +419,11 @@ func (c *Component) classifyMessageSendAudience(
 					if chat.Kind == "bot" {
 						return outboundreceipt.AudienceBot
 					}
+					if outboundvoice.IsSelfChatLabel(chat.Name) ||
+						outboundvoice.IsSelfChatIdentifier(chat.SourceID) ||
+						outboundvoice.IsSelfChatIdentifier(chat.ID) {
+						return outboundreceipt.AudienceSelf
+					}
 					if chat.Kind == "dm" && len(chat.People) > 0 {
 						allSelf := true
 						for _, pid := range chat.People {
@@ -410,11 +445,11 @@ func (c *Component) classifyMessageSendAudience(
 }
 
 func isSelfChatOption(opt assistantwire.InboxOutboundOption) bool {
-	if strings.EqualFold(strings.TrimSpace(opt.ResolvedTarget), "self") ||
-		strings.EqualFold(strings.TrimSpace(opt.DispatchTarget), "self") {
+	if outboundvoice.IsSelfChatIdentifier(opt.ResolvedTarget) ||
+		outboundvoice.IsSelfChatIdentifier(opt.DispatchTarget) {
 		return true
 	}
-	if isSelfChatLabel(opt.ResolvedName) || isSelfChatLabel(opt.Detail) {
+	if outboundvoice.IsSelfChatLabel(opt.ResolvedName) || outboundvoice.IsSelfChatLabel(opt.Detail) {
 		return true
 	}
 	if opt.ChatScope == connectorwire.OutboundChatScopeOwnerDM {
@@ -433,19 +468,6 @@ func (c *Component) isSelfChatTarget(
 ) bool {
 	aud := c.classifyMessageSendAudience(channel, target, chatTitle, ownerName, prepOptions, defaultSender)
 	return aud == outboundreceipt.AudienceSelf || aud == outboundreceipt.AudienceBot
-}
-
-func isSelfChatLabel(raw string) bool {
-	low := strings.ToLower(strings.TrimSpace(raw))
-	if low == "" {
-		return false
-	}
-	switch low {
-	case "self", "myself", "self chat", "self-chat", "note to self", "saved messages", "file helper",
-		"文件传输助手", "发给自己", "自己", "我（自己）", "我(自己)": // i18n-ignore: matches real Lark/WeChat self-chat display titles
-		return true
-	}
-	return false
 }
 
 func extractMeLabelName(label string) string {
@@ -509,11 +531,13 @@ type Component struct {
 	now                func() time.Time
 	asyncCap           int
 	asyncSem           chan struct{}
+	asyncWG            sync.WaitGroup
 	inFlightMu         sync.Mutex
 	inFlightPublish    map[string]*inFlightPublishEntry
 	hook               *HookShadow
 	legacyHookFallback bool
 	completer          outboundcompose.Completer
+	ownerStyleSamples  OwnerStyleSamplesFunc
 	actionLedger       *outboundreceipt.ActionLedger
 	bridge             modeBridgeState
 	// bridgeContributors is the optional installed-extension lister used by the
@@ -702,12 +726,25 @@ func (c *Component) ComposeInboxReply(ctx context.Context, snap InboxShadowSnaps
 		WithFunnelOrigin(visiblewrite.OriginInboxAgent.String()),
 		WithFunnelMode(FunnelModeEnforce),
 	))
+	return c.ComposeSync(ctx, buildInboxComposeRequest(snap, target, internalWS, outboundcompose.ModeEnforce))
+}
+
+func buildInboxComposeRequest(
+	snap InboxShadowSnapshot,
+	target string,
+	internalWS bool,
+	mode outboundcompose.Mode,
+	extraOpts ...AsyncPublishOption,
+) AsyncPublishRequest {
 	ch, scope := resolveShadowChannelAndScope(snap.source, internalWS)
 	policy, ok := visiblewrite.LookupBuiltin("inbox_suggest")
 	if !ok {
 		policy = visiblewrite.NewToolPolicy("inbox_suggest", visiblewrite.AudienceHumanExternal)
 	}
 	actionID := "inbox:" + strings.TrimSpace(snap.itemID)
+	if strings.TrimSpace(snap.itemID) == "" {
+		actionID = snap.eventID
+	}
 	envOpts := []visiblewrite.EnvelopeOption{
 		visiblewrite.WithActionID(actionID),
 		visiblewrite.WithRevision(uint64(max(1, snap.version))),
@@ -734,12 +771,13 @@ func (c *Component) ComposeInboxReply(ctx context.Context, snap InboxShadowSnaps
 		WithIncomingContext(snap.incomingCtx),
 		WithConversationShape(0, snap.larkIsGroup),
 	)
-	return c.ComposeSync(ctx, NewAsyncPublishRequest(
-		actionID, env, ctxReq,
-		WithAsyncMode(outboundcompose.ModeEnforce),
+	reqOpts := []AsyncPublishOption{
+		WithAsyncMode(mode),
 		WithAsyncDeadline(outboundcompose.DefaultInboxDeadline),
 		WithAsyncEventID(snap.eventID),
-	))
+	}
+	reqOpts = append(reqOpts, extraOpts...)
+	return NewAsyncPublishRequest(actionID, env, ctxReq, reqOpts...)
 }
 
 // BuildMessageSendAsyncRequest builds a fail-closed PrivacyExternalShared AsyncPublishRequest for
@@ -845,10 +883,14 @@ func (c *Component) ComposeSync(ctx context.Context, req AsyncPublishRequest) Fr
 	runCtx, cancel := context.WithTimeout(ctx, deadline)
 	defer cancel()
 	pack := c.AssembleContextPack(runCtx, req.contextReq)
-	if req.mode == outboundcompose.ModeEnforce {
+	switch req.mode {
+	case outboundcompose.ModeEnforce:
 		return c.dispatchEnforce(runCtx, pendingID, env, pack, req)
+	case outboundcompose.ModeShadow:
+		return c.dispatchShadow(runCtx, pendingID, env, pack, req)
+	default:
+		return freezeDirectBaseline(pendingID, env)
 	}
-	return freezeDirectBaseline(pendingID, env)
 }
 
 func resolveShadowChannelAndScope(channel string, internalWorkspace bool) (visiblewrite.Channel, visiblewrite.PrivacyScope) {
@@ -997,7 +1039,11 @@ func (c *Component) runAsyncDetachedInternal(
 		}
 	}
 	publishBaseline := func() {
-		publishFn(baseCtx, freezeDirectBaseline(pendingID, env))
+		res := freezeDirectBaseline(pendingID, env)
+		if req.mode == outboundcompose.ModeEnforce {
+			res.deterministicWarnings = enforceBaselineDeterministicWarnings(env, req, res.baselineText)
+		}
+		publishFn(baseCtx, res)
 	}
 	safeAbort := func() {
 		if req.onAbort == nil {
@@ -1024,7 +1070,9 @@ func (c *Component) runAsyncDetachedInternal(
 	if !req.mode.Valid() || req.mode == outboundcompose.ModeOff {
 		launched = true
 		finishReady(nil)
+		c.asyncWG.Add(1)
 		go func() {
+			defer c.asyncWG.Done()
 			defer releaseInFlight()
 			safePublishBaseline()
 		}()
@@ -1046,7 +1094,9 @@ func (c *Component) runAsyncDetachedInternal(
 		))
 		launched = true
 		finishReady(nil)
+		c.asyncWG.Add(1)
 		go func() {
+			defer c.asyncWG.Done()
 			defer releaseInFlight()
 			safePublishBaseline()
 		}()
@@ -1055,9 +1105,11 @@ func (c *Component) runAsyncDetachedInternal(
 
 	launched = true
 	finishReady(nil)
+	c.asyncWG.Add(1)
 	go func() {
-		// Register releaseInFlight as the outermost defer so even a panic inside logPanic or
-		// safePublishBaseline cannot leak the inFlightPublish reservation.
+		// Register asyncWG.Done and releaseInFlight as the outermost defers so even a panic
+		// inside logPanic or safePublishBaseline cannot leak the reservation or stall tests.
+		defer c.asyncWG.Done()
 		defer releaseInFlight()
 		published := false
 		defer func() {
@@ -1076,16 +1128,24 @@ func (c *Component) runAsyncDetachedInternal(
 		defer cancel()
 		pack := c.AssembleContextPack(runCtx, req.contextReq)
 		var frozen FrozenPublishResult
-		if req.mode == outboundcompose.ModeEnforce {
+		switch req.mode {
+		case outboundcompose.ModeEnforce:
 			frozen = c.dispatchEnforce(runCtx, pendingID, env, pack, req)
-		} else {
-			// Non-enforce mode publishes the deterministic baseline directly.
+		case outboundcompose.ModeShadow:
+			frozen = c.dispatchShadow(runCtx, pendingID, env, pack, req)
+		default:
 			frozen = freezeDirectBaseline(pendingID, env)
 		}
 		published = true
 		publishFn(baseCtx, frozen)
 	}()
 	return pendingID, false, nil
+}
+
+func (c *Component) waitAsync() {
+	if c != nil {
+		c.asyncWG.Wait()
+	}
 }
 
 func (c *Component) logPanic(scope string, r any) {
@@ -1179,6 +1239,7 @@ func freezeHookResult(
 		pendingActionID:      pendingID,
 		finalText:            finalText,
 		baselineText:         baseline,
+		adopted:              composed && strings.TrimSpace(composedText) != "",
 		composed:             composed && finalText != baseline,
 		usedBaseline:         !composed || finalText == baseline,
 		missingDecisionAsk:   missingDecision,

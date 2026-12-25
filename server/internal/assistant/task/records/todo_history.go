@@ -16,14 +16,29 @@ type TodoReader interface {
 
 var _ TodoReader = (*db.DB)(nil)
 
+type headerOnlyCtxKey struct{}
+
+// WithHeaderOnly marks a read context so cold closed rows use only their in-memory
+// headers and skip TodoDetailsByID database lookups.
+func WithHeaderOnly(ctx context.Context) context.Context {
+	return context.WithValue(ctx, headerOnlyCtxKey{}, true)
+}
+
+// HeaderOnly reports whether ctx skips cold closed TodoDetailsByID hydration.
+func HeaderOnly(ctx context.Context) bool {
+	on, _ := ctx.Value(headerOnlyCtxKey{}).(bool)
+	return on
+}
+
 // TodoHistory keeps only the identifiers of closed rows whose details are
 // absent from the book. The book lock protects membership, never database I/O.
 type TodoHistory[T any] struct {
-	reader  TodoReader
-	decode  func(db.TodoSupervisionRow) *T
-	cutoff  time.Time
-	cold    map[string]bool
-	written map[string]bool // notes published independently of the ledger
+	reader   TodoReader
+	decode   func(db.TodoSupervisionRow) *T
+	cutoff   time.Time
+	cold     map[string]bool
+	written  map[string]bool // notes published independently of the ledger
+	handoffs map[string]*T   // minimal retained handoff records for cold parents, keyed by parent id
 	historyCache[todoDetail[T]]
 	states historyCache[todoState] // every to-do's, open ones too (States)
 }
@@ -57,7 +72,35 @@ func (h *TodoHistory[T]) Promote(id string) {
 	if h != nil {
 		delete(h.cold, id)
 		delete(h.written, id)
+		delete(h.handoffs, id)
 		h.drop(id)
+	}
+}
+
+// SetHandoff stores a minimal handoff record for a cold parent under the book lock.
+func (h *TodoHistory[T]) SetHandoff(id string, v *T) {
+	if h == nil {
+		return
+	}
+	if v == nil {
+		delete(h.handoffs, id)
+		return
+	}
+	if h.handoffs == nil {
+		h.handoffs = map[string]*T{}
+	}
+	h.handoffs[id] = v
+}
+
+// VisitHandoffs iterates retained cold-parent handoff records under the caller's book lock.
+func (h *TodoHistory[T]) VisitHandoffs(fn func(parentID string, v *T)) {
+	if h == nil {
+		return
+	}
+	for id, v := range h.handoffs {
+		if v != nil {
+			fn(id, v)
+		}
 	}
 }
 
@@ -105,7 +148,7 @@ func (h *TodoHistory[T]) load(ctx context.Context, reader TodoReader, ids []stri
 // BatchLocked preselects only cold candidates. On return the caller holds
 // the same read lock, and must apply the result to current rows only.
 func (h *TodoHistory[T]) BatchLocked(ctx context.Context, mu *sync.RWMutex, selected map[string]bool, keep func(string) bool, tx ...TodoReader) (map[string]*todoDetail[T], error) {
-	if h == nil || len(h.cold) == 0 {
+	if h == nil || len(h.cold) == 0 || HeaderOnly(ctx) {
 		return nil, nil
 	}
 	scan := h.cold

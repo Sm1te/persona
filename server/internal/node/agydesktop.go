@@ -21,9 +21,6 @@ func agyDesktopConversation(sessionID string) (string, bool) {
 func isAgyDesktopSessionID(sessionID string) bool {
 	return runtimeextras.IsAgyDesktopSessionID(sessionID, uuidRe.MatchString)
 }
-func agyDesktopStandInTitle(s proto.Session) bool {
-	return runtimeextras.AgyDesktopStandInTitle(s, agyStandIn)
-}
 
 // enrichAgyDesktopSession backfills missing cwd, space metadata, stand-in titles, and context windows for
 // Antigravity Desktop runtime rows. Manual titles and non-stand-in titles are always preserved.
@@ -33,7 +30,7 @@ func (n *Node) enrichAgyDesktopSession(s *proto.Session, runtimeRows []proto.Ses
 	}
 	conversation, hasConv := agyDesktopConversation(s.SessionID)
 	needCwd := s.Cwd == ""
-	needTitle := !s.TitleManual && agyDesktopStandInTitle(*s)
+	needTitle := !s.TitleManual && runtimeextras.AgyDesktopStandInTitle(*s, agyStandIn)
 	needMeta := needCwd || needTitle || agysubagent.DesktopNeedsParent(*s) ||
 		s.UpdatedAt.IsZero() || (s.ContextTokens > 0 && s.ContextBreakdown() == nil)
 

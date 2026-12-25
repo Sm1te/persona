@@ -108,10 +108,23 @@ var inlineMediaBudgetCanonicalLineRe = sync.OnceValue(func() *regexp.Regexp {
 // InlineMediaBudgetErrorText reports whether a failed turn's error text describes an inline media budget failure (#32515).
 func InlineMediaBudgetErrorText(text string) bool {
 	t := strings.TrimSpace(text)
-	if t == "" {
-		return false
+	// Every alternative holds "media" (whose letters fold only within ASCII), so most texts never reach the matcher.
+	return hasFoldASCII(t, "media") && inlineMediaBudgetRe().MatchString(t)
+}
+
+// hasFoldASCII reports whether text holds the lowercase ASCII word, in either case, without lowering a copy of text.
+func hasFoldASCII(text, lower string) bool {
+	for i := 0; i+len(lower) <= len(text); i++ {
+		if text[i]|0x20 == lower[0] && strings.EqualFold(text[i:i+len(lower)], lower) {
+			return true
+		}
 	}
-	return inlineMediaBudgetRe().MatchString(t)
+	return false
+}
+
+// startsFoldASCII reports whether text starts with one of the lowercase ASCII letters, in either case.
+func startsFoldASCII(text, letters string) bool {
+	return text != "" && strings.IndexByte(letters, text[0]|0x20) >= 0
 }
 
 // InlineMediaBudgetCanonicalLine reports whether text is a bare (or API Error:-prefixed) inline media budget error line rather than prose.
@@ -122,7 +135,8 @@ func InlineMediaBudgetCanonicalLine(text string) bool {
 	} else if rest, ok := strings.CutPrefix(t, "API 错误："); ok { // i18n-ignore: hub notice prefix
 		t = strings.TrimSpace(rest)
 	}
-	return inlineMediaBudgetCanonicalLineRe().MatchString(t)
+	// A match starts with "pre-invocation hook:", "resolving message[", "mediaresolve:" or "request inline media".
+	return startsFoldASCII(t, "prm") && inlineMediaBudgetCanonicalLineRe().MatchString(t)
 }
 
 // UserTurnErrorText reports whether text describes a user-actionable non-transient turn error
@@ -263,7 +277,8 @@ var contextTooLongCanonicalLineRe = sync.OnceValue(func() *regexp.Regexp {
 // APIErrorMarkers prefix entry this is anchored and case-insensitive, so an ordinary explanation sentence that
 // starts with the same words is not an error line.
 func ContextTooLongCanonicalLine(text string) bool {
-	return contextTooLongCanonicalLineRe().MatchString(strings.TrimSpace(text))
+	t := strings.TrimSpace(text)
+	return startsFoldASCII(t, "p") && contextTooLongCanonicalLineRe().MatchString(t)
 }
 
 // ContextTooLongErrorText reports whether a failed turn's error text says the conversation's INPUT exceeds the

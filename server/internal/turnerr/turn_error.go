@@ -146,6 +146,13 @@ func LatestTurnError(sess proto.Session) (text, kind string) {
 // TurnErrorCode is what a turn's model API error says is wrong, for a card that says what to fix (Session.TurnErrorCode,
 // docs/assistant/onboarding.md 5.2); "" when it does not say.
 func TurnErrorCode(text string) string {
+	if text == "" {
+		return ""
+	}
+	return turnErrorCodes.of(text, turnErrorCode)
+}
+
+func turnErrorCode(text string) string {
 	if code := proto.UnrecoverableTurnErrorCode(text); code != "" {
 		return code
 	}
@@ -229,6 +236,10 @@ func SessionTurnErrorCode(c proto.Session) string {
 	}
 	// Only the runtime can distinguish repeated timeouts from a single slow request.
 	if c.TurnErrorCode == proto.TurnErrorContextStalled && c.TurnErrorKind == proto.TurnErrorUser {
+		return c.TurnErrorCode
+	}
+	// Preserve the runtime's own foreground_unconfirmed (#39600): an unknown outcome is not a model failure.
+	if c.TurnErrorCode == proto.TurnErrorForegroundUnconfirmed && c.TurnErrorKind == proto.TurnErrorUser {
 		return c.TurnErrorCode
 	}
 	// Preserve the runtime's own runtime_step_desync (#18239): its words match no other code.
@@ -327,6 +338,9 @@ func TurnErrorTransient(c proto.Session) bool {
 // (sign-in, key, the model picked, a request the service refuses as it is, a context too long, an interrupt). What the
 // user must fix wins when the text says both.
 func TransientError(text string) bool {
+	if text == "" { // no error to read: nearly every session of a list round, which asks this of each
+		return false
+	}
 	if proto.UnrecoverableTurnErrorCode(text) != "" {
 		return false
 	}
@@ -339,6 +353,9 @@ func TransientRateLimited(c proto.Session) bool {
 	switch c.TurnErrorKind {
 	case proto.TurnErrorUser, proto.TurnErrorUsageLimit, proto.TurnErrorNoOutput, proto.TurnErrorStopped, proto.TurnErrorUnrecoverable:
 		return false
+	}
+	if c.TurnError == "" && c.TurnErrorCode != proto.TurnErrorRateLimited {
+		return false // neither the code nor any text says it: the same answer without reading an empty text
 	}
 	if c.TurnErrorResetsAt != nil || c.TurnErrorResumes || modelretry.AccountExhausted(c.TurnError) ||
 		modelretry.Permanent(c.TurnError) || RuntimeStepDesync(c) {

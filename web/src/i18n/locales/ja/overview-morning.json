@@ -57,6 +57,7 @@
   "hub_update": "Persona サーバーの新しいバージョンがあります",
   "by_computer": "コンピューター別",
   "by_model": "モデル別",
+  "kb_counting": "エントリ数を集計中…",
   "kb_total_other": "全 {count} 件",
   "kb_indexed": "{time}にインデックス更新",
   "hub_started": "Persona サーバーは{ago}に起動",
@@ -96,5 +97,9 @@
   "recap_today": "今日",
   "recap_yesterday": "昨日",
   "recap_routine_off": "このルーティンは現在オフです。履歴として残しています。",
+  "recap_routine_recovered": "このルーティンはその後正常に実行されました。履歴として残しています。",
+  "recap_dismiss": "非表示",
+  "recap_dismiss_aria": "{title} を非表示にする",
+  "recap_dismissed": "非表示にしました。履歴として残しています。",
   "act_now": "今すぐ対応が必要"
 }

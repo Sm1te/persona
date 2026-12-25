@@ -3,7 +3,6 @@ package assistant
 import (
 	"cmp"
 	"context"
-	"github.com/nwverse/persona/server/internal/assistant/missingreply"
 	"math"
 	"slices"
 	"time"
@@ -11,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/codexq"
 	"github.com/nwverse/persona/server/internal/assistant/convattention"
 	"github.com/nwverse/persona/server/internal/assistant/convwork/convworkapply"
 	"github.com/nwverse/persona/server/internal/assistant/donealert"
@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/logicalrow"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistant/spaceorder/spaceorderadapt"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/assistant/suggestnext"
@@ -208,7 +209,7 @@ func (s *Service) setSessions(machine string, list []proto.Session) {
 		s.conversationAttention().Refresh(sess, mainSession, mainMachine)
 	}
 	if len(list) > 0 && (len(before) == 0 || reconnected) {
-		go missingreply.NewWired(s, s, missingreply.WithAfterSettle(s.afterSettle), missingreply.WithAppendFeedOnce(s.appendFeedOnce), missingreply.WithHeldBy(s.heldBy), missingreply.WithHistorySource(s.historySource), missingreply.WithQueuedFor(s.queuedFor), missingreply.WithSendParams(s.sendParams), missingreply.WithClaimReply(s.humanSent.claimReply)).Recheck(context.Background(), machine, list, s.relays.timings().maxTurn)
+		go missingReplyOf(s).Recheck(context.Background(), machine, list, s.relays.timings().maxTurn)
 	}
 	if len(list) > 0 && reconnected {
 		s.invalidateMachineProofs(machine)
@@ -396,7 +397,7 @@ func (s *Service) fleetKeepPrevious(machine string, list []proto.Session) {
 	s.fleetKeep(machine, list, time.Time{}, nil, nil, false)
 }
 
-// fleetKeep is fleetKeepPrevious for a list that came on the node connection conn. The rows of unsure are kept as unknown without preserving prior working state: a stop not taken as the end of a turn, so neither working again nor a repeated stopped poll fires a spurious turn start or end.
+// fleetKeep lets queued answers recheck the observed stop before masking unsure reconnect rows. Only the node can deliver. Keep those rows unknown without prior working state so a repeated poll cannot fire a spurious turn start or end.
 func (s *Service) fleetKeep(machine string, list []proto.Session, conn time.Time, unsure []proto.Session, before map[string]turnPrev, reconnected bool) {
 	next := make(map[string]turnPrev, len(list))
 	for i := range list { // by index: a range value copies every (large) session it passes
@@ -419,13 +420,19 @@ func (s *Service) fleetKeep(machine string, list []proto.Session, conn time.Time
 		}
 		next[sess.SessionID] = p
 	}
+	s.fleet.mu.Lock()
+	defer s.fleet.mu.Unlock()
+	for _, p := range s.fleet.interactions {
+		if p.codex && p.answerDelivery.IsQueued() {
+			id := p.ix.SessionID
+			codexq.RecheckOnIdle(p.answerRecheck, &p.ix, machine, before[id].Status, next[id].Status)
+		}
+	}
 	for i := range unsure {
 		p := next[unsure[i].SessionID]
 		p.Status, p.WorkingBeforeUnknown, p.ReconnectedBeforeUnknown = proto.StatusUnknown, false, false
 		next[unsure[i].SessionID] = p
 	}
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
 	if s.fleet.prev == nil {
 		s.fleet.prev = map[string]map[string]turnPrev{}
 	}
@@ -497,11 +504,11 @@ func (s *Service) publishListAtArchiveMarkLocked(machine string, fixed ...uint64
 	}
 	generation := logicalhistory.PublicationGeneration(s.devs, machine)
 	segments := make(logicalhistory.SegmentGenerations)
-	list, known, complete, sourceComplete := logicalhistory.ReadSnapshot(s.devs, machine, nil, true, segments)
+	list, known, complete, sourceListed, sourceComplete := logicalhistory.ReadSnapshotState(s.devs, machine, nil, true, segments)
 	if !known || logicalhistory.PublicationGeneration(s.devs, machine) != generation {
 		return nil, false, false
 	}
-	delivery, ready := f.sent.Delivery(machine, generation, sourceComplete, segments)
+	delivery, ready := f.sent.DeliveryState(machine, generation, sourceListed, sourceComplete, segments, hello.IncompleteSessions)
 	if !ready {
 		return nil, false, false
 	}
@@ -541,7 +548,7 @@ func (s *Service) publishListAtArchiveMarkLocked(machine string, fixed ...uint64
 	if !segments.Current(s.devs) || !delivery.Begin(logicalhistory.PublicationGeneration(s.devs, machine)) {
 		return nil, false, false
 	}
-	archivedOK := !apart || f.sent.TellArchived(machine, archived, hide, s.attachArchivedViews, s.hub.Tell)
+	archivedOK := !apart || delivery.TellArchived(archived, hide, s.attachArchivedViews, s.hub.Tell)
 	settleDue := s.attachViews(machine, list) // Session.view (fleet_views.go)
 	s.noteFinishedDue(machine, fleetinventory.EarliestDue(fleetstate.FinishedDue(list, justFinishedFor(s.triageCfg(context.Background()))), settleDue))
 	f.shownMu.Lock()
@@ -554,7 +561,7 @@ func (s *Service) publishListAtArchiveMarkLocked(machine string, fixed ...uint64
 	if hello.TodosTold { // an older hub does not ask
 		msg.TodosTold = f.told.Named(toldHost{s}, machine, fleetinventory.RowTodos(list), fleetinventory.RowTodos(archived.Rows))
 	}
-	event, payload := f.sent.Prepare(msg, hello.SessionsPatch)
+	event, payload := delivery.Prepare(msg, hello.SessionsPatch)
 	if event == "" {
 		if tagsKnownBefore {
 			f.rep.clearUnknownTag(machine)
@@ -829,6 +836,7 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 		list[i].TurnErrorCode = sessionTurnErrorCode(list[i])
 		putUpstreamTurn(&list[i], upstream)
 		fleetstate.ClassifyTurnError(&list[i], userTurnError, models.TransientError)
+		list[i].SetUpdatesPaused(list[i].Assistant && safetyrefusal.Refused(list[i]), v.UpdatesPausedCount)
 		if staleBlockedTerminal {
 			list[i].Status = proto.StatusIdle // mask for workOf/decorateAwaits only; restored below
 		}
@@ -1000,7 +1008,7 @@ func (s *Service) listedSessions(ctx context.Context, machine string) ([]proto.S
 func (s *Service) decorateTodos(mid string, list []proto.Session) {
 	r := &s.fleet.rep
 	r.mu.RLock()
-	fleetinventory.DecorateTodoLinks(mid, list, r.links, r.completed, r.quiet)
+	fleetinventory.DecorateTodoLinks(mid, list, r.links, r.completed, r.quiet, s.agentPrefs().HideDispatchedAgents())
 	r.mu.RUnlock()
 }
 

@@ -328,6 +328,11 @@ func (n summaryNotifier) OnMinutesWritten(ctx context.Context, ev summarywriter.
 	})
 }
 
+// minutesFailedKey names one failure: the host tells each key once.
+func minutesFailedKey(ev summarywriter.MinutesFailedEvent) string {
+	return fmt.Sprintf("minutes_failed_%s_%d_%d_%s", ev.ID, ev.Revision, ev.Asks, ev.Reason)
+}
+
 func (n summaryNotifier) OnMinutesFailed(ctx context.Context, ev summarywriter.MinutesFailedEvent) {
 	if n.app == nil {
 		return
@@ -335,7 +340,7 @@ func (n summaryNotifier) OnMinutesFailed(ctx context.Context, ev summarywriter.M
 	id := string(ev.ID)
 	title := "Minutes could not be written"
 	body := fmt.Sprintf("Minutes for recording %s failed: %s", id, ev.Reason)
-	occurrence := fmt.Sprintf("minutes_failed_%s_%d_%s", id, ev.Revision, ev.Reason)
+	occurrence := minutesFailedKey(ev)
 	_, _ = n.app.deliver(ctx, sessionport.DeliverRequest{
 		Kind:          sessionport.DeliverMinutesFailed,
 		OccurrenceKey: occurrence,
@@ -499,13 +504,17 @@ type hostModel struct {
 	sessions *sessionport.Client
 }
 
+// longModelCallSeconds is how long the minutes and the recap of a recording may take the model: the most the host gives
+// one call (model.complete's timeout_seconds). An hour of talk is minutes of writing.
+const longModelCallSeconds = 600
+
 func (m *hostModel) CompleteJSON(ctx context.Context, purpose, system, user string, maxTokens int) ([]byte, error) {
-	slot := ""
+	slot, seconds := "", 0
 	switch purpose {
 	case purposeMeetingMinutes:
-		slot = sessionport.ModelSlotMinutes
+		slot, seconds = sessionport.ModelSlotMinutes, longModelCallSeconds
 	case purposeKBCompress:
-		slot = sessionport.ModelSlotCompress
+		slot, seconds = sessionport.ModelSlotCompress, longModelCallSeconds
 	case purposeMeetingTitle:
 		slot = sessionport.ModelSlotTitle
 	case purposeMeetingAnswer:
@@ -519,7 +528,7 @@ func (m *hostModel) CompleteJSON(ctx context.Context, purpose, system, user stri
 	res, err := m.sessions.AssignedModel(ctx, slot, sessionport.ModelCompleteInput{
 		System:    system,
 		Messages:  []sessionport.ModelMessage{{Role: wire.ModelRoleUser, Content: user}},
-		MaxTokens: maxTokens,
+		MaxTokens: maxTokens, TimeoutSeconds: seconds,
 	})
 	if err != nil {
 		return nil, classifyModelError(err)
@@ -530,32 +539,34 @@ func (m *hostModel) CompleteJSON(ctx context.Context, purpose, system, user stri
 	return []byte(res.Text), nil
 }
 
+// classifyModelError says by the host's error code whether the model itself failed on this input (it refused, ran out
+// of time or answered no JSON) or there is none to call now. Everything else (the provider's error, no connection, the
+// host's settings or database out of reach) says nothing about the recording. The words of a message are never read: a
+// database's "connection refused" counted as the model refusing, and three of those failed the minutes for good.
 func classifyModelError(err error) error {
 	if err == nil {
 		return nil
 	}
-	msg := strings.ToLower(err.Error())
+	class := summarywriter.ErrModelFailed
 	var se *sessionport.Error
-	if errors.As(err, &se) {
+	switch {
+	case errors.As(err, &se):
 		switch se.Code() {
 		case "model_unavailable", "unsupported":
-			return fmt.Errorf("%w: %v", summarywriter.ErrModelUnavailable, err)
+			class = summarywriter.ErrModelUnavailable
 		case "model_paused":
-			return fmt.Errorf("%w: %v", summarywriter.ErrModelPaused, err)
+			class = summarywriter.ErrModelPaused
 		case "model_refused":
-			return fmt.Errorf("%w: %v", summarywriter.ErrModelRefused, err)
+			class = summarywriter.ErrModelRefused
+		case "timeout":
+			class = summarywriter.ErrModelTimeout
+		case "invalid_output":
+			class = summarywriter.ErrModelNoObject
 		}
-	}
-	switch {
-	case errors.Is(err, context.DeadlineExceeded) || strings.Contains(msg, "timeout"):
-		return fmt.Errorf("%w: %v", summarywriter.ErrModelTimeout, err)
-	case strings.Contains(msg, "paused"):
-		return fmt.Errorf("%w: %v", summarywriter.ErrModelPaused, err)
-	case strings.Contains(msg, "refused"):
-		return fmt.Errorf("%w: %v", summarywriter.ErrModelRefused, err)
-	case strings.Contains(msg, "unavailable") || strings.Contains(msg, "503"):
-		return fmt.Errorf("%w: %v", summarywriter.ErrModelUnavailable, err)
-	default:
+	case errors.Is(err, context.Canceled):
 		return err
+	case errors.Is(err, context.DeadlineExceeded):
+		class = summarywriter.ErrModelTimeout
 	}
+	return fmt.Errorf("%w: %w", class, err)
 }

@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/secretkey"
 	"github.com/nwverse/persona/server/internal/update"
 )
@@ -107,7 +109,28 @@ func DevelopmentTried(dir string, t devicewire.DevelopmentTarget) (bool, error) 
 	return s.Tried == t.Version, err
 }
 
-const workerEnv = "PERSONA_DEVELOPMENT_MANAGER_WORKER"
+const (
+	workerEnv             = "PERSONA_DEVELOPMENT_MANAGER_WORKER"
+	reusedToolRollbackEnv = "PERSONA_MANAGER_UPDATE_REUSED_TOOL_ROLLBACK"
+)
+
+func revertManagerReusedTools(dir string, standalone bool) error {
+	var errs []error
+	if err := extension.RevertRuntimeReusedToolsToLegacy(dir); err != nil {
+		errs = append(errs, err)
+	}
+	// Built-in assistant service keeps its worker state under <home>/managers/assistant while
+	// its extensions live at the runtime root <home>/extensions.
+	cleanDir := filepath.Clean(dir)
+	if !standalone && filepath.Base(cleanDir) == "assistant" && filepath.Base(filepath.Dir(cleanDir)) == "managers" {
+		if home := filepath.Dir(filepath.Dir(cleanDir)); home != filepath.Dir(cleanDir) {
+			if err := extension.RevertRuntimeReusedToolsToLegacy(home); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
 
 // ErrReloadLauncher is returned after a worker drains and asks its
 // supervisor to follow a replacement of the installed launcher.
@@ -207,6 +230,13 @@ func RunDevelopment(ctx context.Context, dir string, build update.Build, log io.
 		if installedCandidate {
 			return run(ctx) // the launchd guardian, rather than the package supervisor, owns this switch
 		}
+	}
+	if keep, err := managerconf.KeepOwnBuild(dir); err != nil {
+		return err
+	} else if keep && (s.RequiresCurrent || recovering) {
+		fmt.Fprintln(log, "manager update: keep_own_build waits: the database was migrated for, or is being recovered with, the followed build")
+	} else if keep {
+		return run(ctx) // state.json keeps the staged worker for when the switch is off again
 	}
 	var next *DevelopmentImage
 	if s.Current == nil && !s.RequiresCurrent && !recovering {
@@ -325,6 +355,9 @@ func RunDevelopment(ctx context.Context, dir string, build update.Build, log io.
 			return err
 		}
 		if trial && !promoted {
+			if rerr := revertManagerReusedTools(dir, standalone); rerr != nil {
+				fmt.Fprintf(log, "manager update: revert reused tools after failed trial %s: %v\n", image.Target.Version, rerr)
+			}
 			fmt.Fprintf(log, "manager update: %s could not become ready, returning to the previous program: %v\n", image.Target.Version, err)
 			next = nil
 			continue
@@ -332,6 +365,9 @@ func RunDevelopment(ctx context.Context, dir string, build update.Build, log io.
 		if err != nil && s.Current != nil && s.Current.Target == image.Target {
 			if s.RequiresCurrent && s.Previous == nil {
 				return errors.Join(err, managerInstallState(dir).ManagerRecoveryError())
+			}
+			if rerr := revertManagerReusedTools(dir, standalone); rerr != nil {
+				return errors.Join(err, rerr)
 			}
 			// An already promoted image can later disappear, be damaged, or fail to restart.
 			if workerFailed {
@@ -371,7 +407,7 @@ func runDevelopmentImage(ctx context.Context, dir string, image *DevelopmentImag
 	}
 	defer writer.Close()
 	cmd.Stdin = reader
-	cmd.Env = append(env, workerEnv+"="+work)
+	cmd.Env = append(env, workerEnv+"="+work, reusedToolRollbackEnv+"=1")
 	cmd.Stdout, cmd.Stderr = log, log
 	cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
 	cmd.WaitDelay = 10 * time.Second

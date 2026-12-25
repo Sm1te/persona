@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -132,6 +133,29 @@ func (s *kbCacheTestSource) remove(id string) {
 	s.entries = out
 }
 
+func (s *kbCacheTestSource) rename(id, name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.entries {
+		if s.entries[i].ID == id {
+			s.entries[i].Name = name
+		}
+	}
+	if m, ok := s.meta[id]; ok {
+		m.Name = name
+		s.meta[id] = m
+	}
+}
+
+func (s *kbCacheTestSource) add(id, name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	updated := time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC)
+	s.entries = append(s.entries, wire.KBEntry{Kind: "projects", ID: id, Name: name, Updated: updated})
+	m := kbsrc.Meta{ID: id, Name: name, Aliases: []string{"alias-" + id}}
+	s.meta[id] = m
+}
+
 func newKBCacheTestCurator(t *testing.T, st *store.Store, src kbsrc.Source) *Curator {
 	t.Helper()
 	fixed := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
@@ -140,6 +164,7 @@ func newKBCacheTestCurator(t *testing.T, st *store.Store, src kbsrc.Source) *Cur
 }
 
 func kbTestStats(c *Curator) kbProjectsFetchStats {
+	c.kbEnsure()
 	c.kbMu.Lock()
 	defer c.kbMu.Unlock()
 	return c.kb.stats
@@ -448,5 +473,219 @@ func TestKBProjectsCache_TransactionStagingAndAbort(t *testing.T) {
 				t.Fatal("aborted staged cache survived reload")
 			}
 		}
+	}
+}
+
+func TestKBProjects_RenameAddDeleteRefresh(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := newKBCacheTestSource(4)
+	c := newKBCacheTestCurator(t, st, src)
+	if got := len(c.kbProjects(context.Background())); got != 4 {
+		t.Fatalf("initial projects = %d, want 4", got)
+	}
+
+	src.rename("proj-0002", "Renamed Library Project")
+	before := src.getCount()
+	projects := c.kbProjects(context.Background())
+	if got := src.getCount() - before; got != 1 {
+		t.Fatalf("rename Gets = %d, want 1", got)
+	}
+	found := false
+	for _, p := range projects {
+		if p.ID == "proj-0002" && p.Name == "Renamed Library Project" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("renamed project was not returned with its new name")
+	}
+
+	src.add("proj-new", "Added Kitchen Project")
+	before = src.getCount()
+	projects = c.kbProjects(context.Background())
+	if got := src.getCount() - before; got != 1 {
+		t.Fatalf("addition Gets = %d, want 1", got)
+	}
+	if len(projects) != 5 {
+		t.Fatalf("projects after addition = %d, want 5", len(projects))
+	}
+
+	src.remove("proj-new")
+	before = src.getCount()
+	projects = c.kbProjects(context.Background())
+	if got := src.getCount() - before; got != 0 {
+		t.Fatalf("deletion Gets = %d, want 0", got)
+	}
+	if len(projects) != 4 {
+		t.Fatalf("projects after deletion = %d, want 4", len(projects))
+	}
+	for _, p := range projects {
+		if p.ID == "proj-new" {
+			t.Fatal("deleted project still returned")
+		}
+	}
+}
+
+func TestAdoptResumeKBProjectsConcurrentTargetedRefresh(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := newKBCacheTestSource(32)
+	src.delay = 0
+	c := newKBCacheTestCurator(t, st, src)
+	c.kbProjects(context.Background())
+	resume := c.kbProjectsCacheSnapshot()
+	if resume == nil || len(resume.Entries) != 32 {
+		t.Fatalf("resume snapshot = %+v", resume)
+	}
+	snapshot := mapsCloneKBEntries(resume.Entries)
+	base := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 60; i++ {
+			for j := range resume.Entries {
+				resume.Entries[j].FetchedAt = base.Add(time.Duration(i) * time.Second).Format(time.RFC3339Nano)
+			}
+			c.adoptResumeKBProjects(resume)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 60; i++ {
+			dirty := map[string]struct{}{"proj-0001": {}}
+			projects, handled, err := c.fetchKBProjectsTargeted(context.Background(), src,
+				"2026-12-19T12:00:00Z", snapshot, dirty, 0, false, false, "test")
+			if err != nil || !handled {
+				errs <- fmt.Errorf("targeted refresh: handled=%v err=%w", handled, err)
+				return
+			}
+			if len(projects) != 32 {
+				errs <- fmt.Errorf("targeted projects = %d, want 32", len(projects))
+				return
+			}
+		}
+	}()
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+}
+
+func mapsCloneKBEntries(in []store.KBProjectCacheEntry) map[string]store.KBProjectCacheEntry {
+	out := make(map[string]store.KBProjectCacheEntry, len(in))
+	for _, ce := range in {
+		out[ce.ID] = ce
+	}
+	return out
+}
+
+func TestCloneForIsolatedRunSharesKBProjectCache(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := newKBCacheTestSource(24)
+	c := newKBCacheTestCurator(t, st, src)
+	c.kbProjects(context.Background())
+	before := src.getCount()
+	if before != 24 {
+		t.Fatalf("cold Gets = %d, want 24", before)
+	}
+
+	staging := buildFastStagingStore(st.S, time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC))
+	clone := c.CloneForIsolatedRun(staging, nil)
+	if clone.kbMu != c.kbMu || clone.kb != c.kb {
+		t.Fatal("isolated curator did not share the parent KB cache lock/runtime")
+	}
+	clone.kbProjects(context.Background())
+	if got := src.getCount() - before; got != 0 {
+		t.Fatalf("isolated warm cache issued %d Gets, want 0", got)
+	}
+}
+
+func TestPersistKBProjectsDryRunDoesNotWrite(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := newKBCacheTestSource(2)
+	c := newKBCacheTestCurator(t, st, src)
+	cache := kbCacheValue("2026-12-19T12:00:00Z", map[string]store.KBProjectCacheEntry{
+		"proj-0001": {ID: "proj-0001", Name: "Synthetic Library", FetchedAt: "2026-12-19T12:00:00Z"},
+	})
+	path := filepath.Join(st.Dir, store.LedgerKBProjectsFile)
+	before, beforeErr := os.ReadFile(path)
+
+	c.persistKBProjects(withDryRunContext(context.Background()), cache)
+
+	after, afterErr := os.ReadFile(path)
+	if errors.Is(beforeErr, os.ErrNotExist) {
+		if !errors.Is(afterErr, os.ErrNotExist) {
+			t.Fatalf("dry run created the project cache: %v", afterErr)
+		}
+		return
+	}
+	if beforeErr != nil {
+		t.Fatal(beforeErr)
+	}
+	if afterErr != nil || string(after) != string(before) {
+		t.Fatalf("dry run changed the project cache: before=%v after=%v", beforeErr, afterErr)
+	}
+}
+
+func TestKBProjects_PersistErrorLogsWithoutInterruptingPass(t *testing.T) {
+	st := openSplitKBTestStore(t)
+	defer st.Close()
+	st.Lock()
+	st.S.Exits = &entry.Exits{Projects: []entry.KBProject{{ID: "proj-auth", Name: "Synthetic Authoritative"}}}
+	if err := st.Save(); err != nil {
+		st.Unlock()
+		t.Fatal(err)
+	}
+	st.Unlock()
+
+	path := filepath.Join(st.Dir, store.LedgerKBProjectsFile)
+	corrupt := []byte("corrupt-json-{")
+	if err := os.WriteFile(path, corrupt, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	src := newKBCacheTestSource(2)
+	c := newKBCacheTestCurator(t, st, src)
+	var logMu sync.Mutex
+	var logs []string
+	c.Logf = func(format string, args ...any) {
+		logMu.Lock()
+		logs = append(logs, fmt.Sprintf(format, args...))
+		logMu.Unlock()
+	}
+
+	projects := c.kbProjects(context.Background())
+	if len(projects) != 2 {
+		t.Fatalf("kbProjects returned %d projects on persist error, want 2", len(projects))
+	}
+
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != string(corrupt) {
+		t.Fatalf("corrupt project ledger was overwritten: got %q, want %q", after, corrupt)
+	}
+
+	logMu.Lock()
+	joined := strings.Join(logs, "\n")
+	logMu.Unlock()
+	if !strings.Contains(joined, "exits: project cache not saved:") {
+		t.Fatalf("expected persist failure log, got: %q", joined)
 	}
 }

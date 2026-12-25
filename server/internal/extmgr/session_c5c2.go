@@ -345,7 +345,7 @@ func (b *sessionBridge) handleC5c2AssignedModel(w http.ResponseWriter, r *http.R
 	}
 	purpose, ok := meetingbook.AssignedModelPurpose(req.Slot)
 	if !ok {
-		writeDomainBridgeError(w, http.StatusBadRequest, "invalid_slot", "slot must be minutes, compress, title or answer")
+		writeDomainBridgeError(w, http.StatusBadRequest, "invalid_slot", "slot must be minutes, compress, title, answer, explainer or private_ask")
 		return
 	}
 	if len(req.Input.Models) != 0 || len(req.Input.Candidates) != 0 {

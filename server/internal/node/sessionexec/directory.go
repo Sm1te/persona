@@ -7,6 +7,8 @@ package sessionexec
 
 import (
 	"context"
+	"maps"
+	"slices"
 	"sync"
 	"time"
 )
@@ -19,6 +21,7 @@ type Directory struct {
 	input      Input
 	writes     Queue
 	recovery   Queue
+	held       Queue
 	deliveries Deliveries
 	order      Queue
 	output     Output
@@ -35,11 +38,14 @@ func (d *Directory) Connect(ctx context.Context) *Binding[context.Context] {
 
 // Generation is the current connection replacement generation (zero before
 // any connection binds).
-func (d *Directory) Generation() uint64      { return d.connection.Snapshot().Generation() }
-func (d *Directory) Routes() *Routes         { return &d.routes }
-func (d *Directory) Input() *Input           { return &d.input }
-func (d *Directory) Writes() *Queue          { return &d.writes }
-func (d *Directory) Recovery() *Queue        { return &d.recovery }
+func (d *Directory) Generation() uint64 { return d.connection.Snapshot().Generation() }
+func (d *Directory) Routes() *Routes    { return &d.routes }
+func (d *Directory) Input() *Input      { return &d.input }
+func (d *Directory) Writes() *Queue     { return &d.writes }
+func (d *Directory) Recovery() *Queue   { return &d.recovery }
+
+// Held sends the messages a rewind took back, one at a time.
+func (d *Directory) Held() *Queue            { return &d.held }
 func (d *Directory) Deliveries() *Deliveries { return &d.deliveries }
 func (d *Directory) Output() *Output         { return &d.output }
 
@@ -105,6 +111,16 @@ func (q *Queue) tailOf(id string) chan struct{} {
 func (q *Queue) Take(id string) func() {
 	release, _ := q.Enter(context.Background(), id)
 	return release
+}
+
+// Wait returns once everything queued now, for any key, is done.
+func (q *Queue) Wait() {
+	q.mu.Lock()
+	tails := slices.Collect(maps.Values(q.tail))
+	q.mu.Unlock()
+	for _, done := range tails {
+		<-done
+	}
 }
 
 func (q *Queue) TryTake(id string) (func(), bool) {

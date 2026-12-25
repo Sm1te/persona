@@ -25,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/admissionapi"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
+	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/featurechannel"
 	"github.com/nwverse/persona/server/internal/assistant/featurechannel/featurechanneladapt"
 	"github.com/nwverse/persona/server/internal/assistant/instprep"
@@ -89,7 +90,12 @@ func (s *Service) assistantRel() string {
 // modelSettings are the settings in effect as the models read them (settingsView).
 func (s *Service) modelSettings(ctx context.Context) models.SettingsView {
 	v := s.settings(ctx)
-	return models.NewSettingsView(v.MachineID, v.Main, v.mainRouteMachine(), v.Launcher, v.DefaultPermissionMode, v.LimitFallbacks, v.collaborationRolesOn())
+	return models.NewSettingsView(v.MachineID, v.Main, v.mainRouteMachine(), v.Launcher, v.DefaultPermissionMode, v.LimitFallbacks, v.collaborationRolesOn()).
+		WithPermissionTier(v.PermissionTier, permissionTierOf(v)).
+		WithMainCompactWindow(mainCompactWindowOf(v)).
+		WithCompactTracked(func(machine, sid string) bool {
+			return s.compactRole(ctx, v, machine, sid) != "" || s.supervisionRoleOf(ctx, sid).IsLeader()
+		})
 }
 
 // savedLauncher is the main chat's launcher as saved ("": none); false while the settings cannot be read.
@@ -118,8 +124,9 @@ type Settings struct {
 	MachineID      string                `json:"machine_id"`
 	Launcher       string                `json:"launcher"`
 	// DefaultPermissionMode applies to new non-guest conversations and stopped Claude Code resumes without an explicit mode.
-	// Empty selects the built-in bypassPermissions default; other agents keep legacy resume precedence, and live/explicit modes are unchanged.
 	DefaultPermissionMode string `json:"default_permission_mode,omitempty"`
+	// PermissionTier is Persona's unified four-tier global permission setting: default, acceptEdits, auto, or bypassPermissions.
+	PermissionTier string `json:"permission_tier,omitempty"`
 	// Timezone is the phone's (IANA name): routines and the snapshot read times in it, and the hub its own.
 	Timezone string `json:"timezone,omitempty"`
 	// TimezonePicked: the user picked Timezone by hand (#1855); while true, a device's own sync (a `timezone` written
@@ -215,7 +222,9 @@ type Settings struct {
 	// runtime "No response requested." sentinel (#18675). An explicit false restores the historical sigUnjudged stop.
 	SentinelRecovery *bool `json:"sentinel_recovery,omitempty"`
 	// SentinelRecoveryMaxNudges caps the automatic resume nudges per recovery episode (default 2, clamped to [1,3]).
-	SentinelRecoveryMaxNudges *int `json:"sentinel_recovery_max_nudges,omitempty"`
+	SentinelRecoveryMaxNudges *int  `json:"sentinel_recovery_max_nudges,omitempty"`
+	EmptyTurnNudge            *bool `json:"empty_turn_nudge,omitempty"`
+	EmptyTurnNudgeMaxAttempts *int  `json:"empty_turn_nudge_max_attempts,omitempty"`
 	// AutopullIdleDirections is opt-in (nil/false by default): active when
 	// orchestration_policy is "autonomous", auto_supervision_mode is
 	// "all" or "outcomes", and this flag is true; periodically wakes idle direction
@@ -356,10 +365,11 @@ type Settings struct {
 	// The reminders while a meeting records (#22603, meeting_guard_settings.go): after MeetingQuietMinutes with no speech
 	// (nil: 20, 0: never), at MeetingLimitMinutes of recording (nil: 180, 0: never); MeetingQuietAutoEnd ends a quiet
 	// meeting whose reminder nobody answered (nil: off, the owner's default).
-	MeetingQuietMinutes           *int    `json:"meeting_quiet_minutes,omitempty"`
-	MeetingLimitMinutes           *int    `json:"meeting_limit_minutes,omitempty"`
-	MeetingQuietAutoEnd           *bool   `json:"meeting_quiet_auto_end,omitempty"`
-	MeetingRoomWebRead            *bool   `json:"meeting_room_web_read,omitempty"`
+	MeetingQuietMinutes *int  `json:"meeting_quiet_minutes,omitempty"`
+	MeetingLimitMinutes *int  `json:"meeting_limit_minutes,omitempty"`
+	MeetingQuietAutoEnd *bool `json:"meeting_quiet_auto_end,omitempty"`
+	MeetingRoomWebRead  *bool `json:"meeting_room_web_read,omitempty"`
+	assistantwire.MeetingCompanionSettings
 	MeetingTranscriptionExtension *string `json:"meeting_transcription_extension,omitempty"`
 	// MeetingTranscriptionInstall pins MeetingTranscriptionExtension to the installation the owner named
 	// (transcribers.TranscriptionInstall): set with it on every PUT, never by the apps, never shown. Nil for the
@@ -382,10 +392,11 @@ type Settings struct {
 	// (#12295, task_lessons.go). nil is off (the default): no model call, no lesson written, no prompt changed.
 	TaskLessons *bool `json:"task_lessons,omitempty"`
 	// WaitUntil lets an execution Agent yield on a durable external condition instead of polling. nil is off.
-	WaitUntil                      *bool `json:"wait_until,omitempty"`
-	AcceptGoalLandingCheck         *bool `json:"accept_goal_landing_check,omitempty"`
-	AcceptUnlandedFollowupRequired *bool `json:"accept_unlanded_followup_required,omitempty"`
-	HandoffRequiresStructure       *bool `json:"handoff_requires_structure,omitempty"`
+	WaitUntil                         *bool `json:"wait_until,omitempty"`
+	AcceptGoalLandingCheck            *bool `json:"accept_goal_landing_check,omitempty"`
+	AcceptUnlandedFollowupRequired    *bool `json:"accept_unlanded_followup_required,omitempty"`
+	HandoffRequiresStructure          *bool `json:"handoff_requires_structure,omitempty"`
+	LarkxGuestFullSessionUnrestricted *bool `json:"larkx_guest_full_session_unrestricted,omitempty"`
 	// SpaceLocalReview is spacereview.SettingKey: an isolated space's tool-free draft review. nil is off.
 	SpaceLocalReview *bool `json:"space_local_review_enabled,omitempty"`
 	// MemoryDreaming consolidates durable preferences and explicit corrections from the idle main chat into
@@ -876,10 +887,7 @@ func (s *Service) reversibleSettingsEnabled(ctx context.Context) bool {
 }
 
 func (s *Service) autoApproveReversibleSettings(ctx context.Context, v Settings) bool {
-	if v.AutoApproveReversibleSettings != nil {
-		return *v.AutoApproveReversibleSettings
-	}
-	return s.hello(ctx).Assistant.AutoApproveReversibleSettings
+	return dispatchcap.EffectiveReversibleSettings(v.PermissionTier, v.AutoApproveReversibleSettings, s.hello(ctx).Assistant.AutoApproveReversibleSettings)
 }
 
 // workspaceCheckpointRewindOn is the Labs trial of atomic workspace and conversation rewind, off until the owner
@@ -971,6 +979,10 @@ func (s *Service) settings(ctx context.Context) Settings {
 
 func (s *Service) effective(ctx context.Context, v Settings) Settings {
 	v.ConversationGroups = convtags.Groups(v.ConversationGroups, v.ConversationTagFilters)
+	if v.PermissionTier != "" {
+		v.DefaultPermissionMode = dispatchcap.EffectiveDefaultPermissionMode(v.PermissionTier, v.DefaultPermissionMode)
+		v.OrchestrationPolicy = dispatchcap.EffectiveOrchestrationPolicy(v.PermissionTier, v.OrchestrationPolicy)
+	}
 	return s.profileDefaults(ctx, v)
 }
 
@@ -1337,6 +1349,7 @@ func (s *Service) settingsChanged(ctx context.Context) {
 	s.syncAgyIdleCompactionToNodes(ctx)
 	s.revalidateFailedStartDeferrals(ctx)
 	s.todos.workCache.Invalidate() // the Can wait SLA may have changed how long held decisions stay held (#39237)
+	s.syncInboxMainHandoff(ctx)
 	s.publish(ctx)
 }
 
@@ -1357,6 +1370,7 @@ type assistantView struct {
 	SystemDefaults            *workspacenaming.Rules  `json:"system_defaults,omitempty"`
 	Settings
 	Manager                       string `json:"manager"`
+	DirectionLimit                int    `json:"direction_limit,omitempty"`
 	ConversationGroupsConditional bool   `json:"conversation_groups_conditional"`
 	assistantwire.ConversationPinCapabilities
 	PermissionDefaults         permissionDefaults `json:"permission_defaults"`
@@ -1396,20 +1410,23 @@ type assistantView struct {
 
 	AutoFreshSegment *assistantwire.AutoFreshSegmentSettings `json:"auto_fresh_segment,omitempty"`
 	// StartRequestedTasks is in effect, like MainTasksQuiet.
-	StartRequestedTasks             bool   `json:"start_requested_tasks"`
-	HerdrTerminalReclaim            bool   `json:"herdr_terminal_reclaim"`
-	HerdrTerminalGraceMinutes       int    `json:"herdr_terminal_grace_minutes"`
-	TaskWorkspacePreference         string `json:"task_workspace_preference"`
-	ReadonlyMode                    string `json:"readonly_mode"`
-	ExtensionInstructionsMode       string `json:"extension_instructions_mode"`
-	OrchestrationPolicy             string `json:"orchestration_policy"`
-	OrchestrationPolicyNotice       string `json:"orchestration_policy_notice,omitempty"` // model_led_retired: model_led was moved to guided
-	MaxReworkRounds                 int    `json:"max_rework_rounds"`
-	AutopullIdleDirections          bool   `json:"autopull_idle_directions"`
-	AutopullReplenishIdleDirections bool   `json:"autopull_replenish_idle_directions"`
-	PrioritizeOwnerRequests         bool   `json:"prioritize_owner_requests"`
-	SwitchReferenceHandoff          bool   `json:"switch_reference_handoff"`
-	CoveredByTask                   bool   `json:"covered_by_task"`
+	StartRequestedTasks             bool     `json:"start_requested_tasks"`
+	HerdrTerminalReclaim            bool     `json:"herdr_terminal_reclaim"`
+	HerdrTerminalGraceMinutes       int      `json:"herdr_terminal_grace_minutes"`
+	TaskWorkspacePreference         string   `json:"task_workspace_preference"`
+	ReadonlyMode                    string   `json:"readonly_mode"`
+	ExtensionInstructionsMode       string   `json:"extension_instructions_mode"`
+	PermissionTier                  string   `json:"permission_tier"`
+	PermissionTierExplicit          bool     `json:"permission_tier_explicit,omitempty"`
+	PermissionTiers                 []string `json:"permission_tiers,omitempty"`
+	OrchestrationPolicy             string   `json:"orchestration_policy"`
+	OrchestrationPolicyNotice       string   `json:"orchestration_policy_notice,omitempty"` // model_led_retired: model_led was moved to guided
+	MaxReworkRounds                 int      `json:"max_rework_rounds"`
+	AutopullIdleDirections          bool     `json:"autopull_idle_directions"`
+	AutopullReplenishIdleDirections bool     `json:"autopull_replenish_idle_directions"`
+	PrioritizeOwnerRequests         bool     `json:"prioritize_owner_requests"`
+	SwitchReferenceHandoff          bool     `json:"switch_reference_handoff"`
+	CoveredByTask                   bool     `json:"covered_by_task"`
 	// RecordingDays, DeliveryGate and DoneNeedsDelivery are in effect, like MainTasksQuiet. RecordingDays is the old
 	// name of RecordingAudioDays, for clients from before #16412 (0: forever).
 	RecordingDays      int                            `json:"recording_days"`
@@ -1476,10 +1493,11 @@ type assistantView struct {
 	MeetingTranscriptionExtension string   `json:"meeting_transcription_extension"`
 	MeetingTranscriptionReady     bool     `json:"meeting_transcription_ready"`
 	// The meeting reminders in effect (#22603): minutes (0: never) and the auto-end.
-	MeetingQuietMinutes             int    `json:"meeting_quiet_minutes"`
-	MeetingLimitMinutes             int    `json:"meeting_limit_minutes"`
-	MeetingQuietAutoEnd             bool   `json:"meeting_quiet_auto_end"`
-	MeetingRoomWebRead              bool   `json:"meeting_room_web_read"`
+	MeetingQuietMinutes int  `json:"meeting_quiet_minutes"`
+	MeetingLimitMinutes int  `json:"meeting_limit_minutes"`
+	MeetingQuietAutoEnd bool `json:"meeting_quiet_auto_end"`
+	MeetingRoomWebRead  bool `json:"meeting_room_web_read"`
+	assistantwire.MeetingCompanionView
 	DictationTranscriptionMode      string `json:"dictation_transcription_mode"`
 	DictationTranscriptionExtension string `json:"dictation_transcription_extension"`
 	DictationTranscriptionReady     bool   `json:"dictation_transcription_ready"`
@@ -1620,7 +1638,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 	rotation := idleAutoRotateOf(v)
 	policy := supervisionDigestPolicyOf(v)
 	staleThresholds := staleTodoThresholdsOf(v)
-	out := assistantView{MachineHandoffs: machineHandoffs && sp == "", WorkspaceNamingVersion: workspacenaming.Version, EffectiveWorkspaceRules: effectiveRules, SystemDefaults: new(workspacenaming.Defaults()), Settings: v, Manager: s.managerIdentity(), ConversationGroupsConditional: convtags.GroupWritesSupported(s.store()), PermissionDefaults: s.permissionDefaults(), Conversations: []proto.Session{}, NotesEffective: s.notes(ctx), MainTasksQuiet: quietOn(v.MainTasksQuiet), SupervisedTasksQuietUnread: v.supervisedTasksQuietUnreadOn(), FeatureChannels: featurechanneladapt.Channels(v.UILabs, v.Record, s.healthOn()),
+	out := assistantView{MachineHandoffs: machineHandoffs && sp == "", WorkspaceNamingVersion: workspacenaming.Version, EffectiveWorkspaceRules: effectiveRules, SystemDefaults: new(workspacenaming.Defaults()), Settings: v, Manager: s.managerIdentity(), DirectionLimit: leadersMost, ConversationGroupsConditional: convtags.GroupWritesSupported(s.store()), PermissionDefaults: s.permissionDefaults(), Conversations: []proto.Session{}, NotesEffective: s.notes(ctx), MainTasksQuiet: quietOn(v.MainTasksQuiet), SupervisedTasksQuietUnread: v.supervisedTasksQuietUnreadOn(), FeatureChannels: featurechanneladapt.Channels(v.UILabs, v.Record, s.healthOn()),
 		InternalFleetAutonomy:         s.hello(ctx).Assistant.InternalFleetAutonomy,
 		TodoReadMetadata:              todoReadMetadataOf(v),
 		ApprovalPlainExplain:          v.ApprovalPlainExplain != nil && *v.ApprovalPlainExplain,
@@ -1645,11 +1663,15 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		MeetingTranscriptionDefault: meetingTranscriptionDefaultOf(v), MeetingGlossary: meetingGlossaryOf(v),
 		MeetingTranscriptionExtension: meetingTranscriptionExtensionOf(v), MeetingTranscriptionReady: s.transcriptionReadyCached(),
 		MeetingQuietMinutes: meetingQuietMinutesOf(v), MeetingLimitMinutes: meetingLimitMinutesOf(v), MeetingQuietAutoEnd: meetingQuietAutoEndOf(v), MeetingRoomWebRead: meetingRoomWebReadOf(v),
+		MeetingCompanionView:       settings.MeetingCompanionProjection(v.MeetingCompanionSettings),
 		DictationTranscriptionMode: dictationModeOf(v), DictationTranscriptionExtension: dictationExtensionOf(v), DictationTranscriptionReady: dictationReady,
 		TaskWorkspacePreference:         s.taskWorkspacePreference(ctx),
 		WorkspaceCleanupRetention:       s.managedWorkspace().Retention(ctx),
 		ReadonlyMode:                    readonlyModeOf(v),
 		ExtensionInstructionsMode:       instprep.NormalizeExtensionInstructionsMode(v.ExtensionInstructionsMode),
+		PermissionTier:                  permissionTierOf(v),
+		PermissionTierExplicit:          v.PermissionTier != "",
+		PermissionTiers:                 dispatchcap.PermissionTierStrings(),
 		OrchestrationPolicy:             orchestrationPolicyOf(v),
 		OrchestrationPolicyNotice:       s.modelLedRetiredNotice(),
 		MaxReworkRounds:                 maxReworkRoundsOf(v),
@@ -1691,7 +1713,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		VisualAnswersLane2B:             v.on(featurechannel.FeatureVisualAnswersLane2B()),
 		WorktreeBuildCache:              v.on(featurechannel.FeatureWorktreeBuildCache()),
 		HealthStrengthAtlas:             s.healthStrengthAtlasView(v),
-		SidebarDerivedNav:               v.on(featurechannel.FeatureSidebarDerivedNav()),
+		SidebarDerivedNav:               settings.BoolOn(v.SidebarDerivedNav),
 		MemoryExtensionStandingBytes:    v.memoryExtensionStandingBytes(),
 		MemoryEntityNonMain:             s.memoryEntityNonMainOn(ctx),
 		MemoryApplicability:             s.memoryApplicabilityOn(ctx),
@@ -1990,6 +2012,7 @@ func (s *Service) profileRoutes() {
 	admissionapi.RegisterRoutes(s.handle, admissionAPIHost{s})
 	settings.CopyRoutes(s.handle, settingsHost{s, s})
 	settings.ModelLedBundleRoutes(s.handle)
+	settings.TemplateRoutes(s.handle, settingsHost{s, s})
 	s.autonomyRoutes()
 	s.approvalExplanationRoute()
 	// warm: the app opened the chat tab; get a process ready so the first message skips claude's startup, and say what

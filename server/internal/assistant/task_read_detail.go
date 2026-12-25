@@ -119,7 +119,7 @@ func (s *Service) extensionTaskAllowed(w http.ResponseWriter, r *http.Request, t
 }
 
 func (s *Service) readTaskDetail(w http.ResponseWriter, r *http.Request) {
-	ctx, id := r.Context(), r.PathValue("id")
+	ctx, id := ownerReadCloseCtx(r.Context(), r), r.PathValue("id")
 	ext := r.Header.Get(RoleHeader) == roleExtension
 	t, sessions, found, err := s.viewedTodoRuns(ctx, id, ext, false)
 	if err != nil {
@@ -184,8 +184,8 @@ func taskDetailOf(t listedTodo, ext bool) taskDetailRow {
 		DoneBy: t.DoneBy, DoneReason: t.DoneReason, CancelledReason: t.CancelledReason,
 		ReopenedAt: t.ReopenedAt, StartError: t.StartError, Quiet: t.Quiet,
 		Agents: nonNilSlice(t.Agents), Brief: t.Brief, Supervision: t.Supervision,
-		Stage: t.Stage, StageKind: t.StageKind, RuntimePhase: t.Phase, WaitState: t.WaitState,
-		Ask: t.Ask, DecisionReview: t.DecisionReview, Delivery: t.Delivery, Check: t.Check, ResultReport: t.ResultReport, ExternalRun: taskview.ExternalRun(t.ExternalRun),
+		Stage: t.Stage, StageKind: t.StageKind, RuntimePhase: taskview.NormalizedRuntimePhase(t.taskSummary, t.Phase), WaitState: t.WaitState,
+		Ask: taskview.ReleaseBriefingHold(t.Ask, func(a *todoAsk) *bool { return &a.ForBriefing }, t.View), DecisionReview: t.DecisionReview, Delivery: t.Delivery, Check: t.Check, ResultReport: t.ResultReport, ExternalRun: taskview.ExternalRun(t.ExternalRun),
 	}
 	// The detail neighborhood resolves direction with the sibling-aware pass; override the summary's pass with it.
 	row.EffectiveDirectionID, row.EffectiveDirectionName = wireids.ConversationID(t.EffectiveDirectionID), t.EffectiveDirectionName

@@ -159,20 +159,20 @@ class IndexParserTests(unittest.TestCase):
 
         def fake_run(argv, **kwargs):
             calls.append((list(argv), kwargs.get("cwd")))
-            if argv[:4] == ["git", "ls-tree", "-r", "-z"]:
+            if argv[:7] == ["git", "ls-tree", "-r", "-t", "--full-tree", "-z", BASE_OID]:
                 return subprocess.CompletedProcess(argv, 0, self._record(
                     "100644", "blob", OID, "REVIEW.md"), b"")
             raise AssertionError("unexpected argv %r" % (argv,))
 
-        with mock.patch.object(r.subprocess, "run", side_effect=fake_run):
+        with mock.patch.object(r.pr_watch_common, "run", side_effect=fake_run):
             index = r.build_review_index("/repo/wt", BASE_OID)
         self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0][0][:5], ["git", "ls-tree", "-r", "-z", BASE_OID])
+        self.assertEqual(calls[0][0][:7], ["git", "ls-tree", "-r", "-t", "--full-tree", "-z", BASE_OID])
         self.assertEqual(calls[0][1], "/repo/wt")
         self.assertIn("REVIEW.md", index.entries)
 
     def test_invalid_base_or_worktree_runs_no_git(self):
-        with mock.patch.object(r.subprocess, "run", side_effect=AssertionError("must not run")):
+        with mock.patch.object(r.pr_watch_common, "run", side_effect=AssertionError("must not run")):
             for base in ("", "-x", "a b", "a\nb", None, 123):
                 index = r.build_review_index("/wt", base)
                 self.assertEqual(index.entries, {})
@@ -267,6 +267,11 @@ class GitFixture:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(content, encoding="utf-8")
 
+    def write_bytes(self, relpath, content):
+        target = self.root / relpath
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+
     def commit(self, files):
         for relpath, content in files.items():
             self.write(relpath, content)
@@ -314,8 +319,8 @@ class TrustedBaseTests(unittest.TestCase):
         index = r.build_review_index(fx.root, base)
         self.assertNotIn("REVIEW.md", index.entries)
         self.assertTrue(any(d["reason"] == "unsupported_entry_type" for d in index.diagnostics))
-        bundle = r.build_guide_bundle(fx.root, base, ["a.py"], index=index)
-        self.assertEqual(bundle.blocks, [])
+        with self.assertRaises(pr_watch_common.WatchError):
+            r.build_guide_bundle(fx.root, base, ["a.py"], index=index)
 
 
 class BlobSafetyTests(unittest.TestCase):
@@ -331,7 +336,7 @@ class BlobSafetyTests(unittest.TestCase):
                 return subprocess.CompletedProcess(argv, 0, str(r.REVIEW_ROOT_LIMIT + 1).encode() + b"\n", b"")
             raise AssertionError("must not read blob: %r" % (argv,))
 
-        with mock.patch.object(r.subprocess, "run", side_effect=fake_run):
+        with mock.patch.object(r.pr_watch_common, "run", side_effect=fake_run):
             text, diag = r.load_guide_entry("/wt", self._entry("REVIEW.md"))
         self.assertEqual(text, "")
         self.assertEqual(diag["reason"], "oversize")
@@ -347,7 +352,7 @@ class BlobSafetyTests(unittest.TestCase):
                 return subprocess.CompletedProcess(argv, 0, str(r.REVIEW_SUBDIR_LIMIT + 1).encode() + b"\n", b"")
             raise AssertionError("must not read blob")
 
-        with mock.patch.object(r.subprocess, "run", side_effect=fake_run):
+        with mock.patch.object(r.pr_watch_common, "run", side_effect=fake_run):
             _, diag = r.load_guide_entry("/wt", entry)
         self.assertEqual(diag["reason"], "oversize")
         self.assertEqual(r.REVIEW_SUBDIR_LIMIT, 12288)
@@ -361,7 +366,7 @@ class BlobSafetyTests(unittest.TestCase):
                 return subprocess.CompletedProcess(argv, 0, b"abcd", b"")  # 4 != 5
             raise AssertionError(argv)
 
-        with mock.patch.object(r.subprocess, "run", side_effect=fake_run):
+        with mock.patch.object(r.pr_watch_common, "run", side_effect=fake_run):
             text, diag = r.load_guide_entry("/wt", self._entry())
         self.assertEqual(text, "")
         self.assertEqual(diag["reason"], "truncated")
@@ -374,7 +379,7 @@ class BlobSafetyTests(unittest.TestCase):
                 return subprocess.CompletedProcess(argv, 0, str(len(payload)).encode() + b"\n", b"")
             return subprocess.CompletedProcess(argv, 0, payload, b"")
 
-        with mock.patch.object(r.subprocess, "run", side_effect=fake_run):
+        with mock.patch.object(r.pr_watch_common, "run", side_effect=fake_run):
             text, diag = r.load_guide_entry("/wt", self._entry())
         self.assertEqual(text, "")
         self.assertEqual(diag["reason"], "invalid_utf8")
@@ -387,7 +392,7 @@ class BlobSafetyTests(unittest.TestCase):
                 return subprocess.CompletedProcess(argv, 0, str(len(payload)).encode() + b"\n", b"")
             return subprocess.CompletedProcess(argv, 0, payload, b"")
 
-        with mock.patch.object(r.subprocess, "run", side_effect=fake_run):
+        with mock.patch.object(r.pr_watch_common, "run", side_effect=fake_run):
             _, diag = r.load_guide_entry("/wt", self._entry())
         self.assertEqual(diag["reason"], "nul_byte")
 
@@ -401,7 +406,7 @@ class BlobSafetyTests(unittest.TestCase):
                     return subprocess.CompletedProcess(argv, rc, blob_out, b"")
                 raise AssertionError(argv)
 
-            with mock.patch.object(r.subprocess, "run", side_effect=fake_run):
+            with mock.patch.object(r.pr_watch_common, "run", side_effect=fake_run):
                 text, diag = r.load_guide_entry("/wt", self._entry())
             self.assertEqual(text, "")
             self.assertIn(diag["reason"], ("bad_size_output", "size_unreadable", "truncated", "read_failed"))
@@ -414,7 +419,7 @@ class BlobSafetyTests(unittest.TestCase):
                 return subprocess.CompletedProcess(argv, 0, str(len(payload)).encode() + b"\n", b"")
             return subprocess.CompletedProcess(argv, 0, payload, b"")
 
-        with mock.patch.object(r.subprocess, "run", side_effect=fake_run):
+        with mock.patch.object(r.pr_watch_common, "run", side_effect=fake_run):
             text, diag = r.load_guide_entry("/wt", self._entry())
         self.assertIsNone(diag)
         self.assertEqual(text, "hello guide")
@@ -430,7 +435,7 @@ class BlobSafetyTests(unittest.TestCase):
             return subprocess.CompletedProcess(argv, 0, payload, b"")
 
         cache = {}
-        with mock.patch.object(r.subprocess, "run", side_effect=fake_run):
+        with mock.patch.object(r.pr_watch_common, "run", side_effect=fake_run):
             first, _ = r.load_guide_entry("/wt", self._entry(), cache=cache)
             second, _ = r.load_guide_entry("/wt", self._entry(), cache=cache)
         self.assertEqual(first, second)
@@ -438,55 +443,63 @@ class BlobSafetyTests(unittest.TestCase):
 
 
 class BudgetTests(unittest.TestCase):
-    def _index(self, texts):
+    def _index(self, paths):
         entries = {}
-        for path, _ in texts:
+        for path in paths:
             entries[path] = r.ReviewGuideEntry(path, "100644", "o" + str(abs(hash(path)))[:38],
                                                path.count("/"))
         return r.ReviewIndex(entries=entries)
 
-    def test_root_packed_first_and_total_budget_truncates(self):
+    def test_bundle_over_budget_fails_closed_instead_of_truncating(self):
         root_text = "R" * r.REVIEW_ROOT_LIMIT
         deep_text = "D" * r.REVIEW_SUBDIR_LIMIT
-        index = self._index([("REVIEW.md", root_text), ("web/REVIEW.md", deep_text)])
+        index = self._index(["REVIEW.md", "web/REVIEW.md"])
 
         def fake_load(worktree, entry, deadline=None, cache=None):
             text = {"REVIEW.md": root_text, "web/REVIEW.md": deep_text}[entry.relpath]
             return text, None
 
         with mock.patch.object(r, "load_guide_entry", side_effect=fake_load):
-            bundle = r.build_guide_bundle(
-                "/wt", BASE_OID, ["web/a.ts"], index=index,
-                total_budget=r.REVIEW_ROOT_LIMIT + 100)
-        paths = [e.relpath for e, _ in bundle.blocks]
-        self.assertEqual(paths[0], "REVIEW.md")
-        # The deep guide is partially fitted with a truncation marker.
-        self.assertTrue(any(d["reason"] == "budget_truncated" for d in bundle.diagnostics))
-        section = r.format_guide_section(BASE_OID, bundle.blocks)
-        self.assertLessEqual(len(section.encode("utf-8")),
-                             r.REVIEW_GUIDE_TOTAL_BUDGET + 4000)  # tags/header overhead bound
+            with self.assertRaises(pr_watch_common.WatchError):
+                r.build_guide_bundle(
+                    "/wt", BASE_OID, ["web/a.ts"], index=index,
+                    total_budget=r.REVIEW_ROOT_LIMIT + 100)
 
-    def test_omitted_deeper_guides_recorded(self):
-        index = self._index([("REVIEW.md", "R" * 100),
-                             ("a/REVIEW.md", "A" * 100),
-                             ("b/REVIEW.md", "B" * 100)])
+    def test_exact_budget_keeps_every_guide_complete(self):
+        root_text = "R" * 1000
+        deep_text = "D" * 1000
+        index = self._index(["REVIEW.md", "web/REVIEW.md"])
+
+        def fake_load(worktree, entry, deadline=None, cache=None):
+            return {"REVIEW.md": root_text, "web/REVIEW.md": deep_text}[entry.relpath], None
+
+        with mock.patch.object(r, "load_guide_entry", side_effect=fake_load):
+            bundle = r.build_guide_bundle(
+                "/wt", BASE_OID, ["web/a.ts"], index=index, total_budget=2000)
+        self.assertEqual([e.relpath for e, _ in bundle.blocks], ["REVIEW.md", "web/REVIEW.md"])
+        self.assertEqual([text for _, text in bundle.blocks], [root_text, deep_text])
+        self.assertFalse(any(d["reason"] in ("budget_truncated", "budget_omitted", "budget_exhausted")
+                             for d in bundle.diagnostics))
+        self.assertNotIn("per-chunk byte budget", r.format_guide_section(BASE_OID, bundle.blocks))
+
+    def test_omitted_deeper_guides_fail_closed(self):
+        index = self._index(["REVIEW.md", "a/REVIEW.md", "b/REVIEW.md"])
 
         def fake_load(worktree, entry, deadline=None, cache=None):
             return "x" * 100, None
 
         with mock.patch.object(r, "load_guide_entry", side_effect=fake_load):
-            bundle = r.build_guide_bundle(
-                "/wt", BASE_OID, ["a/f.py", "b/f.py"], index=index, total_budget=150)
-        self.assertTrue(any(d["reason"] in ("budget_omitted", "budget_exhausted",
-                                            "budget_truncated") for d in bundle.diagnostics))
+            with self.assertRaises(pr_watch_common.WatchError):
+                r.build_guide_bundle(
+                    "/wt", BASE_OID, ["a/f.py", "b/f.py"], index=index, total_budget=150)
 
 
 class DedupeAndCapTests(unittest.TestCase):
     def test_dedupe_keeps_first_order_and_highest_severity(self):
         findings = [
-            {"path": "a.py", "line": 1, "severity": "P2", "summary": "same", "suggestion": "s"},
-            {"path": "a.py", "line": 1, "severity": "P0", "summary": "same", "suggestion": "s"},
-            {"path": "a.py", "line": 2, "severity": "P1", "summary": "other", "suggestion": "s"},
+            {"path": "a.py", "line": 1, "severity": "P2", "category": "code", "summary": "same", "suggestion": "s"},
+            {"path": "a.py", "line": 1, "severity": "P0", "category": "code", "summary": "same", "suggestion": "s"},
+            {"path": "a.py", "line": 2, "severity": "P1", "category": "code", "summary": "other", "suggestion": "s"},
         ]
         out = r.dedupe_findings(findings)
         self.assertEqual([(f["summary"], f["severity"]) for f in out],
@@ -494,8 +507,8 @@ class DedupeAndCapTests(unittest.TestCase):
 
     def test_p2_cap_keeps_all_blockers_and_first_p2(self):
         findings = [
-            {"path": "a.py", "line": i, "severity": sev, "summary": "%s-%d" % (sev, i),
-             "suggestion": "s"}
+            {"path": "a.py", "line": i, "severity": sev, "category": "code",
+             "summary": "%s-%d" % (sev, i), "suggestion": "s"}
             for i, sev in enumerate(["P2", "P1", "P2", "P0", "P2", "P1", "P2"], start=1)
         ]
         kept = r.cap_p2_findings(findings, 2)
@@ -529,7 +542,8 @@ class ReviewOrchestrationTests(unittest.TestCase):
         empty_index = r.ReviewIndex()
         patches = [
             mock.patch.object(r, "changed_paths", return_value=list(names)),
-            mock.patch.object(r, "checked", side_effect=["diff", "stat", "\n".join(names)]),
+            mock.patch.object(r, "_checked_git",
+                              side_effect=["diff", "stat", "\n".join(names)] + ["diff"] * len(names)),
             mock.patch.object(r, "changed_lines", return_value={n: set(range(1, 40)) for n in names}),
             mock.patch.object(r, "split_diff_with_paths",
                              return_value=[("chunk", tuple(names))]),
@@ -553,22 +567,58 @@ class ReviewOrchestrationTests(unittest.TestCase):
 
     def test_aggregation_caps_p2_to_two_but_keeps_blockers(self):
         findings = [
-            {"path": "a.py", "line": 1, "severity": "P2", "summary": "p2-0", "suggestion": "s"},
-            {"path": "a.py", "line": 2, "severity": "P1", "summary": "p1-0", "suggestion": "s"},
-            {"path": "a.py", "line": 3, "severity": "P2", "summary": "p2-1", "suggestion": "s"},
-            {"path": "a.py", "line": 4, "severity": "P0", "summary": "p0-0", "suggestion": "s"},
-            {"path": "a.py", "line": 5, "severity": "P2", "summary": "p2-2", "suggestion": "s"},
+            {"path": "a.py", "line": 1, "severity": "P2", "category": "code", "summary": "p2-0", "suggestion": "s"},
+            {"path": "a.py", "line": 2, "severity": "P1", "category": "code", "summary": "p1-0", "suggestion": "s"},
+            {"path": "a.py", "line": 3, "severity": "P2", "category": "code", "summary": "p2-1", "suggestion": "s"},
+            {"path": "a.py", "line": 4, "severity": "P0", "category": "code", "summary": "p0-0", "suggestion": "s"},
+            {"path": "a.py", "line": 5, "severity": "P2", "category": "code", "summary": "p2-2", "suggestion": "s"},
         ]
         self._mocked_review([findings])
         kept = r.review("o/r", _pr(), ".", {})
         self.assertEqual([f["summary"] for f in kept],
-                         ["p2-0", "p1-0", "p2-1", "p0-0"])
+                         ["p0-0", "p1-0", "p2-0", "p2-1"])
         self.assertEqual(sum(f["severity"] == "P2" for f in kept), 2)
 
+    def test_p1_only_findings_are_returned_for_blocking_policy(self):
+        p1 = {"path": "a.py", "line": 2, "severity": "P1", "category": "code",
+              "summary": "p1-0", "suggestion": "s"}
+        self._mocked_review([[p1]])
+        kept = r.review("o/r", _pr(), ".", {})
+        self.assertEqual(kept, [p1])
+
+    def test_finding_category_is_required_and_preserved_for_repair_routing(self):
+        self.assertIn("category", r.SCHEMA["properties"]["findings"]["items"]["required"])
+        self.assertEqual(set(r.SCHEMA["properties"]["findings"]["items"]["properties"]["category"]["enum"]),
+                         set(r.FINDING_CATEGORIES))
+        self.assertIn("architecture", r.SYSTEM_PROMPT)
+        self.assertIn("admission", r.SYSTEM_PROMPT)
+        self.assertIn("product", r.SYSTEM_PROMPT)
+        self.assertIn("automatic repair", r.SYSTEM_PROMPT)
+        p1 = {"path": "a.py", "line": 2, "severity": "P1", "category": "architecture",
+              "summary": "admission breach", "suggestion": "move to an extension"}
+        self._mocked_review([[p1]])
+        kept = r.review("o/r", _pr(), ".", {})
+        self.assertEqual(kept, [p1])
+        anchors = {"a.py": {2}}
+        invalid = dict(p1, category="other")
+        with self.assertRaises(pr_watch_common.WatchError):
+            r.parse_result(envelope([invalid]), anchors)
+        missing = {key: value for key, value in p1.items() if key != "category"}
+        with self.assertRaises(pr_watch_common.WatchError):
+            r.parse_result(envelope([missing]), anchors)
+
+    def test_pure_p2_findings_are_capped_to_two_nonblocking_notes(self):
+        p2s = [{"path": "a.py", "line": i, "severity": "P2", "category": "code",
+                "summary": "p2-%d" % i, "suggestion": "s"} for i in (1, 2, 3)]
+        self._mocked_review([p2s])
+        kept = r.review("o/r", _pr(), ".", {})
+        self.assertEqual([f["summary"] for f in kept], ["p2-1", "p2-2"])
+        self.assertTrue(all(f["severity"] == "P2" for f in kept))
+
     def test_dedupe_across_chunks_before_cap(self):
-        first = [{"path": "a.py", "line": 1, "severity": "P2", "summary": "same",
+        first = [{"path": "a.py", "line": 1, "severity": "P2", "category": "code", "summary": "same",
                   "suggestion": "first"}]
-        second = [{"path": "a.py", "line": 1, "severity": "P0", "summary": "same",
+        second = [{"path": "a.py", "line": 1, "severity": "P0", "category": "code", "summary": "same",
                    "suggestion": "upgraded"}]
         captured = []
 
@@ -579,7 +629,7 @@ class ReviewOrchestrationTests(unittest.TestCase):
 
         empty_index = r.ReviewIndex()
         with mock.patch.object(r, "changed_paths", return_value=["a.py"]), \
-                mock.patch.object(r, "checked", side_effect=["diff", "stat", "a.py"]), \
+                mock.patch.object(r, "_checked_git", side_effect=["diff", "stat", "a.py", "diff"]), \
                 mock.patch.object(r, "changed_lines", return_value={"a.py": {1}}), \
                 mock.patch.object(r, "split_diff_with_paths",
                                   return_value=[("c1", ("a.py",)), ("c2", ("a.py",))]), \
@@ -598,7 +648,7 @@ class ReviewOrchestrationTests(unittest.TestCase):
 
         empty_index = r.ReviewIndex()
         with mock.patch.object(r, "changed_paths", return_value=["a.py"]), \
-                mock.patch.object(r, "checked", side_effect=["diff", "stat", "a.py"]), \
+                mock.patch.object(r, "_checked_git", side_effect=["diff", "stat", "a.py", "diff"]), \
                 mock.patch.object(r, "changed_lines", return_value={}), \
                 mock.patch.object(r, "split_diff_with_paths",
                                   return_value=[("a", ("a.py",)), ("b", ("a.py",))]), \
@@ -608,6 +658,34 @@ class ReviewOrchestrationTests(unittest.TestCase):
             with self.assertRaises(pr_watch_common.WatchError):
                 r.review("o/r", _pr(), ".", {"timeout_seconds": 60})
         self.assertEqual(execute.call_count, 1)
+
+
+    def test_review_aborts_when_index_unavailable_without_model(self):
+        index = r.ReviewIndex(diagnostics=[r._diagnostic("index_unavailable")])
+        with mock.patch.object(r, "changed_paths", return_value=["a.py"]), \
+                mock.patch.object(r, "_checked_git", side_effect=["diff", "stat", "a.py", "diff"]), \
+                mock.patch.object(r, "changed_lines", return_value={}), \
+                mock.patch.object(r, "split_diff_with_paths", return_value=[("chunk", ("a.py",))]), \
+                mock.patch.object(r, "build_review_index", return_value=index), \
+                mock.patch.object(r, "run") as execute:
+            with self.assertRaises(pr_watch_common.WatchError):
+                r.review("o/r", _pr(), ".", {})
+        execute.assert_not_called()
+
+    def test_review_aborts_when_root_guide_read_fails_without_model(self):
+        index = r.ReviewIndex(entries={
+            "REVIEW.md": r.ReviewGuideEntry("REVIEW.md", "100644", OID, 0)})
+        with mock.patch.object(r, "changed_paths", return_value=["a.py"]), \
+                mock.patch.object(r, "_checked_git", side_effect=["diff", "stat", "a.py", "diff"]), \
+                mock.patch.object(r, "changed_lines", return_value={}), \
+                mock.patch.object(r, "split_diff_with_paths", return_value=[("chunk", ("a.py",))]), \
+                mock.patch.object(r, "build_review_index", return_value=index), \
+                mock.patch.object(r, "load_guide_entry",
+                                  return_value=("", r._diagnostic("read_failed", "REVIEW.md"))), \
+                mock.patch.object(r, "run") as execute:
+            with self.assertRaises(pr_watch_common.WatchError):
+                r.review("o/r", _pr(), ".", {})
+        execute.assert_not_called()
 
 
 class LockfileIntegrationTests(unittest.TestCase):
@@ -651,6 +729,253 @@ class LockfileIntegrationTests(unittest.TestCase):
             self.assertNotIn("diff --git a/%s b/%s" % (name, name), chunk)
 
 
+class InheritedGitEnvironmentTests(unittest.TestCase):
+    def test_linked_worktree_inherited_git_env_still_finds_full_tree_guides(self):
+        fx = GitFixture(self)
+        fx.init()
+        base = fx.commit({
+            "REVIEW.md": "ROOT\n",
+            "server/REVIEW.md": "SERVER\n",
+            "server/a.go": "one\n",
+            "web/b.ts": "one\n",
+        })
+        linked = fx.root.parent / (fx.root.name + "-linked")
+        fx.git("worktree", "add", "-q", "-b", "pr", str(linked), base)
+        self.addCleanup(lambda: subprocess.run(
+            ["git", "worktree", "remove", "--force", str(linked)],
+            cwd=fx.root, env=fx.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        for relpath, content in (("server/a.go", "two\n"), ("web/b.ts", "two\n")):
+            (linked / relpath).write_text(content, encoding="utf-8")
+        subprocess.run(["git", "add", "-A"], cwd=linked, env=fx.env, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-qm", "head"], cwd=linked, env=fx.env, check=True,
+                       capture_output=True)
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=linked, env=fx.env,
+                                       text=True).strip()
+        git_dir = Path(fx.git("rev-parse", "--absolute-git-dir").strip())
+        self.assertEqual(set(r.changed_paths(linked, base, head)), {"server/a.go", "web/b.ts"})
+        with mock.patch.dict(os.environ, {
+                "GIT_DIR": str(git_dir),
+                "GIT_WORK_TREE": str(linked.parent),
+        }):
+            self.assertEqual(set(r.changed_paths(linked, base, head)), {"server/a.go", "web/b.ts"})
+            index = r.build_review_index(linked, base)
+            self.assertEqual(set(index.entries), {"REVIEW.md", "server/REVIEW.md"})
+            self.assertEqual(index.diagnostics, [])
+            bundle = r.build_guide_bundle(linked, base, ["server/a.go"], index=index)
+            self.assertEqual([entry.relpath for entry, _ in bundle.blocks],
+                             ["REVIEW.md", "server/REVIEW.md"])
+
+
+class ProcessWrapperTests(unittest.TestCase):
+    def test_bounded_git_and_guide_commands_use_configured_wrapper(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with mock.patch.dict(os.environ, {"PR_WATCH_PROCESS_WRAPPER": "/usr/bin/false"}):
+                with self.assertRaises(pr_watch_common.WatchError):
+                    pr_watch_common.checked(["git", "--version"], cwd=directory, timeout=10)
+                with self.assertRaises(pr_watch_common.WatchError):
+                    r._checked_git(["git", "--version"], directory)
+                with self.assertRaises(pr_watch_common.WatchError):
+                    r.changed_paths(directory, BASE_OID, OID)
+                index = r.build_review_index(directory, BASE_OID)
+                self.assertEqual([diag["reason"] for diag in index.diagnostics],
+                                 ["index_unreadable"])
+                with self.assertRaises(pr_watch_common.WatchError):
+                    r.build_guide_bundle(directory, BASE_OID, ["a.py"], index=index)
+
+    def test_binary_mode_preserves_raw_bytes_for_strict_decoding(self):
+        result = pr_watch_common.run(
+            [sys.executable, "-I", "-c", "import sys; sys.stdout.buffer.write(b'a\\xff')"],
+            timeout=10, binary=True)
+        self.assertEqual(result.stdout, b"a\xff")
+        with self.assertRaises(pr_watch_common.WatchError):
+            r._decode_git_text(result.stdout, "output")
+
+    def test_binary_input_encode_failure_never_starts_process(self):
+        with mock.patch.object(pr_watch_common.subprocess, "Popen") as popen:
+            with self.assertRaises(pr_watch_common.WatchError):
+                pr_watch_common.run(["true"], binary=True, input_text="\udcff", timeout=10)
+        popen.assert_not_called()
+
+
+class ChangedLineAnchorTests(unittest.TestCase):
+    def test_spaced_utf8_and_quoted_paths_anchor_on_raw_nul_paths(self):
+        fx = GitFixture(self)
+        fx.init()
+        spaced = "报告 文档/notes.py"
+        quoted = '带 "引号" 的.py'
+        fx.write(spaced, "one\n")
+        fx.write(quoted, "one\n")
+        base = fx.commit({})
+        fx.write(spaced, "one\ntwo\n")
+        fx.write(quoted, "one\ntwo\n")
+        head = fx.commit({})
+        self.assertEqual(set(r.changed_paths(fx.root, base, head)), {spaced, quoted})
+        anchors = r.changed_lines(fx.root, base, head)
+        self.assertEqual(set(anchors), {spaced, quoted})
+        for path in (spaced, quoted):
+            self.assertIn(2, anchors[path], path)
+        findings = [
+            {"path": spaced, "line": 2, "severity": "P2", "category": "code", "summary": "spaced", "suggestion": "fix"},
+            {"path": quoted, "line": 2, "severity": "P2", "category": "code", "summary": "quoted", "suggestion": "fix"},
+        ]
+        parsed = r.parse_result(envelope(findings), anchors)
+        self.assertEqual({item["path"] for item in parsed}, {spaced, quoted})
+        self.assertEqual(r.changed_lines(fx.root, base, head, paths=[spaced]), {spaced: {2}})
+
+    def test_unicode_line_separators_do_not_split_diff_lines(self):
+        fx = GitFixture(self)
+        fx.init()
+        fx.write("a.py", "old\n")
+        base = fx.commit({})
+        payload = "old\nprefix\u2028@@ -998 +998,2 @@ suffix\n"
+        fx.write("a.py", payload)
+        head = fx.commit({})
+        anchors = r.changed_lines(fx.root, base, head)
+        self.assertEqual(anchors, {"a.py": {2}})
+        finding = {"path": "a.py", "line": 2, "severity": "P2", "category": "code",
+                   "summary": "note", "suggestion": "fix"}
+        self.assertEqual(r.parse_result(envelope([finding]), anchors)[0]["line"], 2)
+        # A long hunk also splits only on LF and never invents a hunk from U+2028 content.
+        fx.write("a.py", "old\n" + "".join(
+            "line-%d\u2028@@ -777 +777,2 @@\n" % i for i in range(12)))
+        head = fx.commit({})
+        text = subprocess.check_output(
+            ["git", "--literal-pathspecs", "diff", "--unified=0", "--no-renames",
+             base + "..." + head], cwd=fx.root, env=fx.env, text=True)
+        chunks = r.split_diff(text, limit=180, worktree=fx.root, base=base, head=head)
+        self.assertGreater(len(chunks), 1)
+        self.assertTrue(all("@@ -777" in chunk for chunk in chunks))
+        for chunk in chunks:
+            for line in r._split_lf(chunk):
+                if line.startswith("+line-"):
+                    self.assertIn("\u2028@@ -777 +777,2 @@", line)
+
+    def test_leading_and_trailing_space_path_is_preserved_exactly(self):
+        fx = GitFixture(self)
+        fx.init()
+        spaced = " notes.py "
+        fx.write(spaced, "one\n")
+        base = fx.commit({})
+        fx.write(spaced, "one\ntwo\n")
+        head = fx.commit({})
+        self.assertEqual(r.changed_paths(fx.root, base, head), [spaced])
+        anchors = r.changed_lines(fx.root, base, head)
+        self.assertEqual(anchors, {spaced: {2}})
+        finding = {"path": spaced, "line": 2, "severity": "P2", "category": "code",
+                   "summary": "  note  ", "suggestion": "  fix  "}
+        parsed = r.parse_result(envelope([finding]), anchors)
+        self.assertEqual(parsed[0]["path"], spaced)
+        self.assertEqual(parsed[0]["summary"], "note")
+        self.assertEqual(parsed[0]["suggestion"], "fix")
+
+
+class LinearGuideComplexityTests(unittest.TestCase):
+    def test_review_ancestor_enumeration_is_linear_in_changed_files(self):
+        names = ["f%03d.py" % index for index in range(400)]
+        pieces = ["diff --git a/%s b/%s\n@@ -1 +1 @@\n-old\n+new\n" % (name, name)
+                  for name in names]
+        text = "".join(pieces)
+        index = r.ReviewIndex(entries={
+            "REVIEW.md": r.ReviewGuideEntry("REVIEW.md", "100644", OID, 0)})
+        original = r.ancestor_guide_paths
+        calls = []
+
+        def counting(path):
+            calls.append(path)
+            return original(path)
+
+        git_calls = []
+
+        def git_sequence(argv, worktree, deadline=None):
+            git_calls.append(list(argv))
+            if argv[:2] == ["git", "--stat"]:
+                return "stat"
+            if "--name-only" in argv:
+                return "\n".join(names)
+            if "--" in argv:
+                path = argv[argv.index("--") + 1]
+                return pieces[names.index(path)]
+            return text
+
+        prompts = []
+
+        def fake_model(argv, **kwargs):
+            prompts.append(kwargs["input_text"])
+            return subprocess.CompletedProcess(argv, 0, envelope([]), "")
+
+        original_changed_lines = r.changed_lines
+        with mock.patch.object(r, "changed_paths", return_value=names), \
+                mock.patch.object(r, "changed_lines", side_effect=original_changed_lines) as changed, \
+                mock.patch.object(r, "_checked_git", side_effect=git_sequence), \
+                mock.patch.object(r, "build_review_index", return_value=index), \
+                mock.patch.object(r, "load_guide_entry", return_value=("ROOT", None)), \
+                mock.patch.object(r, "ancestor_guide_paths", side_effect=counting), \
+                mock.patch.object(r, "run", side_effect=fake_model):
+            findings = r.review("o/r", _pr(), ".", {"timeout_seconds": 300})
+        self.assertEqual(findings, [])
+        self.assertEqual(len(prompts), 1)
+        self.assertIn("ROOT", prompts[0])
+        self.assertEqual(changed.call_count, 1)
+        self.assertLessEqual(len(calls), 4 * len(names) + 10)
+        self.assertEqual(len(git_calls), len(names) + 3)
+
+    def test_changed_lines_fetches_each_file_once(self):
+        names = ["f%03d.py" % index for index in range(400)]
+        pieces = ["diff --git a/%s b/%s\n@@ -1 +1 @@\n-old\n+new\n" % (name, name)
+                  for name in names]
+        git_calls = []
+
+        def git_sequence(argv, worktree, deadline=None):
+            git_calls.append(list(argv))
+            path = argv[argv.index("--") + 1]
+            return pieces[names.index(path)]
+
+        with mock.patch.object(r, "changed_paths", return_value=names), \
+                mock.patch.object(r, "_checked_git", side_effect=git_sequence):
+            anchors = r.changed_lines(".", BASE_OID, OID)
+        self.assertEqual(len(git_calls), len(names))
+        self.assertEqual(set(anchors), set(names))
+        self.assertTrue(all(lines == {1} for lines in anchors.values()))
+
+
+class SpecialPathReviewTests(unittest.TestCase):
+    def test_mixed_lockfile_and_pathspec_like_source_reviews_real_diff(self):
+        fx = GitFixture(self)
+        fx.init()
+        base = fx.commit({"REVIEW.md": "ROOT GUIDE\n", "go.sum": "old\n",
+                          ":(glob)notes.py": "one\n"})
+        head = fx.commit({"go.sum": "new\n", ":(glob)notes.py": "two\n"})
+        prompts = []
+
+        def fake_run(argv, **kwargs):
+            prompts.append(kwargs["input_text"])
+            return subprocess.CompletedProcess(argv, 0, envelope([]), "")
+
+        with mock.patch.object(r, "run", side_effect=fake_run):
+            findings = r.review("o/r", _pr(head=head, base=base), fx.root,
+                                {"timeout_seconds": 300})
+        self.assertEqual(findings, [])
+        self.assertEqual(len(prompts), 1)
+        prompt = prompts[0]
+        self.assertIn(":(glob)notes.py", prompt)
+        self.assertIn("+two", prompt)
+        self.assertIn("ROOT GUIDE", prompt)
+        self.assertIn('path="REVIEW.md"', prompt)
+
+    def test_review_rejects_empty_aggregate_diff_for_review_paths(self):
+        with mock.patch.object(r, "changed_paths", return_value=["a.py"]), \
+                mock.patch.object(r, "_checked_git", return_value="") as git, \
+                mock.patch.object(r, "run") as execute:
+            with self.assertRaises(pr_watch_common.WatchError):
+                r.review("o/r", _pr(), ".", {})
+        git.assert_called_once()
+        execute.assert_not_called()
+
+    def test_split_diff_rejects_empty_text_for_known_paths(self):
+        with self.assertRaises(pr_watch_common.WatchError):
+            r.split_diff_with_paths("", worktree=".", base=BASE_OID, head=OID, names=["a.py"])
+
+
 class RealRepositorySmokeTests(unittest.TestCase):
     """Bind the loader to the real colocated REVIEW.md baseline (#39657 step 2)."""
 
@@ -659,7 +984,7 @@ class RealRepositorySmokeTests(unittest.TestCase):
             self.skipTest("not running inside the Persona checkout")
         base = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
         index = r.build_review_index(ROOT, base)
-        self.assertEqual(len(index.entries), 13, sorted(index.entries))
+        self.assertEqual(len(index.entries), 16, sorted(index.entries))
         self.assertEqual(index.diagnostics, [])
         chains = {
             "web/src/views/ChatView.tsx": ["REVIEW.md", "web/REVIEW.md"],
@@ -675,6 +1000,1012 @@ class RealRepositorySmokeTests(unittest.TestCase):
         bundle = r.build_guide_bundle(ROOT, base, ["web/src/X.tsx"], index=index)
         self.assertEqual([e.relpath for e, _ in bundle.blocks], ["REVIEW.md", "web/REVIEW.md"])
         self.assertEqual(bundle.diagnostics, [])
+
+
+class GuideFailClosedTests(unittest.TestCase):
+    def _entry(self, path="REVIEW.md", oid=OID):
+        return r.ReviewGuideEntry(path, "100644", oid, path.count("/"))
+
+    def _index(self, paths=("REVIEW.md",)):
+        return r.ReviewIndex(entries={path: self._entry(path) for path in paths})
+
+    def test_index_failure_diagnostics_fail_closed(self):
+        for reason in ("index_unavailable", "index_unreadable", "invalid_base"):
+            index = r.ReviewIndex(diagnostics=[r._diagnostic(reason)])
+            with self.assertRaises(pr_watch_common.WatchError):
+                r.build_guide_bundle("/wt", BASE_OID, ["a.py"], index=index)
+
+    def test_build_index_timeout_and_failure_fail_closed(self):
+        with mock.patch.object(r.pr_watch_common, "run",
+                               side_effect=pr_watch_common.WatchError("command timed out after 30s: git")):
+            index = r.build_review_index("/wt", BASE_OID)
+            self.assertIn("index_unavailable", [d["reason"] for d in index.diagnostics])
+            with self.assertRaises(pr_watch_common.WatchError):
+                r.build_guide_bundle("/wt", BASE_OID, ["a.py"], index=index)
+        failed = subprocess.CompletedProcess(["git"], 128, b"", b"fatal")
+        with mock.patch.object(r.pr_watch_common, "run", return_value=failed):
+            index = r.build_review_index("/wt", BASE_OID)
+            self.assertIn("index_unreadable", [d["reason"] for d in index.diagnostics])
+            with self.assertRaises(pr_watch_common.WatchError):
+                r.build_guide_bundle("/wt", BASE_OID, ["a.py"], index=index)
+
+    def test_applicable_invalid_ancestor_entries_fail_closed(self):
+        def record(mode, kind, oid, path):
+            return ("%s %s %s\t" % (mode, kind, oid)).encode() + path.encode() + b"\0"
+
+        cases = [
+            (record("120000", "blob", OID, "REVIEW.md"), ["a.py"]),
+            (record("120000", "blob", OID, "web/REVIEW.md"), ["web/a.ts"]),
+            (record("160000", "commit", OID, "server/REVIEW.md"), ["server/a.go"]),
+            (record("040000", "tree", OID, "web/REVIEW.md"), ["web/a.ts"]),
+            (record("100644", "blob", "c" * 41, "REVIEW.md"), ["a.py"]),
+            (b"100644 blob\tREVIEW.md\0", ["a.py"]),
+        ]
+        for raw, paths in cases:
+            entries, diags = r.parse_review_index(raw)
+            self.assertEqual(entries, {})
+            self.assertTrue(diags)
+            index = r.ReviewIndex(entries=entries, diagnostics=diags)
+            with self.assertRaises(pr_watch_common.WatchError):
+                r.build_guide_bundle("/wt", BASE_OID, paths, index=index)
+
+    def test_unrelated_and_excluded_invalid_entries_are_ignored(self):
+        index = r.ReviewIndex(
+            entries={"REVIEW.md": self._entry()},
+            diagnostics=[
+                r._diagnostic("unsupported_entry_type", "apple/REVIEW.md"),
+                r._diagnostic("unsupported_entry_type", "node_modules/REVIEW.md"),
+                r._diagnostic("unsupported_entry_type", "node_modules/pkg/REVIEW.md"),
+                r._diagnostic("unsupported_entry_type", "vendor/REVIEW.md"),
+                r._diagnostic("unsupported_entry_type", "web/Tests/REVIEW.md"),
+            ])
+        with mock.patch.object(r, "load_guide_entry", return_value=("ROOT", None)):
+            bundle = r.build_guide_bundle(
+                "/wt", BASE_OID,
+                ["web/a.ts", "node_modules/pkg/x.js", "vendor/y.js"], index=index)
+        self.assertEqual([e.relpath for e, _ in bundle.blocks], ["REVIEW.md"])
+
+    def test_excluded_paths_alone_never_fail_on_invalid_guides(self):
+        index = r.ReviewIndex(diagnostics=[
+            r._diagnostic("unsupported_entry_type", "node_modules/pkg/REVIEW.md"),
+            r._diagnostic("empty_guide", "vendor/REVIEW.md"),
+        ])
+        bundle = r.build_guide_bundle("/wt", BASE_OID, ["node_modules/pkg/x.js", "vendor/y.js"],
+                                      index=index)
+        self.assertEqual(bundle.blocks, [])
+
+    def test_root_read_failure_fails_closed_before_model(self):
+        index = self._index()
+        failed = subprocess.CompletedProcess(["git", "cat-file", "-s"], 1, b"", b"")
+        with mock.patch.object(r.pr_watch_common, "run", return_value=failed):
+            with self.assertRaises(pr_watch_common.WatchError):
+                r.build_guide_bundle("/wt", BASE_OID, ["a.py"], index=index)
+
+    def test_any_applicable_load_diagnostic_fails_closed(self):
+        index = self._index()
+        for reason in ("size_unreadable", "bad_size_output", "oversize", "read_failed",
+                       "truncated", "nul_byte", "invalid_utf8", "empty_guide", "cached_skip"):
+            with mock.patch.object(r, "load_guide_entry",
+                                   return_value=("", r._diagnostic(reason, "REVIEW.md"))):
+                with self.assertRaises(pr_watch_common.WatchError, msg=reason):
+                    r.build_guide_bundle("/wt", BASE_OID, ["a.py"], index=index)
+
+    def test_deadline_exhaustion_fails_closed(self):
+        index = self._index()
+        with mock.patch.object(r, "_guide_run", return_value=None):
+            with self.assertRaises(pr_watch_common.WatchError):
+                r.build_guide_bundle("/wt", BASE_OID, ["a.py"], index=index)
+
+    def test_cached_load_failure_still_fails_closed(self):
+        index = self._index()
+        calls = []
+
+        def fake_run(argv, **kwargs):
+            calls.append(list(argv))
+            if argv[:3] == ["git", "cat-file", "-s"]:
+                return subprocess.CompletedProcess(argv, 0, str(r.REVIEW_ROOT_LIMIT + 1).encode() + b"\n", b"")
+            raise AssertionError("must not read blob")
+
+        cache = {}
+        with mock.patch.object(r.pr_watch_common, "run", side_effect=fake_run):
+            text, diag = r.load_guide_entry("/wt", self._entry(), cache=cache)
+            self.assertEqual(text, "")
+            self.assertEqual(diag["reason"], "oversize")
+            with self.assertRaises(pr_watch_common.WatchError):
+                r.build_guide_bundle("/wt", BASE_OID, ["a.py"], index=index, cache=cache)
+        self.assertEqual(len(calls), 1)
+
+
+class RealGuideFailureTests(unittest.TestCase):
+    def _fixture(self):
+        fx = GitFixture(self)
+        fx.init()
+        return fx
+
+    def test_invalid_root_guides_fail_closed_in_real_git(self):
+        cases = {
+            "oversize": b"R" * (r.REVIEW_ROOT_LIMIT + 1),
+            "empty": b"  \n\t\n",
+            "nul": b"root\x00guide",
+            "invalid_utf8": b"root \xff guide",
+        }
+        for name, payload in cases.items():
+            with self.subTest(name):
+                fx = self._fixture()
+                fx.write_bytes("REVIEW.md", payload)
+                fx.write("a.py", "one\n")
+                base = fx.commit({})
+                with self.assertRaises(pr_watch_common.WatchError):
+                    r.build_guide_bundle(fx.root, base, ["a.py"])
+
+    def test_subdir_oversize_fails_closed_in_real_git(self):
+        fx = self._fixture()
+        fx.write("REVIEW.md", "ROOT\n")
+        fx.write_bytes("web/REVIEW.md", b"W" * (r.REVIEW_SUBDIR_LIMIT + 1))
+        fx.write("web/a.ts", "one\n")
+        base = fx.commit({})
+        with self.assertRaises(pr_watch_common.WatchError):
+            r.build_guide_bundle(fx.root, base, ["web/a.ts"])
+
+    def test_expired_deadline_fails_closed_in_real_git(self):
+        import time
+
+        fx = self._fixture()
+        fx.write("REVIEW.md", "ROOT\n")
+        fx.write("a.py", "one\n")
+        base = fx.commit({})
+        index = r.build_review_index(fx.root, base)
+        with self.assertRaises(pr_watch_common.WatchError):
+            r.build_guide_bundle(fx.root, base, ["a.py"], index=index,
+                                 deadline=time.monotonic() - 1)
+
+    def test_symlink_subdir_guide_fails_only_its_subtree(self):
+        fx = self._fixture()
+        fx.write("REVIEW.md", "ROOT\n")
+        fx.write("server/real.md", "real\n")
+        (fx.root / "server/REVIEW.md").symlink_to("real.md")
+        fx.write("apple/X.swift", "one\n")
+        fx.write("server/x.go", "one\n")
+        base = fx.commit({})
+        index = r.build_review_index(fx.root, base)
+        self.assertIn("REVIEW.md", index.entries)
+        self.assertNotIn("server/REVIEW.md", index.entries)
+        with self.assertRaises(pr_watch_common.WatchError):
+            r.build_guide_bundle(fx.root, base, ["server/x.go"], index=index)
+        bundle = r.build_guide_bundle(fx.root, base, ["apple/X.swift"], index=index)
+        self.assertEqual([e.relpath for e, _ in bundle.blocks], ["REVIEW.md"])
+
+    def test_directory_named_review_md_fails_closed(self):
+        fx = self._fixture()
+        fx.write("REVIEW.md", "ROOT\n")
+        fx.write("web/REVIEW.md/inside.md", "not a guide\n")
+        fx.write("web/a.ts", "one\n")
+        base = fx.commit({})
+        index = r.build_review_index(fx.root, base)
+        self.assertTrue(any(d.get("path") == "web/REVIEW.md" for d in index.diagnostics))
+        with self.assertRaises(pr_watch_common.WatchError):
+            r.build_guide_bundle(fx.root, base, ["web/a.ts"], index=index)
+
+    def test_excluded_directory_invalid_guides_are_ignored(self):
+        fx = self._fixture()
+        fx.write("REVIEW.md", "ROOT\n")
+        fx.write_bytes("vendor/REVIEW.md", b"bad \xff guide")
+        fx.write("vendor/real.md", "real\n")
+        (fx.root / "node_modules").mkdir()
+        (fx.root / "node_modules/REVIEW.md").symlink_to("../vendor/real.md")
+        fx.write("vendor/x.js", "one\n")
+        fx.write("node_modules/pkg/x.js", "one\n")
+        base = fx.commit({})
+        index = r.build_review_index(fx.root, base)
+        bundle = r.build_guide_bundle(
+            fx.root, base, ["vendor/x.js", "node_modules/pkg/x.js"], index=index)
+        self.assertEqual([e.relpath for e, _ in bundle.blocks], ["REVIEW.md"])
+
+
+class BudgetSplitTests(unittest.TestCase):
+    def test_multidomain_review_splits_chunks_by_guide_budget_without_truncation(self):
+        fx = GitFixture(self)
+        fx.init()
+        files = {
+            "REVIEW.md": "R" * 6000,
+            "a/REVIEW.md": "A" * 10000,
+            "b/REVIEW.md": "B" * 10000,
+            "c/REVIEW.md": "C" * 10000,
+            "a/x.py": "one\n",
+            "b/x.py": "one\n",
+            "c/x.py": "one\n",
+        }
+        base = fx.commit(files)
+        head = fx.commit({"a/x.py": "two\n", "b/x.py": "two\n", "c/x.py": "two\n"})
+        prompts = []
+
+        def fake_run(argv, **kwargs):
+            prompts.append(kwargs["input_text"])
+            return subprocess.CompletedProcess(argv, 0, envelope([]), "")
+
+        with mock.patch.object(r, "run", side_effect=fake_run):
+            findings = r.review("o/r", _pr(head=head, base=base), fx.root,
+                                {"timeout_seconds": 300})
+        self.assertEqual(findings, [])
+        self.assertEqual(len(prompts), 2)
+        first, second = prompts
+        for guide in ("a/REVIEW.md", "b/REVIEW.md"):
+            self.assertIn('path="%s" depth="1"' % guide, first)
+        self.assertNotIn('path="c/REVIEW.md"', first)
+        self.assertIn('path="REVIEW.md" depth="0"', first)
+        self.assertIn('path="REVIEW.md" depth="0"', second)
+        self.assertIn('path="c/REVIEW.md" depth="1"', second)
+        self.assertNotIn('path="a/REVIEW.md"', second)
+        self.assertIn("A" * 10000, first)
+        self.assertIn("B" * 10000, first)
+        self.assertIn("C" * 10000, second)
+        for prompt in prompts:
+            self.assertNotIn("[review guide truncated", prompt)
+            self.assertNotIn("per-chunk byte budget", prompt)
+
+    def test_single_file_ancestor_chain_over_budget_fails_closed(self):
+        fx = GitFixture(self)
+        fx.init()
+        files = {
+            "REVIEW.md": "R" * 8000,
+            "a/REVIEW.md": "A" * 12000,
+            "a/b/REVIEW.md": "B" * 12000,
+            "a/b/c/REVIEW.md": "C" * 12000,
+            "a/b/c/x.py": "one\n",
+        }
+        base = fx.commit(files)
+        head = fx.commit({"a/b/c/x.py": "two\n"})
+        index = r.build_review_index(fx.root, base)
+        with self.assertRaises(pr_watch_common.WatchError):
+            r.build_guide_bundle(fx.root, base, ["a/b/c/x.py"], index=index)
+        with mock.patch.object(r, "run") as execute:
+            with self.assertRaises(pr_watch_common.WatchError):
+                r.review("o/r", _pr(head=head, base=base), fx.root,
+                         {"timeout_seconds": 300})
+        execute.assert_not_called()
+
+
+class NonUtf8PathTests(unittest.TestCase):
+    def test_changed_paths_rejects_non_utf8_bytes_as_watch_error(self):
+        listed = subprocess.CompletedProcess(
+            ["git", "diff"], 0, b"ok.py\0bad_\xff.py\0", b"")
+        with mock.patch.object(r.pr_watch_common, "run", return_value=listed):
+            with self.assertRaises(pr_watch_common.WatchError) as caught:
+                r.changed_paths("/wt", BASE_OID, OID)
+        self.assertNotIsInstance(caught.exception, UnicodeDecodeError)
+        self.assertIn("UTF-8", str(caught.exception))
+
+    def test_checked_git_rejects_non_utf8_output_as_watch_error(self):
+        diff = subprocess.CompletedProcess([], 0, b"+++ b/bad_\xff.py\n@@ -1 +1 @@\n+x\n", b"")
+        with mock.patch.object(r.pr_watch_common, "run", return_value=diff):
+            with self.assertRaises(pr_watch_common.WatchError):
+                r.changed_lines("/wt", BASE_OID, OID)
+
+    def test_real_git_non_utf8_changed_path_fails_closed(self):
+        fx = GitFixture(self)
+        fx.init()
+        fx.write("a.py", "one\n")
+        base = fx.commit({})
+        # Put a raw non-UTF-8 path in the Git index without creating it on disk
+        # (macOS rejects invalid UTF-8 filenames at the filesystem layer).
+        blob = subprocess.run(["git", "hash-object", "-w", "--stdin"], input=b"new\n",
+                              cwd=fx.root, env=fx.env, check=True, capture_output=True).stdout
+        blob_oid = blob.decode("ascii").strip()
+        subprocess.run([b"git", b"update-index", b"--add", b"--cacheinfo",
+                        ("100644,%s," % blob_oid).encode() + b"bad_\xff.py"],
+                       cwd=fx.root, env=fx.env, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-qm", "bad path"], cwd=fx.root, env=fx.env,
+                       check=True, capture_output=True)
+        head = fx.git("rev-parse", "HEAD").strip()
+        with self.assertRaises(pr_watch_common.WatchError):
+            r.changed_paths(fx.root, base, head)
+        with self.assertRaises(pr_watch_common.WatchError):
+            r.changed_lines(fx.root, base, head)
+        with mock.patch.object(r, "run") as execute:
+            with self.assertRaises(pr_watch_common.WatchError):
+                r.review("o/r", _pr(head=head, base=base), fx.root, {"timeout_seconds": 300})
+        execute.assert_not_called()
+
+    def test_valid_utf8_non_ascii_changed_path_is_accepted(self):
+        fx = GitFixture(self)
+        fx.init()
+        fx.write("caf\u00e9.py", "one\n")
+        base = fx.commit({})
+        fx.write("caf\u00e9.py", "one\ntwo\n")
+        head = fx.commit({})
+        self.assertEqual(r.changed_paths(fx.root, base, head), ["caf\u00e9.py"])
+        self.assertEqual(r.changed_lines(fx.root, base, head), {"caf\u00e9.py": {2}})
+
+
+def _finding(path="a.py", line=1, severity="P1", category="code",
+             summary="defect", suggestion="fix"):
+    return {"path": path, "line": line, "severity": severity, "category": category,
+            "summary": summary, "suggestion": suggestion}
+
+
+def _verdict_envelope(verdict, category="code", reason="checked", **extra):
+    record = {"verdict": verdict, "category": category, "reason": reason}
+    record.update(extra)
+    return json.dumps({"subtype": "success", "is_error": False, "permission_denials": [],
+                       "structured_output": {"findings": [record]}})
+
+
+def _run_pipeline(testcase, stage1, verifier=(), names=("a.py",), chunks=None,
+                  anchors=None, timeout_seconds=60, clock=None, on_call=None):
+    """Run review() with deterministic fake Stage 1 and Stage 2 model responses."""
+    names = list(names)
+    if chunks is None:
+        chunks = [("chunk", tuple(names))]
+    if anchors is None:
+        anchors = {name: set(range(1, 40)) for name in names}
+    calls = []
+    stage1_responses = list(stage1)
+    verifier_responses = list(verifier)
+    counts = {"stage1": 0, "verifier": 0}
+
+    def fake_run(argv, **kwargs):
+        prompt = kwargs["input_text"]
+        kind = "verifier" if r.VERIFIER_PROMPT_MARKER in prompt else "stage1"
+        index = counts[kind]
+        counts[kind] += 1
+        calls.append({"kind": kind, "argv": list(argv), "prompt": prompt,
+                      "timeout": kwargs.get("timeout"), "cwd": kwargs.get("cwd")})
+        if on_call is not None:
+            on_call(kind, index, clock)
+        queue = verifier_responses if kind == "verifier" else stage1_responses
+        response = queue[index] if index < len(queue) else ([] if kind == "stage1" else {"verdict": "confirm"})
+        if isinstance(response, BaseException):
+            raise response
+        if isinstance(response, subprocess.CompletedProcess):
+            return response
+        if kind == "verifier":
+            if isinstance(response, str):
+                return subprocess.CompletedProcess(argv, 0, response, "")
+            return subprocess.CompletedProcess(argv, 0, _verdict_envelope(**response), "")
+        return subprocess.CompletedProcess(argv, 0, envelope(response), "")
+
+    empty_index = r.ReviewIndex()
+    patches = [
+        mock.patch.object(r, "changed_paths", return_value=names),
+        mock.patch.object(r, "_checked_git",
+                          side_effect=["diff", "stat", "\n".join(names)] + ["diff"] * len(names)),
+        mock.patch.object(r, "changed_lines", return_value=anchors),
+        mock.patch.object(r, "split_diff_with_paths", return_value=chunks),
+        mock.patch.object(r, "build_review_index", return_value=empty_index),
+        mock.patch.object(r, "run", side_effect=fake_run),
+    ]
+    if clock is not None:
+        patches.append(mock.patch.object(r.time, "monotonic", side_effect=lambda: clock[0]))
+    for patch in patches:
+        patch.start()
+        testcase.addCleanup(patch.stop)
+    result = r.review("o/r", _pr(), ".", {"timeout_seconds": timeout_seconds})
+    return result, calls
+
+
+class ScanLensRoutingTests(unittest.TestCase):
+    def test_single_domain_paths_route_to_one_lens(self):
+        cases = {
+            "server/internal/foo/bar.go": ("correctness",),
+            "native/app-core/crates/runtime/src/lib.rs": ("correctness",),
+            "web/src/views/X.tsx": ("ux",),
+            "apple/Persona/App/View.swift": ("ux",),
+            "android/app/src/main/java/persona/android/Main.kt": ("ux",),
+            "scripts/test/test_x.py": ("architecture",),
+            "docs/architecture/evolution-guide.md": ("architecture",),
+            "REVIEW.md": ("architecture",),
+            "extensions/demo/README.md": ("architecture",),
+            ".claude/skills/pr-review-merge-loop/SKILL.md": ("architecture",),
+            ".claude/skills/pr-review-merge-loop/scripts/herdr_review.py": ("architecture",),
+            "scripts/operations/test_pr_watch_review.py": ("architecture",),
+            "scripts/operations/test_pr_watch_integration.py": ("architecture",),
+            "scripts/operations/autorelease.py": ("correctness",),
+        }
+        for path, expected in cases.items():
+            self.assertEqual(r.route_path_lenses(path), expected, path)
+            self.assertEqual(r.select_scan_lenses([path]), expected, path)
+
+    def test_high_risk_and_cross_domain_paths_route_multiple_lenses(self):
+        cases = {
+            "server/internal/approval/approval.go": ("correctness", "security"),
+            "server/internal/assistant/secrets/host.go": ("correctness", "security"),
+            "scripts/hooks/merge-pr.sh": ("security", "architecture"),
+            "scripts/operations/pr_watch.py": ("security", "architecture"),
+            "scripts/operations/pr_watch_review.py": ("security", "architecture"),
+            "scripts/operations/pr_watch_common.py": ("security", "architecture"),
+            ".github/workflows/ci.yml": ("security", "architecture"),
+            "schema/core-paths.txt": ("security", "architecture"),
+            "scripts/privacy_check.py": ("security", "architecture"),
+            "spec/ui-governance/slots.json": ("ux", "architecture"),
+            "docs/review/ux-invariants.md": ("ux", "architecture"),
+            "scripts/hooks/sync_review_ux.py": ("ux", "architecture"),
+            "scripts/ci/changed_ratchets.py": ("ux", "architecture"),
+            "server/internal/linktray/service.go": ("correctness", "ux"),
+            "web/REVIEW.md": ("ux", "architecture"),
+            "web/src/views/session/files/Permissions.tsx": ("security", "ux"),
+            "android/app/src/main/java/persona/android/privacy/SafePauseNotice.kt": ("security", "ux"),
+            "extensions/chatgpt-apps/auth.go": ("correctness", "security", "architecture"),
+        }
+        for path, expected in cases.items():
+            self.assertEqual(r.route_path_lenses(path), expected, path)
+
+    def test_cross_domain_path_set_selects_canonical_union(self):
+        self.assertEqual(
+            r.select_scan_lenses(["server/internal/foo/bar.go", "web/src/views/X.tsx"]),
+            ("correctness", "ux"))
+        self.assertEqual(
+            r.select_scan_lenses(["web/src/views/X.tsx", "scripts/test/test_x.py",
+                                  "server/internal/approval/approval.go"]),
+            ("correctness", "security", "ux", "architecture"))
+
+    def test_lockfile_and_generated_paths_route_to_no_lens(self):
+        for path in ("Cargo.lock", "go.sum", "web/package-lock.json", "pnpm-lock.yaml",
+                     "server/x.pb.go", "web/app.min.js", "web/app.min.css"):
+            self.assertEqual(r.route_path_lenses(path), (), path)
+            self.assertEqual(r.select_scan_lenses([path]), (), path)
+        self.assertEqual(r.select_scan_lenses(["Cargo.lock", "server/x.go"]), ("correctness",))
+
+    def test_single_domain_pr_runs_one_lens_without_fan_out(self):
+        result, calls = _run_pipeline(self, [[]], names=("server/x.go",))
+        self.assertEqual(result, [])
+        self.assertEqual([call["kind"] for call in calls], ["stage1"])
+        self.assertIn("correctness specialist scan lens", calls[0]["prompt"])
+        for other in ("security", "ux", "architecture"):
+            self.assertNotIn("%s specialist scan lens" % other, calls[0]["prompt"])
+
+    def test_cross_domain_pr_runs_each_relevant_lens(self):
+        names = ("server/x.go", "web/src/views/X.tsx")
+        result, calls = _run_pipeline(self, [[], []], names=names)
+        self.assertEqual(result, [])
+        self.assertEqual([call["kind"] for call in calls], ["stage1", "stage1"])
+        self.assertIn("correctness specialist scan lens", calls[0]["prompt"])
+        self.assertIn("ux specialist scan lens", calls[1]["prompt"])
+
+    def test_high_risk_path_selects_its_extra_lenses(self):
+        result, calls = _run_pipeline(self, [[], []], names=("scripts/hooks/merge-pr.sh",))
+        self.assertEqual(result, [])
+        self.assertEqual(len(calls), 2)
+        self.assertIn("security specialist scan lens", calls[0]["prompt"])
+        self.assertIn("architecture specialist scan lens", calls[1]["prompt"])
+
+    def test_lockfile_only_pr_makes_no_model_or_verifier_call(self):
+        fx = GitFixture(self)
+        fx.init()
+        fx.commit({"Cargo.lock": "old\n", "server/x.pb.go": "old\n"})
+        base = fx.git("rev-parse", "HEAD").strip()
+        fx.commit({"Cargo.lock": "new\n", "server/x.pb.go": "new\n"})
+        head = fx.git("rev-parse", "HEAD").strip()
+        with mock.patch.object(r, "run") as execute:
+            findings = r.review("o/r", _pr(head=head, base=base), fx.root, {})
+        self.assertEqual(findings, [])
+        execute.assert_not_called()
+
+    def test_routed_lens_keeps_trusted_base_guides_and_never_reads_head(self):
+        fx = GitFixture(self)
+        fx.init()
+        base = fx.commit({"REVIEW.md": "BASE ROOT GUIDE\n",
+                          "web/REVIEW.md": "BASE WEB GUIDE\n",
+                          "web/src/a.tsx": "one\n"})
+        head = fx.commit({"REVIEW.md": "HEAD ROOT GUIDE\n",
+                          "web/REVIEW.md": "HEAD WEB GUIDE\n",
+                          "web/src/a.tsx": "two\n"})
+        prompts = []
+
+        def fake_run(argv, **kwargs):
+            prompts.append(kwargs["input_text"])
+            return subprocess.CompletedProcess(argv, 0, envelope([]), "")
+
+        with mock.patch.object(r, "run", side_effect=fake_run):
+            findings = r.review("o/r", _pr(head=head, base=base), fx.root,
+                                {"timeout_seconds": 300})
+        self.assertEqual(findings, [])
+        self.assertEqual(len(prompts), 2)
+        self.assertTrue(any("ux specialist scan lens" in prompt for prompt in prompts))
+        self.assertTrue(any("architecture specialist scan lens" in prompt for prompt in prompts))
+        for prompt in prompts:
+            guide_section = prompt.split("This is diff chunk", 1)[0]
+            self.assertIn("BASE ROOT GUIDE", guide_section)
+            self.assertIn("BASE WEB GUIDE", guide_section)
+            self.assertNotIn("HEAD ROOT GUIDE", guide_section)
+            self.assertNotIn("HEAD WEB GUIDE", guide_section)
+
+    def test_stage1_prompt_explains_root_cause_merges_at_publication_anchor(self):
+        prompt = r.build_scan_prompt(
+            "example/repository", _pr(), "a" * 40, BASE_OID, "a.py",
+            "diff --git a/a.py b/a.py\n", "", "", 1, 1, "chunk", "correctness")
+        self.assertIn(
+            "so distinct root causes at the same path and line are verified independently in "
+            "Stage 1, Stage 2 and dedupe", prompt)
+        self.assertIn(
+            "findings that still share one publication anchor (path, line, severity) are merged in the "
+            "final ranking step with every distinct analysis kept", prompt)
+        self.assertNotIn("so distinct root causes at the same path and line are not merged", prompt)
+
+
+class AdversarialVerifierTests(unittest.TestCase):
+    def test_clean_pr_makes_zero_verifier_calls(self):
+        result, calls = _run_pipeline(self, [[]])
+        self.assertEqual(result, [])
+        self.assertEqual([call["kind"] for call in calls], ["stage1"])
+
+    def test_p2_only_pr_makes_zero_verifier_calls_and_caps_p2(self):
+        p2s = [_finding(line=index, severity="P2", summary="p2-%d" % index) for index in (1, 2, 3)]
+        result, calls = _run_pipeline(self, [p2s])
+        self.assertEqual([finding["summary"] for finding in result], ["p2-1", "p2-2"])
+        self.assertEqual([call["kind"] for call in calls], ["stage1"])
+
+    def test_confirm_keeps_p1_and_uses_read_only_verifier_flags(self):
+        p1 = _finding(severity="P1", summary="concrete defect", suggestion="fix it")
+        result, calls = _run_pipeline(
+            self, [[p1]], verifier=[{"verdict": "confirm", "category": "code", "reason": "real"}])
+        self.assertEqual(result, [p1])
+        self.assertEqual([call["kind"] for call in calls], ["stage1", "verifier"])
+        verifier = calls[1]
+        self.assertEqual(verifier["argv"][verifier["argv"].index("--tools") + 1], "Read,Grep,Glob")
+        self.assertEqual(verifier["argv"][verifier["argv"].index("--permission-mode") + 1], "plan")
+        self.assertIn("--safe-mode", verifier["argv"])
+        self.assertIn("--strict-mcp-config", verifier["argv"])
+        self.assertIn("a.py", verifier["prompt"])
+        self.assertIn("concrete defect", verifier["prompt"])
+
+    def test_confirm_allows_conservative_code_to_manual_upgrade_and_evidence_refinement(self):
+        p1 = _finding(severity="P1", category="code", summary="old", suggestion="old fix")
+        result, _ = _run_pipeline(
+            self, [[p1]],
+            verifier=[{"verdict": "confirm", "category": "architecture", "reason": "confirmed",
+                       "summary": "refined defect", "suggestion": "refined fix"}])
+        self.assertEqual(result, [_finding(severity="P1", category="architecture",
+                                           summary="refined defect", suggestion="refined fix")])
+
+    def test_confirm_never_downgrades_manual_parking_category_to_repairable(self):
+        for original in r.MANUAL_REPAIR_CATEGORIES:
+            for proposed in r.REPAIRABLE_P1_CATEGORIES:
+                with self.subTest(original=original, proposed=proposed):
+                    p1 = _finding(severity="P1", category=original, summary="manual gap",
+                                  suggestion="stop for maintainers")
+                    result, _ = _run_pipeline(
+                        self, [[p1]],
+                        verifier=[{"verdict": "confirm", "category": proposed, "reason": "confirmed"}])
+                    self.assertEqual(result, [p1])
+
+    def test_confirm_never_changes_manual_parking_category_to_another_manual_one(self):
+        p1 = _finding(severity="P1", category="product", summary="product gap")
+        result, _ = _run_pipeline(
+            self, [[p1]],
+            verifier=[{"verdict": "confirm", "category": "architecture", "reason": "confirmed"}])
+        self.assertEqual(result, [p1])
+
+    def test_downgrade_retains_original_category_for_audit(self):
+        p1 = _finding(severity="P1", category="admission", summary="admission gap")
+        result, _ = _run_pipeline(
+            self, [[p1]],
+            verifier=[{"verdict": "downgrade", "category": "code", "reason": "weak"}])
+        self.assertEqual(result, [_finding(severity="P2", category="admission",
+                                           summary="admission gap")])
+
+    def test_downgrade_becomes_p2_and_counts_toward_p2_cap(self):
+        p1 = _finding(line=1, severity="P1", summary="downgraded")
+        p2a = _finding(line=2, severity="P2", summary="p2-a")
+        p2b = _finding(line=3, severity="P2", summary="p2-b")
+        result, calls = _run_pipeline(
+            self, [[p1, p2a, p2b]],
+            verifier=[{"verdict": "downgrade", "category": "code", "reason": "weak"}])
+        self.assertEqual([call["kind"] for call in calls], ["stage1", "verifier"])
+        self.assertEqual([(f["summary"], f["severity"]) for f in result],
+                         [("downgraded", "P2"), ("p2-a", "P2")])
+
+    def test_downgrade_with_room_is_returned_as_p2(self):
+        p1 = _finding(severity="P1", summary="weak")
+        result, _ = _run_pipeline(
+            self, [[p1]],
+            verifier=[{"verdict": "downgrade", "category": "code", "reason": "no failure path"}])
+        self.assertEqual(result, [_finding(severity="P2", summary="weak")])
+
+    def test_drop_removes_candidate(self):
+        p1 = _finding(severity="P1", summary="false positive")
+        result, calls = _run_pipeline(
+            self, [[p1]],
+            verifier=[{"verdict": "drop", "category": "code", "reason": "disproven by test"}])
+        self.assertEqual(result, [])
+        self.assertEqual([call["kind"] for call in calls], ["stage1", "verifier"])
+
+    def test_invalid_verifier_output_fails_closed_without_dropping_or_default_category(self):
+        p1 = _finding(severity="P1", category="architecture", summary="architecture gap",
+                      suggestion="move to extension")
+        bad_outputs = [
+            "not json",
+            json.dumps({"subtype": "success", "is_error": False, "permission_denials": [],
+                        "structured_output": {"findings": []}}),
+            json.dumps({"subtype": "success", "is_error": False, "permission_denials": [],
+                        "structured_output": {"findings": [{"verdict": "confirm", "reason": "x"}]}}),
+            json.dumps({"subtype": "success", "is_error": False, "permission_denials": [],
+                        "structured_output": {"findings": [{"verdict": "confirm", "category": "other",
+                                                            "reason": "x"}]}}),
+            json.dumps({"subtype": "success", "is_error": False, "permission_denials": [],
+                        "structured_output": {"findings": [{"verdict": "drop", "reason": "x"}]}}),
+            json.dumps({"subtype": "success", "is_error": False, "permission_denials": [],
+                        "structured_output": {"findings": [{"verdict": "downgrade",
+                                                            "category": "code"}]}}),
+            json.dumps({"subtype": "success", "is_error": False, "permission_denials": [],
+                        "structured_output": {"findings": [{"verdict": "maybe",
+                                                            "category": "code", "reason": "x"}]}}),
+            json.dumps({"subtype": "success", "is_error": False, "permission_denials": ["Bash"],
+                        "structured_output": {"findings": [{"verdict": "drop", "category": "code",
+                                                            "reason": "x"}]}}),
+            json.dumps({"subtype": "error", "is_error": True, "permission_denials": [],
+                        "structured_output": {"findings": [{"verdict": "drop", "category": "code",
+                                                            "reason": "x"}]}}),
+        ]
+        for output in bad_outputs:
+            with self.subTest(output=output[:80]):
+                result, calls = _run_pipeline(self, [[p1]], verifier=[output])
+                self.assertEqual(result, [p1])
+                self.assertEqual([call["kind"] for call in calls], ["stage1", "verifier"])
+
+    def test_invalid_output_fails_closed_only_for_affected_candidate(self):
+        first = _finding(line=1, severity="P1", category="architecture", summary="first")
+        second = _finding(line=2, severity="P1", category="test", summary="second")
+        result, calls = _run_pipeline(
+            self, [[first, second]],
+            verifier=["not json",
+                      {"verdict": "confirm", "category": "test", "reason": "verified"}])
+        self.assertEqual(result, [first, second])
+        self.assertEqual([call["kind"] for call in calls], ["stage1", "verifier", "verifier"])
+
+    def test_non_string_verifier_result_fails_closed_only_for_affected_candidate(self):
+        first = _finding(line=1, severity="P1", category="architecture", summary="first")
+        second = _finding(line=2, severity="P1", category="code", summary="second")
+        malformed = json.loads(_verdict_envelope("drop", category="code", reason="x"))
+        malformed["result"] = None
+        for verdict, expected_second in (
+                ("drop", None),
+                ("downgrade", dict(second, severity="P2"))):
+            with self.subTest(verdict=verdict):
+                result, calls = _run_pipeline(
+                    self, [[first, second]],
+                    verifier=[json.dumps(malformed),
+                              {"verdict": verdict, "category": "code", "reason": "checked"}])
+                expected = [first] if expected_second is None else [first, expected_second]
+                self.assertEqual(result, expected)
+                self.assertEqual([call["kind"] for call in calls],
+                                 ["stage1", "verifier", "verifier"])
+
+    def test_verifier_timeout_failure_and_nonzero_exit_fail_closed(self):
+        first = _finding(line=1, severity="P1", summary="first")
+        second = _finding(line=2, severity="P1", summary="second")
+        failures = [
+            pr_watch_common.WatchError("command timed out after 5s: claude"),
+            OSError("verifier unavailable"),
+            subprocess.CompletedProcess(["claude"], 1, "", "error"),
+        ]
+        for failure in failures:
+            with self.subTest(failure=repr(failure)[:80]):
+                result, calls = _run_pipeline(self, [[first, second]], verifier=[failure])
+                self.assertEqual(result, [first, second])
+                self.assertEqual([call["kind"] for call in calls], ["stage1", "verifier"])
+
+    def test_budget_exhaustion_skips_stage2_and_keeps_blocking_candidate(self):
+        p1 = _finding(severity="P1", summary="candidate")
+        clock = [0.0]
+
+        def on_call(kind, index, current):
+            if kind == "stage1":
+                current[0] = 60.0
+
+        result, calls = _run_pipeline(
+            self, [[p1]], verifier=[{"verdict": "drop", "category": "code", "reason": "x"}],
+            timeout_seconds=60, clock=clock, on_call=on_call)
+        self.assertEqual(result, [p1])
+        self.assertEqual([call["kind"] for call in calls], ["stage1"])
+
+    def test_stage2_timeout_shares_deadline_and_retains_candidate(self):
+        p1 = _finding(severity="P1", summary="candidate")
+        clock = [0.0]
+
+        def on_call(kind, index, current):
+            if kind == "stage1":
+                current[0] = 50.0
+            elif kind == "verifier":
+                current[0] = 60.0
+
+        def fake_on_call(kind, index, current):
+            on_call(kind, index, current)
+
+        result, calls = _run_pipeline(
+            self, [[p1]],
+            verifier=[pr_watch_common.WatchError("command timed out after 10s: claude")],
+            timeout_seconds=60, clock=clock, on_call=fake_on_call)
+        self.assertEqual(result, [p1])
+        self.assertEqual([call["kind"] for call in calls], ["stage1", "verifier"])
+        self.assertAlmostEqual(calls[1]["timeout"], 10.0)
+
+    def test_budget_spent_by_first_verification_retains_later_candidates(self):
+        first = _finding(line=1, severity="P1", summary="first")
+        second = _finding(line=2, severity="P1", summary="second")
+        clock = [0.0]
+
+        def on_call(kind, index, current):
+            if kind == "stage1":
+                current[0] = 50.0
+            elif kind == "verifier" and index == 0:
+                current[0] = 60.0
+
+        result, calls = _run_pipeline(
+            self, [[first, second]],
+            verifier=[{"verdict": "confirm", "category": "code", "reason": "ok"}],
+            timeout_seconds=60, clock=clock, on_call=on_call)
+        self.assertEqual(result, [first, second])
+        self.assertEqual([call["kind"] for call in calls], ["stage1", "verifier"])
+
+
+class RankAndDedupeTests(unittest.TestCase):
+    def test_dedupe_across_chunks_keeps_highest_severity_and_fullest_evidence(self):
+        p2 = _finding(line=1, severity="P2", summary="Same defect", suggestion="short")
+        p1 = _finding(line=1, severity="P1", summary="same  defect.", suggestion="much longer suggestion")
+        result, calls = _run_pipeline(
+            self, [[p2], [p1]],
+            chunks=[("c1", ("a.py",)), ("c2", ("a.py",))],
+            verifier=[{"verdict": "confirm", "category": "code", "reason": "confirmed"}])
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["severity"], "P1")
+        self.assertEqual(result[0]["suggestion"], "much longer suggestion")
+        self.assertEqual([call["kind"] for call in calls], ["stage1", "stage1", "verifier"])
+
+    def test_dedupe_same_severity_prefers_more_complete_evidence(self):
+        short = _finding(severity="P1", summary="Same defect", suggestion="short")
+        long = _finding(severity="P1", summary="same defect", suggestion="a much longer correction")
+        deduped = r.dedupe_findings([short, long])
+        self.assertEqual(len(deduped), 1)
+        self.assertEqual(deduped[0]["suggestion"], "a much longer correction")
+
+    def test_dedupe_keeps_manual_parking_category_even_when_code_evidence_is_longer(self):
+        manual = _finding(line=3, severity="P1", category="architecture", summary="Same gap",
+                          suggestion="short")
+        code = _finding(line=3, severity="P1", category="code", summary="same gap.",
+                        suggestion="a much longer code-focused correction that must not erase parking")
+        deduped = r.dedupe_findings([manual, code])
+        self.assertEqual(len(deduped), 1)
+        self.assertEqual(deduped[0]["category"], "architecture")
+        self.assertEqual(deduped[0]["suggestion"], code["suggestion"])
+
+    def test_dedupe_manual_category_priority_is_deterministic(self):
+        product = _finding(line=1, severity="P1", category="product", summary="same")
+        admission = _finding(line=1, severity="P1", category="admission", summary="same")
+        architecture = _finding(line=1, severity="P1", category="architecture", summary="same")
+        for members in ([product, admission, architecture], [architecture, product, admission],
+                        [admission, product, architecture]):
+            with self.subTest(order=[m["category"] for m in members]):
+                self.assertEqual(r.dedupe_findings(members)[0]["category"], "architecture")
+        self.assertEqual(r.dedupe_findings([product, admission])[0]["category"], "admission")
+        self.assertEqual(r.dedupe_findings([product, _finding(line=1, category="code", summary="same")])[0]["category"],
+                         "product")
+
+    def test_dedupe_merges_categories_end_to_end_after_confirmation(self):
+        manual = _finding(line=3, severity="P1", category="architecture", summary="Same gap",
+                          suggestion="short")
+        code = _finding(line=3, severity="P1", category="code", summary="same gap.",
+                        suggestion="a much longer correction")
+        result, _ = _run_pipeline(
+            self, [[manual, code]],
+            verifier=[{"verdict": "confirm", "category": "architecture", "reason": "ok"},
+                      {"verdict": "confirm", "category": "code", "reason": "ok"}])
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["category"], "architecture")
+        self.assertEqual(result[0]["suggestion"], "a much longer correction")
+
+    def test_distinct_root_causes_at_same_path_and_line_merge_for_publication(self):
+        injection = dict(_finding(line=4, severity="P1", summary="validation missing",
+                                  suggestion="use a parameterized query"),
+                         root_cause="sql-injection")
+        traversal = dict(_finding(line=4, severity="P1", summary="validation missing",
+                                  suggestion="canonicalize and confine the path"),
+                         root_cause="path-traversal")
+        ranked = r.rank_findings([injection, traversal], anchors={"a.py": {4}})
+        self.assertEqual(len(ranked), 1)
+        self.assertEqual(set(ranked[0]), {"path", "line", "severity", "category", "summary", "suggestion"})
+        self.assertEqual(ranked[0]["summary"], "validation missing")
+        self.assertEqual(ranked[0]["suggestion"],
+                         "(1) canonicalize and confine the path; (2) use a parameterized query")
+        self.assertNotIn("root_cause", ranked[0])
+
+        result, calls = _run_pipeline(
+            self, [[injection, traversal]],
+            verifier=[{"verdict": "confirm", "category": "code", "reason": "ok"},
+                      {"verdict": "confirm", "category": "code", "reason": "ok"}])
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["suggestion"],
+                         "(1) canonicalize and confine the path; (2) use a parameterized query")
+        self.assertEqual(sum(call["kind"] == "verifier" for call in calls), 2)
+        for item in result:
+            self.assertNotIn("root_cause", item)
+
+    def test_same_anchor_code_and_architecture_root_causes_keep_texts_and_manual_parking(self):
+        code = dict(_finding(line=4, severity="P1", category="code",
+                             summary="missing validation", suggestion="validate input"),
+                    root_cause="validation")
+        architecture = dict(_finding(line=4, severity="P1", category="architecture",
+                                     summary="admission bypass",
+                                     suggestion="route through admission gate"),
+                            root_cause="admission-bypass")
+        ranked = r.rank_findings([code, architecture], anchors={"a.py": {4}})
+        self.assertEqual(len(ranked), 1)
+        item = ranked[0]
+        self.assertEqual(set(item), {"path", "line", "severity", "category", "summary", "suggestion"})
+        self.assertEqual(item["category"], "architecture")
+        self.assertNotIn("root_cause", item)
+        self.assertEqual(item["summary"], "(1) admission bypass; (2) missing validation")
+        self.assertEqual(item["suggestion"],
+                         "(1) route through admission gate; (2) validate input")
+
+        result, calls = _run_pipeline(
+            self, [[code, architecture]],
+            verifier=[{"verdict": "confirm", "category": "code", "reason": "ok"},
+                      {"verdict": "confirm", "category": "architecture", "reason": "ok"}])
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["category"], "architecture")
+        self.assertIn("admission bypass", result[0]["summary"])
+        self.assertIn("missing validation", result[0]["summary"])
+        self.assertIn("route through admission gate", result[0]["suggestion"])
+        self.assertIn("validate input", result[0]["suggestion"])
+        self.assertNotIn("root_cause", result[0])
+        self.assertEqual(sum(call["kind"] == "verifier" for call in calls), 2)
+
+    def test_same_anchor_manual_category_priority_is_deterministic(self):
+        product = dict(_finding(line=1, severity="P1", category="product", summary="product gap",
+                                suggestion="decide product behavior"), root_cause="product")
+        admission = dict(_finding(line=1, severity="P1", category="admission", summary="admission gap",
+                                  suggestion="move to an extension"), root_cause="admission")
+        architecture = dict(_finding(line=1, severity="P1", category="architecture",
+                                     summary="architecture gap", suggestion="redesign"),
+                            root_cause="architecture")
+        for members in ([product, admission, architecture], [architecture, product, admission],
+                        [admission, product, architecture]):
+            with self.subTest(order=[m["category"] for m in members]):
+                ranked = r.rank_findings(members, anchors={"a.py": {1}})
+                self.assertEqual(len(ranked), 1)
+                self.assertEqual(ranked[0]["category"], "architecture")
+                self.assertEqual(ranked[0]["summary"],
+                                 "(1) admission gap; (2) architecture gap; (3) product gap")
+        self.assertEqual(r.rank_findings([product, admission], anchors={"a.py": {1}})[0]["category"],
+                         "admission")
+
+    def test_same_anchor_different_severities_stay_separate(self):
+        p0 = dict(_finding(line=4, severity="P0", category="code", summary="crash", suggestion="guard"),
+                  root_cause="crash")
+        p1 = dict(_finding(line=4, severity="P1", category="architecture", summary="admission gap",
+                           suggestion="redesign"), root_cause="admission")
+        ranked = r.rank_findings([p1, p0], anchors={"a.py": {4}})
+        self.assertEqual([(item["severity"], item["category"], item["summary"]) for item in ranked],
+                         [("P0", "code", "crash"), ("P1", "architecture", "admission gap")])
+        for item in ranked:
+            self.assertNotIn("(1)", item["summary"])
+            self.assertNotIn("(1)", item["suggestion"])
+
+    def test_same_anchor_p2_root_causes_merge_before_p2_cap(self):
+        first = dict(_finding(line=1, severity="P2", summary="note", suggestion="first fix"),
+                     root_cause="first")
+        second = dict(_finding(line=1, severity="P2", summary="note", suggestion="second fix"),
+                      root_cause="second")
+        other = _finding(line=2, severity="P2", summary="other", suggestion="other fix")
+        ranked = r.rank_findings([first, second, other], anchors={"a.py": {1, 2}}, limit=1)
+        self.assertEqual(len(ranked), 1)
+        self.assertEqual(ranked[0]["line"], 1)
+        self.assertEqual(ranked[0]["summary"], "note")
+        self.assertEqual(ranked[0]["suggestion"], "(1) first fix; (2) second fix")
+
+    def test_same_root_cause_dedupes_across_lenses_even_with_different_summary(self):
+        first = dict(_finding(path="server/internal/approval/approval.go", line=2, severity="P1",
+                              summary="approval bypass", suggestion="require approval"),
+                     root_cause="approval-bypass")
+        second = dict(_finding(path="server/internal/approval/approval.go", line=2, severity="P1",
+                               summary="missing approval gate", suggestion="enforce approval"),
+                      root_cause="approval-bypass")
+        result, calls = _run_pipeline(
+            self, [[first], [second]], names=("server/internal/approval/approval.go",),
+            verifier=[{"verdict": "confirm", "category": "code", "reason": "ok"},
+                      {"verdict": "confirm", "category": "code", "reason": "ok"}])
+        self.assertEqual(len(result), 1)
+        self.assertNotIn("root_cause", result[0])
+        self.assertEqual(sum(call["kind"] == "stage1" for call in calls), 2)
+        self.assertEqual(sum(call["kind"] == "verifier" for call in calls), 2)
+
+    def test_root_cause_is_optional_and_validated_in_stage1_output(self):
+        anchored = {"a.py": {1}}
+        finding = dict(_finding(), root_cause="  sql-injection  ")
+        parsed = r.parse_result(envelope([finding]), anchored)
+        self.assertEqual(parsed[0]["root_cause"], "sql-injection")
+        with self.assertRaises(pr_watch_common.WatchError):
+            r.parse_result(envelope([dict(_finding(), root_cause="   ")]), anchored)
+        with self.assertRaises(pr_watch_common.WatchError):
+            r.parse_result(envelope([dict(_finding(), root_cause=7)]), anchored)
+
+    def test_parse_result_rejects_non_string_result_field(self):
+        finding = _finding()
+        anchors = {"a.py": {1}}
+        for value in (None, 7, 1.5, True, [], {}, ["text"]):
+            with self.subTest(value=repr(value)):
+                payload = json.loads(envelope([finding]))
+                payload["result"] = value
+                with self.assertRaises(pr_watch_common.WatchError):
+                    r.parse_result(json.dumps(payload), anchors)
+        oversized = json.loads(envelope([finding]))
+        oversized["result"] = "x" * 240_001
+        with self.assertRaises(pr_watch_common.WatchError):
+            r.parse_result(json.dumps(oversized), anchors)
+        self.assertEqual(r.parse_result(envelope([finding]), anchors)[0]["summary"], finding["summary"])
+
+    def test_parse_verification_rejects_non_string_result_field(self):
+        valid = _verdict_envelope("confirm", category="code", reason="checked")
+        for value in (None, 7, 1.5, True, [], {}, ["text"]):
+            with self.subTest(value=repr(value)):
+                payload = json.loads(valid)
+                payload["result"] = value
+                with self.assertRaises(pr_watch_common.WatchError):
+                    r.parse_verification(json.dumps(payload))
+        oversized = json.loads(valid)
+        oversized["result"] = "x" * 240_001
+        with self.assertRaises(pr_watch_common.WatchError):
+            r.parse_verification(json.dumps(oversized))
+        self.assertEqual(r.parse_verification(valid)["verdict"], "confirm")
+
+    def test_rank_orders_p0_p1_p2_deterministically_and_caps_p2(self):
+        findings = [
+            _finding(line=1, severity="P2", summary="p2-a"),
+            _finding(line=2, severity="P1", summary="p1-a"),
+            _finding(line=3, severity="P2", summary="p2-b"),
+            _finding(line=4, severity="P0", summary="p0-a"),
+            _finding(line=5, severity="P2", summary="p2-c"),
+            _finding(line=6, severity="P1", summary="p1-b"),
+        ]
+        ranked = r.rank_findings(findings)
+        self.assertEqual([finding["summary"] for finding in ranked],
+                         ["p0-a", "p1-a", "p1-b", "p2-a", "p2-b"])
+        self.assertEqual(ranked, r.rank_findings(list(reversed(findings))))
+
+    def test_review_returns_deterministic_severity_order(self):
+        p2 = _finding(line=1, severity="P2", summary="p2")
+        p1 = _finding(line=2, severity="P1", summary="p1")
+        p0 = _finding(line=3, severity="P0", summary="p0")
+        result, _ = _run_pipeline(
+            self, [[p2, p1, p0]],
+            verifier=[{"verdict": "confirm", "category": "code", "reason": "ok"},
+                      {"verdict": "confirm", "category": "code", "reason": "ok"}])
+        self.assertEqual([finding["severity"] for finding in result], ["P0", "P1", "P2"])
+
+    def test_rank_rejects_unanchored_or_schema_invalid_findings(self):
+        anchors = {"a.py": {1}}
+        with self.assertRaises(pr_watch_common.WatchError):
+            r.rank_findings([_finding(line=2)], anchors=anchors)
+        with self.assertRaises(pr_watch_common.WatchError):
+            r.rank_findings([_finding(category="other")], anchors=anchors)
+        extra = dict(_finding(), lens="correctness")
+        with self.assertRaises(pr_watch_common.WatchError):
+            r.rank_findings([extra], anchors=anchors)
+        missing = {key: value for key, value in _finding().items() if key != "suggestion"}
+        with self.assertRaises(pr_watch_common.WatchError):
+            r.rank_findings([missing], anchors=anchors)
+
+    def test_cross_lens_duplicate_is_deduped_after_confirmation(self):
+        p1 = _finding(path="server/internal/approval/approval.go", line=2, severity="P1",
+                      summary="approval bypass", suggestion="require approval")
+        result, calls = _run_pipeline(
+            self, [[p1], [p1]], names=("server/internal/approval/approval.go",),
+            verifier=[{"verdict": "confirm", "category": "code", "reason": "ok"},
+                      {"verdict": "confirm", "category": "code", "reason": "ok"}])
+        self.assertEqual(result, [p1])
+        stage1 = [call for call in calls if call["kind"] == "stage1"]
+        self.assertEqual(len(stage1), 2)
+        self.assertIn("correctness specialist scan lens", stage1[0]["prompt"])
+        self.assertIn("security specialist scan lens", stage1[1]["prompt"])
+        self.assertEqual(sum(call["kind"] == "verifier" for call in calls), 2)
+
+    def test_confirmed_finding_keeps_exact_published_schema_and_category(self):
+        p1 = _finding(severity="P1", category="architecture", summary="architecture gap")
+        result, _ = _run_pipeline(
+            self, [[p1]],
+            verifier=[{"verdict": "confirm", "category": "architecture", "reason": "confirmed"}])
+        self.assertEqual(result, [p1])
+        self.assertEqual(set(result[0]), {"path", "line", "severity", "category", "summary", "suggestion"})
 
 
 def _pr(head="a" * 40, base=BASE_OID):

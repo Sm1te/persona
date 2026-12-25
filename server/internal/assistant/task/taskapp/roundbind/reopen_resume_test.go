@@ -3,12 +3,14 @@ package roundbind
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
+	"pgregory.net/rapid"
 )
 
 func TestEffectiveReopenedWork(t *testing.T) {
@@ -256,27 +258,27 @@ func TestCanReconcileStoppedResumedAndLastSendAfterReview(t *testing.T) {
 	turnEndedAfterSend := sendAfter.Add(10 * time.Second)
 
 	// Send before resumed_at + done report after resumed_at: allowed (production RV9 shape).
-	if !CanReconcileStoppedResumed(&resumed, true, "done", doneAt, sendBefore, t0, false) {
+	if !CanReconcileStoppedResumed(&resumed, true, "done", doneAt, sendBefore, t0, false, false) {
 		t.Fatal("send before resumed_at must not block reconciliation")
 	}
 	// Delivered send AFTER resumed_at with no subsequent turn end: refused (M1c / RV5d), even if checkCoversResumed.
-	if CanReconcileStoppedResumed(&resumed, true, "done", doneAt, sendAfter, t0, true) {
+	if CanReconcileStoppedResumed(&resumed, true, "done", doneAt, sendAfter, t0, true, false) {
 		t.Fatal("delivered send after resumed_at must keep refusal until next turn ends")
 	}
 	// Once a turn ends after that send: allowed again.
-	if !CanReconcileStoppedResumed(&resumed, true, "done", doneAt, sendAfter, turnEndedAfterSend, false) {
+	if !CanReconcileStoppedResumed(&resumed, true, "done", doneAt, sendAfter, turnEndedAfterSend, false, false) {
 		t.Fatal("turn end after delivered send must lift send hold")
 	}
 	// No done report and start was heard without covering check: refused.
-	if CanReconcileStoppedResumed(&resumed, true, "", time.Time{}, time.Time{}, t0, false) {
+	if CanReconcileStoppedResumed(&resumed, true, "", time.Time{}, time.Time{}, t0, false, false) {
 		t.Fatal("heard start without done report or covering check must stay refused")
 	}
 	// Heard start with persisted check.verdict=done covering resumed_at: allowed.
-	if !CanReconcileStoppedResumed(&resumed, true, "done", t0, sendBefore, t0, true) {
+	if !CanReconcileStoppedResumed(&resumed, true, "done", t0, sendBefore, t0, true, false) {
 		t.Fatal("covering done check must allow reconciliation even with heard start and older done report")
 	}
 	// Unheard start with no post-resumed send: allowed.
-	if !CanReconcileStoppedResumed(&resumed, false, "", time.Time{}, sendBefore, t0, false) {
+	if !CanReconcileStoppedResumed(&resumed, false, "", time.Time{}, sendBefore, t0, false, false) {
 		t.Fatal("unheard start without post-resumed send should allow reconciliation")
 	}
 	// CheckCoversResumed verifies verdict=="done" (or verdict=="not_done" once delivery merged) and both checkAt & workSince >= resumedAt.
@@ -633,7 +635,7 @@ func TestDispatchRecoveredTurnAndReconcileStoppedResumed(t *testing.T) {
 	reachedCalled := false
 	sendAfter := resumed.Add(5 * time.Second)
 	ReconcileStoppedResumed(resumed, "done", resumed.Add(2*time.Second), true, true, false, t0, true, false, false, false, false, true, resumed.Add(3*time.Second), &sendAfter, t0, nil,
-		func() (bool, bool) { reachedCalled = true; return false, true },
+		func() (bool, bool, bool) { reachedCalled = true; return false, true, false },
 		func() { t.Fatal("must not finish when send after checkAt/resumed_at is unresolved") },
 		func() { t.Fatal("must not recover when send after checkAt/resumed_at is unresolved") })
 	if reachedCalled {
@@ -642,61 +644,11 @@ func TestDispatchRecoveredTurnAndReconcileStoppedResumed(t *testing.T) {
 	// When checkAt is strictly after followedUpAt (follow-up sent before check), reconciliation proceeds.
 	finishedAfterMergedCheck := false
 	ReconcileStoppedResumed(resumed, "", time.Time{}, false, false, false, time.Time{}, false, false, false, false, false, true, sendAfter.Add(time.Minute), &sendAfter, t0, nil,
-		func() (bool, bool) { return false, true },
+		func() (bool, bool, bool) { return false, true, false },
 		func() { finishedAfterMergedCheck = true },
 		func() { t.Fatal("expected finish when no live agents remain") })
 	if !finishedAfterMergedCheck {
 		t.Fatal("expected finish when checkAt > followedUpAt and archived agent is gone")
-	}
-}
-
-func TestCheckStaleAccept(t *testing.T) {
-	errWork := errors.New("working")
-	errRef := errors.New("refused")
-
-	// Neither resumed nor suppressed compaction work: skips activeWorking probe entirely.
-	probed := false
-	if err := CheckStaleAccept(false, false, true, func() bool { probed = true; return true }, nil, func() error { return errWork }, nil, nil); err != nil || probed {
-		t.Fatalf("ordinary task: err=%v probed=%v", err, probed)
-	}
-
-	// Suppressed compaction list edge with active working row: refuses accept (M1a).
-	confirmed := false
-	if err := CheckStaleAccept(false, true, true, func() bool { return true }, func() bool { confirmed = true; return true }, func() error { return errWork }, nil, nil); err != errWork || confirmed {
-		t.Fatalf("suppressed while working: err=%v confirmed=%v", err, confirmed)
-	}
-
-	// Suppressed compaction list edge when transcript verification fails closed: stays refused.
-	if err := CheckStaleAccept(false, true, true, func() bool { return false }, func() bool { return false }, func() error { return errWork }, nil, nil); err != errWork {
-		t.Fatalf("suppressed unconfirmed idle: err=%v, want errWork", err)
-	}
-
-	// Suppressed compaction list edge once confirmed idle: allows accept.
-	if err := CheckStaleAccept(false, true, true, func() bool { return false }, func() bool { confirmed = true; return true }, func() error { return errWork }, nil, nil); err != nil || !confirmed {
-		t.Fatalf("suppressed after confirmed idle: err=%v confirmed=%v", err, confirmed)
-	}
-
-	// Resumed round with active working row: refuses without reconciling.
-	reconciled := false
-	if err := CheckStaleAccept(true, false, true, func() bool { return true }, nil, func() error { return errWork }, func() error { return errRef }, func() { reconciled = true }); err != errWork || reconciled {
-		t.Fatalf("resumed while working: err=%v reconciled=%v", err, reconciled)
-	}
-
-	// Resumed round with allowReconcile=false (in-lock check): refuses without calling reconcile.
-	if err := CheckStaleAccept(true, false, false, func() bool { return false }, nil, func() error { return errWork }, func() error { return errRef }, func() { reconciled = true }); err != errRef || reconciled {
-		t.Fatalf("in-lock resumed check: err=%v reconciled=%v, want errRef/false", err, reconciled)
-	}
-
-	// Resumed round with stopped row: reconciles and re-evaluates refusal.
-	calls := 0
-	if err := CheckStaleAccept(true, false, true, func() bool { return false }, nil, func() error { return errWork }, func() error {
-		calls++
-		if calls == 1 {
-			return errRef
-		}
-		return nil
-	}, func() { reconciled = true }); err != nil || !reconciled || calls != 2 {
-		t.Fatalf("resumed reconciled: err=%v reconciled=%v calls=%d", err, reconciled, calls)
 	}
 }
 
@@ -830,4 +782,277 @@ func TestProofCacheLifecycle(t *testing.T) {
 	if pc.Gen("box") != gen+1 || pc.HasRows() || pc.ResumedSeen("todo_1", conn, row, conn, gen) {
 		t.Fatal("InvalidateMachine must bump generation and drop proofs")
 	}
+}
+
+func TestUnlistedIndicesMatchesSessionAliases(t *testing.T) {
+	row := proto.Session{MachineID: "box", SessionID: "canonical-1"}
+	row.SetAliases([]string{"pane-1"})
+	active := [][2]string{{"box", "pane-1"}, {"box", "missing-2"}}
+	got := UnlistedIndices(len(active), func(i int) (string, string) { return active[i][0], active[i][1] }, []proto.Session{row})
+	if len(got) != 1 || got[0] != 1 {
+		t.Fatalf("UnlistedIndices = %v, want [1]", got)
+	}
+}
+
+func TestResumedTurnHasNoNewWork(t *testing.T) {
+	tDone := time.Date(2026, 12, 20, 11, 31, 24, 0, time.UTC)
+	tJudged := tDone.Add(5 * time.Second)
+	tReview := tDone.Add(2*time.Minute + 17*time.Second)
+	tResumed := tDone.Add(11*time.Minute + 57*time.Second)
+
+	closedItems := []proto.Item{
+		{ID: "u1", Role: "user", Kind: proto.KindText, Text: "Do work", TS: tDone.Add(-2 * time.Minute)},
+		{ID: "a1", Role: "assistant", Kind: proto.KindText, Text: "Done.", TS: tDone.Add(-time.Second)},
+		{ID: "turn-1#turn_duration", Role: "system", Kind: "turn_duration", TS: tDone,
+			TurnDuration: &proto.TurnDuration{DurationMS: 1000, Source: "agy_turn_end"}},
+	}
+	withCompact := append(slices.Clone(closedItems), proto.Item{
+		ID: "c1", Role: "system", Kind: proto.KindNotice, Text: transcript.CompactedNotice, TS: tResumed,
+	})
+	openItems := append(slices.Clone(closedItems), proto.Item{
+		ID: "u2", Role: "user", Kind: proto.KindText, Text: "One more thing", TS: tResumed.Add(time.Second),
+	})
+
+	// PriorRoundBoundary ignores reviews at/after resumedAt.
+	if got := PriorRoundBoundary(tResumed, tJudged, 2, func(i int) time.Time {
+		return []time.Time{tReview, tResumed.Add(time.Minute)}[i]
+	}); !got.Equal(tReview) {
+		t.Fatalf("PriorRoundBoundary = %v, want %v", got, tReview)
+	}
+
+	// UnjudgedResumedLedger flags unjudged resumed/post-boundary turns, not pre-review old turns.
+	if !UnjudgedResumedLedger(tResumed, tReview, true, true, false, tResumed, tResumed.Add(time.Second), 0, false) {
+		t.Fatal("unjudged resumed turn must be flagged")
+	}
+	if !UnjudgedResumedLedger(tResumed, tReview, true, true, false, tDone, tReview.Add(time.Second), 1, false) {
+		t.Fatal("unjudged post-review turn must be flagged")
+	}
+	if UnjudgedResumedLedger(tResumed, tReview, true, true, false, tDone.Add(-time.Minute), tDone, 1, false) {
+		t.Fatal("pre-review failed-judge turn already answered by prior review must not be flagged as unjudged resumed round")
+	}
+
+	// IsSupervisorReviewBoundary accepts supervisor/owner reviews and rejects system/agent-written ones.
+	if !IsSupervisorReviewBoundary("", "parked", "", "external_event", "", "", "main0001", false, false, false) {
+		t.Fatal("supervisor park review must count as boundary")
+	}
+	if !IsSupervisorReviewBoundary("", "needs_user", "priority", "", "", "Supervisor escalation note\nSee details above", "", false, false, false) {
+		t.Fatal("real supervisor needs_user priority review must count as boundary")
+	}
+	for _, tc := range []struct {
+		name                                                       string
+		by, verdict, whyOwner, waitingOn, outwardPrev, note, recBy string
+		automatic, agentWait, handoff                              bool
+	}{
+		{"closeout_park", "closeout", "parked", "", "external_event", "", "", "", true, false, false},
+		{"todo_wait_park", "todo_wait", "parked", "", "external_event", "", "", "", false, false, false},
+		{"system_timed_out", "system", "timed_out", "", "", "", "", "", false, false, false},
+		{"auto_review_rework", "reviewer", "rework", "", "", "", "", "", false, false, false},
+		{"schedule_check_by", "schedule_check", "needs_user", "priority", "", "", "Check: nothing new\nrun_1", "", false, false, false},
+		{"schedule_check_legacy", "", "needs_user", "priority", "", "", "Check: nothing new for 2 runs\nrun_abc123", "", false, false, false},
+		{"agent_watch", "", "parked", "", "external_event", "", "", "agent:wrk-1", false, false, false},
+		{"agent_wait_until", "", "parked", "", "external_event", "", "", "", false, true, false},
+		{"todo_handoff", "", "parked", "", "todo_handoff", "", "", "", false, false, true},
+		{"outbound_commitment", "", "needs_user", "", "", "pending_review", "outward-promise:r1", "", false, false, false},
+	} {
+		if IsSupervisorReviewBoundary(tc.by, tc.verdict, tc.whyOwner, tc.waitingOn, tc.outwardPrev, tc.note, tc.recBy, tc.automatic, tc.agentWait, tc.handoff) {
+			t.Fatalf("%s must not count as supervisor review boundary", tc.name)
+		}
+	}
+
+	// 1. Clean ledger match (including trailing compaction notice at resumedAt).
+	if !ResumedTurnHasNoNewWork(tResumed, nil, tReview, false, time.Time{},
+		true, true, true, "turn-1#turn_duration", tDone, false, false, withCompact,
+		true, false, true, false, "turn-1#turn_duration", tDone, true, tJudged, false, RoundStart{}) {
+		t.Fatal("clean ledger match with trailing compaction notice must prove no new work")
+	}
+
+	// 2. Matched ledger turn taken up before a supervisor review boundary (hub clock <= hub clock).
+	if !ResumedTurnHasNoNewWork(tResumed, nil, tReview, false, time.Time{},
+		true, true, true, "turn-1#turn_duration", tDone, false, false, closedItems,
+		true, false, true, false, "turn-1#turn_duration", tDone, false, time.Time{}, false, RoundStart{}) {
+		t.Fatal("ledger-matched turn recorded before supervisor review must prove no new work")
+	}
+
+	// 3. Empty ledger with equal round-start baseline (RoundStart.Earlier) must NOT alone permit accept.
+	if ResumedTurnHasNoNewWork(tResumed, nil, tReview, false, time.Time{},
+		true, true, true, "turn-1#turn_duration", tDone, false, false, closedItems,
+		false, false, false, false, "", time.Time{}, false, time.Time{}, false,
+		RoundStart{end: "turn-1#turn_duration", base: "turn-1#turn_duration", known: true}) {
+		t.Fatal("equal round-start baseline without a ledger match must not authorize accept")
+	}
+
+	// 4. Empty ledger + no round base must refuse even when node timestamps look earlier than review.
+	if ResumedTurnHasNoNewWork(tResumed, nil, tReview, false, time.Time{},
+		true, true, true, "turn-1#turn_duration", tDone, false, false, closedItems,
+		false, false, false, false, "", time.Time{}, false, time.Time{}, false, RoundStart{}) {
+		t.Fatal("missing ledger and round base must not infer no-new-work from node timestamps")
+	}
+
+	// 5. Refuses on new turn at/after resumedAt, open turn, awaiting answer, interrupted turn, or ledger/round-base mismatch.
+	if ResumedTurnHasNoNewWork(tResumed, nil, tReview, false, time.Time{},
+		true, true, true, "turn-2#turn_duration", tResumed.Add(time.Second), false, false, closedItems,
+		true, false, true, false, "turn-1#turn_duration", tDone, true, tJudged, false, RoundStart{}) {
+		t.Fatal("new closed turn after resumedAt must refuse")
+	}
+	if ResumedTurnHasNoNewWork(tResumed, nil, tReview, false, time.Time{},
+		true, true, true, "turn-2#turn_duration", tResumed.Add(-500*time.Millisecond), false, false, closedItems,
+		true, false, true, false, "turn-1#turn_duration", tDone, true, tJudged, false, RoundStart{}) {
+		t.Fatal("different turn key with slow clock must refuse")
+	}
+	if ResumedTurnHasNoNewWork(tResumed, nil, tReview, false, time.Time{},
+		true, true, true, "turn-1#turn_duration", tDone, false, false, openItems,
+		true, false, true, false, "turn-1#turn_duration", tDone, true, tJudged, false, RoundStart{}) {
+		t.Fatal("open turn after closed turn must refuse")
+	}
+	if ResumedTurnHasNoNewWork(tResumed, nil, tReview, false, time.Time{},
+		true, true, true, "turn-1#turn_duration", tDone, false, true, closedItems,
+		true, false, true, false, "turn-1#turn_duration", tDone, true, tJudged, false, RoundStart{}) {
+		t.Fatal("interrupted turn must refuse")
+	}
+	if ResumedTurnHasNoNewWork(tResumed, nil, tReview, false, time.Time{},
+		true, false, true, "reply:a1", tDone, false, false, closedItems[:2],
+		false, false, false, false, "", time.Time{}, false, time.Time{}, false, RoundStart{}) {
+		t.Fatal("native-end runtime without turn_duration and without ledger match must refuse")
+	}
+	if ResumedTurnHasNoNewWork(tResumed, nil, tReview, false, time.Time{},
+		true, true, true, "turn-2#turn_duration", tDone, false, false, closedItems,
+		false, false, false, false, "", time.Time{}, false, time.Time{}, false, RoundStart{end: "turn-2#turn_duration", base: "turn-1#turn_duration", known: true}) {
+		t.Fatal("roundStart.Counts() must refuse")
+	}
+
+	// 6. RoundBases.Of matches session aliases.
+	var rb RoundBases
+	rb.loaded = true
+	rb.tasks = map[string]roundTask{
+		"todo-1": {Links: []roundBase{{Machine: "box", Session: "pane-1", End: "turn-1", At: tReview}}},
+	}
+	_, baseOf := rb.Of(t.Context(), nil, "todo-1")
+	aliased := proto.Session{MachineID: "box", SessionID: "canon-1"}
+	aliased.SetAliases([]string{"pane-1"})
+	if end, at, ok := baseOf(aliased); !ok || end != "turn-1" || !at.Equal(tReview) {
+		t.Fatalf("RoundBases.Of alias lookup = (%q, %v, %v), want (turn-1, %v, true)", end, at, ok, tReview)
+	}
+
+	// 7. RecoveredPeersBlockClear allows never-ran and pre-resumed interrupted peers, blocks counted/post-resumed peers.
+	primary := proto.Session{MachineID: "box", SessionID: "primary"}
+	peer := proto.Session{MachineID: "box", SessionID: "peer"}
+	oldStop := []proto.Item{
+		{ID: "u-p", Role: "user", Kind: proto.KindText, Text: "help", TS: tDone.Add(-time.Minute)},
+		{ID: "stop-p", Role: "system", Kind: proto.KindNotice, Text: transcript.InterruptedNotice, TS: tDone},
+	}
+	if RecoveredPeersBlockClear([]proto.Session{primary, peer}, primary, tResumed, false, time.Time{}, nil,
+		func(proto.Session) ([]proto.Item, bool, string, time.Time, bool, bool, bool) {
+			return nil, true, "", time.Time{}, false, false, false
+		}) {
+		t.Fatal("readable empty peer transcript must not block")
+	}
+	if RecoveredPeersBlockClear([]proto.Session{primary, peer}, primary, tResumed, false, time.Time{}, nil,
+		func(proto.Session) ([]proto.Item, bool, string, time.Time, bool, bool, bool) {
+			return oldStop, true, "stop-p", tDone, true, false, true
+		}) {
+		t.Fatal("peer interrupted before resumedAt must not block")
+	}
+	if !RecoveredPeersBlockClear([]proto.Session{primary, peer}, primary, tResumed, false, time.Time{}, nil,
+		func(proto.Session) ([]proto.Item, bool, string, time.Time, bool, bool, bool) {
+			return oldStop, true, "stop-p", tResumed.Add(time.Second), true, false, true
+		}) {
+		t.Fatal("peer interrupted after resumedAt must block")
+	}
+	if !RecoveredPeersBlockClear([]proto.Session{primary, peer}, primary, tResumed, false, time.Time{},
+		func(proto.Session, string) (bool, RoundStart) {
+			return false, RoundStart{end: "peer-2", base: "peer-1", known: true}
+		},
+		func(proto.Session) ([]proto.Item, bool, string, time.Time, bool, bool, bool) {
+			return closedItems, true, "peer-2", tDone, true, false, false
+		}) {
+		t.Fatal("peer with roundStart.Counts() must block even with older node timestamps")
+	}
+}
+
+func TestReviewNoNewWorkStaleProof(t *testing.T) {
+	at := time.Now()
+	row := proto.Session{MachineID: "box", SessionID: "worker", Status: proto.StatusIdle, State: proto.StateIdle, UpdatedAt: at, Rev: 1}
+	checked := false
+	check, blocked := ReviewNoNewWork(t.Context(), at, nil, time.Time{}, 0, nil, nil, time.Time{}, nil, true, at,
+		false, false, false, false, false, "", "", "", time.Time{}, time.Time{}, time.Time{}, 0, false, 1,
+		func(int) (string, string, time.Time) { return row.MachineID, row.SessionID, at },
+		func(context.Context, string) ([]proto.Session, map[string]bool, bool, error) {
+			return []proto.Session{row}, nil, true, nil
+		},
+		func(string, string) (proto.Session, bool, error) { return row, true, nil },
+		func(string) bool { return true }, func(string) (uint64, time.Time) { return 1, at }, func(string) int { return 0 },
+		func(proto.Session) bool { return false }, nil, func([]proto.Session, proto.Session) bool { return true },
+		func(proto.Session) ([]proto.Item, bool, string, time.Time, bool, bool, bool, bool) {
+			return []proto.Item{{ID: "end", Kind: "turn_duration", TS: at}}, true, "end", at, true, false, false, false
+		}, nil, nil, func(proto.Session, string) (bool, RoundStart) { return false, RoundStart{} },
+		func() bool { checked = true; return false })
+	if !checked || check != nil || !blocked {
+		t.Fatalf("task rechecked=%v, recheck returned=%v, blocked=%v", checked, check != nil, blocked)
+	}
+}
+
+func TestCanReconcileStoppedResumedProperty(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		base := time.Unix(100, 0)
+		var resumed *time.Time
+		if rapid.Bool().Draw(t, "resumed") {
+			resumed = &base
+		}
+		heard := rapid.Bool().Draw(t, "heard")
+		absent := rapid.Bool().Draw(t, "confirmedAbsent")
+		covered := rapid.Bool().Draw(t, "check")
+		kind := rapid.SampledFrom([]string{"", "progress", "done"}).Draw(t, "kind")
+		progress := rapid.IntRange(-1, 1).Draw(t, "progress")
+		send := rapid.IntRange(-1, 1).Draw(t, "send")
+		end := rapid.IntRange(-1, 2).Draw(t, "end")
+		at := func(offset int) time.Time { return base.Add(time.Duration(offset)) }
+		got := CanReconcileStoppedResumed(resumed, heard, kind, at(progress), at(send), at(end), covered, absent)
+		want := resumed != nil && (send <= 0 || end > send) && (!heard || absent || covered || kind == "done" && progress >= 0)
+		if got != want {
+			t.Fatalf("reconcile = %v, want %v", got, want)
+		}
+	})
+}
+
+func TestUnconfirmedStartAtAcceptWrite(t *testing.T) {
+	var markers map[string]string
+	pending := func() bool {
+		_, ok := AccessStringFlag(true, false, &markers, "task", "", false, nil)
+		return ok
+	}
+	stopped, err := CheckStaleAcceptWithFallback(false, pending(), true, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The list-only start persisted an empty turn key between precheck and write.
+	SetStringFlag(&markers, "task", "", true)
+	if AcceptWriteRefusal("task", true, pending(), nil, stopped, nil) == nil {
+		t.Fatal("accepted a list-only start that arrived after precheck")
+	}
+}
+
+func TestAcceptWriteRefusalProperty(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		open := rapid.Bool().Draw(t, "open")
+		pending := rapid.Bool().Draw(t, "pending")
+		var resumed *time.Time
+		if rapid.Bool().Draw(t, "resumed") {
+			at := time.Unix(1, 0)
+			resumed = &at
+		}
+		proof := rapid.SampledFrom([]string{"none", "expired", "current"}).Draw(t, "proof")
+		var stopped func() bool
+		if proof != "none" {
+			stopped = func() bool { return proof == "current" }
+		}
+		var ledgerErr error
+		if rapid.Bool().Draw(t, "unjudged") {
+			ledgerErr = errors.New("unjudged")
+		}
+		err := AcceptWriteRefusal("task", open, pending, resumed, stopped, func() error { return ledgerErr })
+		want := open && (pending || resumed != nil && proof != "current" && ledgerErr != nil)
+		if (err != nil) != want {
+			t.Fatalf("write refusal = %v, want blocked=%v", err, want)
+		}
+	})
 }

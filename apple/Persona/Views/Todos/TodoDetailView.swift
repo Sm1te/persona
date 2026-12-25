@@ -46,7 +46,7 @@ struct TodoDetailView: View {
         // no restores read (UserDefaults, P2): a restore only takes a to-do out of Shelved, never into Just finished; the
         // sessions as they are now, not watched (an action, AllSessionsReadersTests)
         let lookup = TodosLogic.makeSessionLookup(model.sessionsNow)
-        let superseded = TodoTriageLogic.supersededFailedStarts(store.todos, now: .now, views: store.views).contains(todo.id)
+        let superseded = store.supersededFailedStarts(now: .now).contains(todo.id)
         let t = TodoTriageLogic.triage(todo, lookup: lookup, now: .now,
                                        superseded: superseded,
                                        calendar: TodoCalendar.userCalendar, view: store.views[todo.id])
@@ -203,16 +203,16 @@ struct TodoDetailView: View {
         }()
         let hasActiveSubtasks = rolledSubtaskState != nil
         let view = store.views[todo.id]
-        let supersededTarget: TodoSupersededTarget? = (todo.failedToStart || view?.isSuperseded == true)
+        let supersededTarget: TodoSupersededTarget? = (todo.failedToStart(view: view, lookup: lookup) || todo.isSuperseded(view: view))
             ? TodoTriageLogic.supersededFailedStartTargets(store.todos, now: .now, views: store.views)[todo.id]
             : nil
         let supersededInfo = TodoTriageLogic.supersededSummary(
             view: view,
-            superseded: supersededTarget != nil,
+            superseded: todo.isSuperseded(view: view) || supersededTarget != nil,
             target: supersededTarget,
             titleOf: { store.byID[$0]?.title }
         )
-        let rawStatus = TodosLogic.todoStatus(todo, lookup: lookup)
+        let rawStatus = TodosLogic.todoStatus(todo, lookup: lookup, view: view)
         let computedStatus: TaskState = (rawStatus == .notStarted && hasActiveSubtasks) ? (rolledSubtaskState ?? .working) : rawStatus
         let status: TaskState = supersededInfo != nil ? .done : computedStatus
         let activeAgents = todo.agents.filter { $0.releasedAt == nil }
@@ -697,7 +697,8 @@ struct TodoDetailView: View {
         let open = TodoTriageLogic.checksAsOpen(todo, among: { store.todos }, lookup: { lookup }, now: .now,
                                                 views: store.views)
         let state = tasks.state(todo)
-        let canRetry = open && state == .failed && !(todo.origin ?? "").isEmpty
+        let canRetry = open && (state == .failed || todo.hasFollowUpStartDiagnostic(view: store.views[todo.id], lookup: lookup))
+            && !(todo.origin ?? "").isEmpty
         let instead = canRetry ? tasks.retryLauncher(todo, features: model.hubFeatures) : nil
         let doneProminent = Self.completionProminent(open: open, state: state, canRetry: canRetry, hasActiveSubtasks: hasActiveSubtasks)
         let busy = tasks.busyRetries.contains(todo.id)

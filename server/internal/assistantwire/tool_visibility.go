@@ -127,6 +127,9 @@ func (d ToolVisibilityDecision) Filter(tools []proto.Tool, canonicalName func(st
 // VisibilityOnly skips catalog work on an attributed local call whose decision needs to be checked.
 type MCPToolsQuery struct {
 	CatalogOnly bool `json:"catalog_only,omitempty"` // Request just the visible catalog digest and discovery metadata.
+	// IdleSendCheck marks the CatalogOnly query a node makes before each message to an idle process (#40169). For it,
+	// the phones' tools the hub listed moments ago are recent enough; the rest of the catalog is still worked out.
+	IdleSendCheck bool `json:"idle_send_check,omitempty"`
 	// These caller fields are explicit on the wire, including for an unattributed non-assistant caller.
 	SessionID       wireids.SessionID `json:"session_id"`
 	Assistant       bool              `json:"assistant"`
@@ -177,6 +180,12 @@ type MCPToolsReply struct {
 	// CodeModeLevel is the V2 capability projection. Older peers ignore it and
 	// continue using CodeMode's boolean compatibility projection.
 	CodeModeLevel CodeModeLevel `json:"code_mode_level,omitempty"`
+	// CodeModeWriteTools lists the visible tools accepted by code_exec requestWrite.
+	// Absent means an older manager; a non-nil empty list means no write target.
+	CodeModeWriteTools *[]string `json:"code_mode_write_tools,omitempty"`
+	// CodeModePlanTools is the part of that list plan.add accepts. Absent means a
+	// manager that does not announce it separately.
+	CodeModePlanTools *[]string `json:"code_mode_plan_tools,omitempty"`
 	// SOTABudgets carries the manager's saved compact-surface byte budgets; absent keeps the shipped defaults.
 	SOTABudgets    *SOTAToolBudgets        `json:"sota_budgets,omitempty"`
 	Error          MCPDiscoveryFailure     `json:"error,omitempty"`

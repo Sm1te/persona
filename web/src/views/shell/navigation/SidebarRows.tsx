@@ -1,8 +1,9 @@
 import { useRpgRoleIcons } from "../../../ui/RpgRoleIcon";
 // The sidebar's rows: Persona's main conversation, the pinned heading, a page's row, an agent's row and the personal
 // agents. Imports only SidebarParts among the sidebar's files.
-import { lazy, Suspense, createContext, memo, useCallback, useContext, useMemo, useRef, useState, useSyncExternalStore, type ComponentPropsWithRef, type ReactNode } from "react";
+import { lazy, Suspense, createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentPropsWithRef, type ReactNode } from "react";
 import { formatList, t } from "../../../i18n";
+import { agentRoute, agentRowOpen, takeDraftAlong } from "../../../lib/agent-bot";
 import { awaitsReply, justFinished, sessionSource, sourceName } from "../../../lib/agent-groups";
 import { arrangeSessions, isDefaultView, refreshAgentSessions, removeSection, togglePin, totalUnread, updateAgentPrefs, useAgentList, useAgentPrefs, type AgentSession } from "../../../lib/agents";
 import { stateCount, stateName } from "../../../lib/state-labels";
@@ -26,6 +27,7 @@ import { getFeedState } from "../../../lib/feed";
 import { isBackgroundSupervisor } from "../../../lib/background-supervisor";
 import { conversationTitle } from "../../../lib/conversations";
 import { hasFinePointer } from "../../../lib/viewport";
+import { countUse } from "../../../lib/ui-placement-activation";
 import { prefetchSessionItems } from "../../../lib/early-reads";
 import { draftLine, rowLine } from "../../../lib/row-line";
 import { usageLimitLabel } from "../../../lib/usage-limit";
@@ -56,14 +58,17 @@ import { rowDetail, useAgentDetails } from "../../../lib/context-usage";
 import { ContextUsageBar } from "../../../ui/ContextUsageBar";
 import { CodingAgentAvatar } from "../../../ui/CodingAgentAvatar";
 import { AgentAvatar } from "../../agents/AgentAvatar";
+import { BotRow } from "../../agents/BotRow";
 import { useFolded } from "../../../lib/use-folded";
 import { ariaKeyshortcuts, formatChord } from "../../../lib/shortcuts";
+import { botChatKey, botRowKey, holdSidebarScroll } from "../../../lib/sidebar-api";
+import { useSidebarLocateContext } from "../../../lib/sidebar-locate";
 import { PagedSessionList, usePagedListChunk } from "../../agents/paged-list";
 import { useAccountGroups } from "../../agents/account-groups";
 import { runtimeIdentity } from "../../../lib/runtime-list";
 import { heldSeen } from "../../../lib/seen-outbox";
 import { heldLaunchWorking, launchForSession } from "../../../lib/launch-handoff";
-import { childRollup } from "../../../lib/child-sessions";
+import { childRollup, sessionRowKey } from "../../../lib/child-sessions";
 import { foldedRow, ownRow } from "../../../lib/folded-rows";
 import { rowCards } from "../../../lib/supervisor-held";
 import { countSides, foldedStateWith, hubSides, unreadSides } from "../../../lib/side-fold";
@@ -85,8 +90,9 @@ import { spaceLabel } from "../../../lib/space-name";
 import { useAgentSelection } from "../../../lib/agent-selection-context";
 import { directionHint, type LeaderCounts } from "../../../lib/direction-names";
 import type { ConversationSubtaskStatus } from "../../../lib/conversation-subtask-status";
-import { conversationMachineProps, renderConversationRowDecorations, useConversationRowDisplay } from "./ConversationRowDecorations";
+import { conversationMachineProps, renderConversationRowDecorations, renderConversationTodoTag, useConversationRowDisplay } from "./ConversationRowDecorations";
 import {
+  NAV_CONVERSATION_ROW_DIRECTION_BADGE,
   NAV_CONVERSATION_ROW_MACHINE,
   NAV_CONVERSATION_ROW_ORIGIN,
   NAV_CONVERSATION_ROW_SECONDARY_HINTS,
@@ -228,7 +234,7 @@ export const PersonaRow = memo(function PersonaRow({ active, go, main, chord, wa
 
 /** A subgroup title with a tally for folded rows and optional scope help when expanded. */
 const SUB_HEADING_TYPE = "text-[11px] font-semibold text-ink-3";
-export function SubHeading({ label, folded, onToggle, help, tally }: { label: string; folded?: boolean; onToggle?: () => void; help?: string; tally?: ReactNode }) {
+export function SubHeading({ label, folded, onToggle, help, tally, action, trailing }: { label: string; folded?: boolean; onToggle?: () => void; help?: string; tally?: ReactNode; action?: ReactNode; trailing?: ReactNode }) {
   return (
     <div data-conv-heading="" className="flex items-center gap-1 px-2 py-0.5">
       <div role="heading" aria-level={3} className={cx("min-w-0 flex-1", !onToggle && "truncate", SUB_HEADING_TYPE)}>
@@ -241,6 +247,7 @@ export function SubHeading({ label, folded, onToggle, help, tally }: { label: st
       </div>
       {tally}
       {!folded && help && <InfoTip name={label} text={help} className="justify-end [@media(pointer:coarse)]:size-11 [@media(pointer:coarse)]:justify-center" />}
+      {trailing ?? action}
     </div>
   );
 }
@@ -277,10 +284,17 @@ function stripeOf(st: string, phase: string, working: boolean): Stripe {
 }
 
 export const NavRow = memo(function NavRow(props: NavRowProps) {
-  const { k, reg, hover, active, to, go, title, onMenu, menuLabel, placementId } = props;
+  const { k, reg, hover, active, to, go: rawGo, title, onMenu, menuLabel, placementId } = props;
   const inFill = useContext(InGroupFill);
   // one ref for the row's life, so a re-render does not let go of it and register it again (useGlide's reg)
   const ref = useMemo(() => reg(k), [reg, k]);
+  const go: GoFn = (target, open) => {
+    const h = rawGo(target, open);
+    return (e) => {
+      if (placementId === "core/navigation.sidebar-history" || placementId === "core/navigation.sidebar-terminal") countUse(placementId);
+      h(e);
+    };
+  };
   const link = (
     <a
       ref={ref}
@@ -540,6 +554,8 @@ type SessionRowProps = { spawned?: boolean; menuLabel?: string; /** The mark at 
   alignDirectionEnd?: boolean;
   /** Allow dragging this eligible Lark-originated conversation from Persona chats into Agents (#37843). */
   moveToAgents?: boolean;
+  /** Running now (#16898): draw the herdr tab name on its own line above the Agent session name. */
+  stackPrefix?: boolean;
   /** What waits on you here when the list counts it itself, in place of the row's own cards: the main chat's count also
    *  takes in what is asked of you outside it, as on its sidebar row (PersonaRow `badge`). */
   waiting?: number };
@@ -588,7 +604,7 @@ function RowTitleEditor({ session, title, onDone }: { session: Session; title: s
   );
 }
 
-export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, hover, active, to: rawTo, go, tab, tabFallback, label, prefix, prefixClass, arrangeId, groupRowId, hint, hintFull, host, showState = true, showTodoTag, onMenu, menuLabel = t("sidebar.agent_actions"), endRoom, icon = "chat", workingMark = false, subtask, keepTrailing = false, hideTitleDetail, leading, directionId, subline, onRowClick, hasPopover = false, popoverOpen = false, hintAction, pinned = false, isDirection = false, noNativeDrag = false, background, taskChats, alignDirectionEnd = false, moveToAgents = false, waiting }: SessionRowProps) {
+export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, hover, active, to: rawTo, go, tab, tabFallback, label, prefix, prefixClass, arrangeId, groupRowId, hint, hintFull, host, showState = true, showTodoTag, onMenu, menuLabel = t("sidebar.agent_actions"), endRoom, icon = "chat", workingMark = false, subtask, keepTrailing = false, hideTitleDetail, leading, directionId, subline, onRowClick, hasPopover = false, popoverOpen = false, hintAction, pinned = false, isDirection = false, noNativeDrag = false, background, taskChats, alignDirectionEnd = false, moveToAgents = false, stackPrefix = false, waiting }: SessionRowProps) {
   // a parent of child sessions in its folded state (#5120): one of them waiting makes it need you, one working makes it
   // work; the rows of the paged list come as the hub sends them, the other lists' folded already (lib/folded-rows.ts)
   // its side sessions' part from their rows when an open chat holds them (#7944): a side seen here shows at once
@@ -674,7 +690,7 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
   // (the Agents page, wide) keep it at the end.
   const hoverCard = useContext(InSidebarRoot);
   const tabIdentity = associatedTab && !hoverCard ? t("sidebar.tab_named", { label: associatedTab }) : "";
-  const tail = [hintFull ? hint : "", tabIdentity || structuralTabHint].filter(Boolean).join(" · ");
+  const tail = [hintFull ? hint : "", stackPrefix ? "" : tabIdentity || structuralTabHint].filter(Boolean).join(" · ");
   // Settings › Appearance › show details on agent rows (#2430): a second line under an agent's title — folder · model · context · age
   const details = useAgentDetails();
   const withDetail = details && showState && !s.assistant;
@@ -814,10 +830,18 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
   const timeGiveWay = "@max-[250px]:hidden";
   // Conversation origin icons (fork / Feishu / task) sit right after the title text so short timestamps never leave a gap.
   const hasInlineOrigin = Boolean((isConvRow ? rowDisplay.originMark : movedLark) && origin);
+  // The direction target icon joins the same inline title group on conversation rows (#40373): it must hug the title and
+  // origin mark instead of drifting beside the variable-width timestamp / subtask column.
+  const hasInlineDirection = Boolean(isConvRow && rowDisplay.directionBadge && isDirection);
+  const hasInlineTitleMark = hasInlineOrigin || hasInlineDirection;
+  // With an inline mark the title stays content-sized (`min-w-0`); below the 264px give-way the marks hide and the title
+  // grows to fill the row so the right-hand timestamp / count column stays pinned to R0.
+  const inlineTitleClass = hasInlineTitleMark ? "min-w-0 @max-[264px]:flex-1" : "flex-1";
   // a tab's name or a pane's code (#2, perf) after the title, not before it: the title is what a row is read by. A long
   // title no longer squeezes the name away (the owner, 2026-12-02): the name keeps its width up to 40% of the line,
-  // truncated past that, and the title gives way
-  const after = prefix ? <span className={cx(prefixClass, "shrink-0")} style={{ maxWidth: "40%" }}>{prefix}</span> : null;
+  // truncated past that, and the title gives way. In stacked mode (#16898), the tab name sits on its own line above.
+  const stackedTab = stackPrefix && prefix ? <span data-herdr-tab-line title={prefix} className={prefixClass}>{prefix}</span> : null;
+  const after = !stackPrefix && prefix ? <span className={cx(prefixClass, "shrink-0")} style={{ maxWidth: "40%" }}>{prefix}</span> : null;
   // the title, or while it is renamed in place (#36309) the field in its place
   const named = (className: string) => editing
     ? <RowTitleEditor session={row} title={displayTitle} onDone={() => setEditing(false)} />
@@ -1069,7 +1093,8 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
           workflow's start and end, so the mark does not fade in again */}
       {holdSides && <HoldSides mid={row.machine_id} sid={row.session_id} />}
       {ultra || detail.length > 0 || stall || undelivered || style !== "list" || (thin && subline) || !thin && (workflow || line || sideLine || childLine || plan) ? (
-        <span className={cx("flex flex-col", hasInlineOrigin ? "min-w-0" : "flex-1", titleMin, titleFirst)}>
+        <span className={cx("flex flex-col", inlineTitleClass, titleMin, titleFirst)}>
+          {stackedTab}
           {ultra ? (
             <span className="flex min-w-0 items-center gap-1">
               {named(cx("min-w-0 truncate text-[13px]", active ? "font-medium text-ink" : "text-ink-2", st === "unread" && !active && !usageLimitLabel(s) && "font-medium text-ink"))}
@@ -1155,14 +1180,19 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
       ) : keepTrailing ? (
         // a lead's name reads as a row, even with nothing second to say. Drawn here, in place of the plain title,
         // so the name shows once (it was drawn twice, "Per… Per…"). An unread reply takes the Agent rows' unread weight (#13425)
-        named(cx(hasInlineOrigin ? "min-w-0" : "flex-1", "truncate text-meta", titleMin, titleFirst, active || unread ? "font-medium text-ink" : "text-ink-2"))
+        named(cx(inlineTitleClass, "truncate text-meta", titleMin, titleFirst, active || unread ? "font-medium text-ink" : "text-ink-2"))
       ) : after ? (
-        <span className={cx("flex items-baseline gap-1.5", hasInlineOrigin ? "min-w-0" : "flex-1", titleMin, titleFirst)}>
+        <span className={cx("flex items-baseline gap-1.5", inlineTitleClass, titleMin, titleFirst)}>
           {named(cx("min-w-0 truncate text-meta", active ? "font-medium text-ink" : st === "offline" ? "text-ink-3" : "text-ink", ((st === "unread" && !usageLimitLabel(s)) || st === "needs_you") && !active && "font-medium text-ink"))}
           {after}
         </span>
+      ) : stackedTab ? (
+        <span className={cx("flex flex-col", inlineTitleClass, titleMin, titleFirst)}>
+          {stackedTab}
+          {named(cx("min-w-0 truncate text-meta", active ? "font-medium text-ink" : st === "offline" ? "text-ink-3" : "text-ink", ((st === "unread" && !usageLimitLabel(s)) || st === "needs_you") && !active && "font-medium text-ink"))}
+        </span>
       ) : (
-        named(cx(hasInlineOrigin ? "min-w-0" : "flex-1", "truncate text-meta", titleMin, titleFirst, active ? "font-medium text-ink" : st === "offline" ? "text-ink-3" : "text-ink", ((st === "unread" && !usageLimitLabel(s)) || st === "needs_you") && !active && "font-medium text-ink"))
+        named(cx(inlineTitleClass, "truncate text-meta", titleMin, titleFirst, active ? "font-medium text-ink" : st === "offline" ? "text-ink-3" : "text-ink", ((st === "unread" && !usageLimitLabel(s)) || st === "needs_you") && !active && "font-medium text-ink"))
       )}
       {/* while the title is a field (#36309) it has the row's room up to the ⋯: what follows the title steps aside until it is done */}
       {!editing && (
@@ -1172,14 +1202,34 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
               origin={origin}
               size={isConvRow ? 14 : 16}
               placementId={NAV_CONVERSATION_ROW_ORIGIN}
-              className={cx(isConvRow ? "-ml-1 mr-auto" : aside, asideItemsGiveWay)}
+              className={cx(
+                isConvRow ? "-ml-1" : aside,
+                // Only the last inline title mark owns the auto right margin; with the direction mark present it takes over.
+                isConvRow && !hasInlineDirection && "mr-auto",
+                asideItemsGiveWay,
+              )}
               session={s}
             />
           )}
+          {hasInlineDirection && (
+            <span
+              data-direction-indicator=""
+              data-ui-placement={NAV_CONVERSATION_ROW_DIRECTION_BADGE}
+              title={t("sidebar.direction_badge")}
+              aria-label={t("sidebar.direction_badge")}
+              className={cx("inline-flex shrink-0 items-center text-ink-3", "-ml-1 mr-auto", asideItemsGiveWay)}
+            >
+              <Icon name="target" size={11} stroke={1.9} />
+            </span>
+          )}
           {host && <span className={cx("shrink-0 rounded bg-hover px-1 text-[10px] leading-4 text-ink-3", aside, asideItemsGiveWay)}>{host}</span>}
-          {renderConversationRowDecorations({
-            rowDisplay, isDirection, todo: showTodoTag && !thin ? s.todo : undefined, className: cx(aside, asideItemsGiveWay),
-          })}
+          {isConvRow
+            ? renderConversationTodoTag({
+                rowDisplay, todo: showTodoTag && !thin ? s.todo : undefined, className: cx(aside, asideItemsGiveWay),
+              })
+            : renderConversationRowDecorations({
+                rowDisplay, isDirection, todo: showTodoTag && !thin ? s.todo : undefined, className: cx(aside, asideItemsGiveWay),
+              })}
           {(!isConvRow || rowDisplay.secondaryHints) && pinned && <Icon name="pin" size={10} stroke={2} className={cx("shrink-0 text-ink-3", aside, asideItemsGiveWay)} />}
           {(!isConvRow || rowDisplay.machineBadge) && execMachine && (
             <span
@@ -1338,22 +1388,32 @@ export const PersonalAgents = memo(function PersonalAgents(props: { reg: RegFn; 
 });
 
 function BoundedPersonalAgents({ reg, hover, activeKey, go }: { reg: RegFn; hover: (k: string | null) => void; activeKey: string; go: GoFn }) {
+  const locateCtx = useSidebarLocateContext();
   const prefs = useAgentPrefs();
   const [rowMenu, setRowMenu] = useState<{ s: AgentSession; el: HTMLElement } | null>(null);
   const onMenu = useCallback((s: AgentSession, el: HTMLElement) => setRowMenu({ s, el }), []);
-  const [folded, toggle] = useFolded("personal-agents", false, { holds: activeKey.startsWith("a:") });
   const page = useSyncExternalStore(personalSessions.subscribe, personalSessions.getSnapshot, personalSessions.getSnapshot);
   const going = useGoingIds();
+  const hasRow = useCallback((key: string) => page.loaded && page.rows.some((s) => !going.has(s.id) && agentRowOpen(s, key)), [page.loaded, page.rows, going]);
+  const hasRowRef = useRef(hasRow);
+  hasRowRef.current = hasRow;
+  const registerFallback = locateCtx.registerFallback;
+  useEffect(() => registerFallback?.((key) => hasRowRef.current(key)), [registerFallback]);
+  const locateBotKey = locateCtx.request ? botChatKey(locateCtx.request.key) : null;
+  const locatingBot = Boolean(locateBotKey && hasRow(locateBotKey));
+  const [folded, toggle] = useFolded("personal-agents", false, { holds: activeKey.startsWith("a:") || locatingBot });
   const accounts = useAccountGroups();
   if (!page.loaded || !page.rows.some((s) => !going.has(s.id))) return null;
+  const isOpen = (s: AgentSession) => agentRowOpen(s, locateBotKey ?? activeKey);
   return <Section top title={t("sidebar.personal_agents")} folded={folded} onToggle={toggle} right={<GroupCount n={page.total} label={t("sidebar.agent_count", { count: page.total })} />}>
-    {!folded && <PagedSessionList root={personalSessions} path="/agents/sessions" identity={personalIdentity} compare={personalOrder} event="agents" personal label={accounts.label} accountMark={accounts.accountMark}
-      renderRow={(s) => (going.has(s.id) ? null : <AgentRow s={s} reg={reg} hover={hover} active={activeKey === `a:${s.id}`} go={go} pinned={prefs.pins.includes(s.id)} onMenu={onMenu} />)} />}
+    {!folded && <PagedSessionList root={personalSessions} path="/agents/sessions" identity={personalIdentity} compare={personalOrder} event="agents" personal label={accounts.label} accountMark={accounts.accountMark} isOpen={isOpen} locating={locatingBot}
+      renderRow={(s) => (going.has(s.id) ? null : <AgentRow s={s} reg={reg} hover={hover} active={agentRowOpen(s, activeKey)} go={go} pinned={prefs.pins.includes(s.id)} onMenu={onMenu} />)} />}
     {rowMenu && <Suspense fallback={null}><PersonalAgentMenu anchor={rowMenu.el} onClose={() => setRowMenu(null)} prefs={prefs} session={rowMenu.s} /></Suspense>}
   </Section>;
 }
 
 const LegacyPersonalAgents = memo(function LegacyPersonalAgents({ reg, hover, activeKey, go }: { reg: RegFn; hover: (k: string | null) => void; activeKey: string; go: GoFn }) {
+  const locateCtx = useSidebarLocateContext();
   const { sessions: listed, loaded, error } = useAgentList();
   // a row removed here leaves at once, before the hub's re-pull
   const going = useGoingIds();
@@ -1369,16 +1429,23 @@ const LegacyPersonalAgents = memo(function LegacyPersonalAgents({ reg, hover, ac
     }
   };
   const prefs = useAgentPrefs();
-  const [folded, toggle] = useFolded("personal-agents", false, { holds: activeKey.startsWith("a:") });
   const [q, setQ] = useState("");
   const [searching, setSearching] = useState(false);
   const [all, setAll] = useState<Record<string, boolean>>({});
+  const groups = useMemo(() => (loaded && sessions.length ? arrangeSessions(sessions, prefs, q) : []), [loaded, sessions, prefs, q]);
+  const hasRow = useCallback((key: string) => groups.some((g) => g.sessions.some((s) => agentRowOpen(s, key))), [groups]);
+  const hasRowRef = useRef(hasRow);
+  hasRowRef.current = hasRow;
+  const registerFallback = locateCtx.registerFallback;
+  useEffect(() => registerFallback?.((key) => hasRowRef.current(key)), [registerFallback]);
+  const locateBotKey = locateCtx.request ? botChatKey(locateCtx.request.key) : null;
+  const locatingBot = Boolean(locateBotKey && hasRow(locateBotKey));
+  const [folded, toggle] = useFolded("personal-agents", false, { holds: activeKey.startsWith("a:") || locatingBot });
   const menu = useMenu();
   const [rowMenu, setRowMenu] = useState<{ s: AgentSession; el: HTMLElement } | null>(null);
   // the same function on every render, so the memoized rows skip a re-render
   const onRowMenu = useCallback((s: AgentSession, el: HTMLElement) => setRowMenu({ s, el }), []);
   if (!loaded || !sessions.length) return null;
-  const groups = arrangeSessions(sessions, prefs, q);
   const unread = totalUnread(sessions);
   const providers = [...new Set(sessions.map((s) => s.provider))];
   const filtered = !isDefaultView(prefs) || !!q;
@@ -1433,7 +1500,7 @@ const LegacyPersonalAgents = memo(function LegacyPersonalAgents({ reg, hover, ac
       {loaded && !error && !groups.length && <p className={NOTE}>{t("sidebar.no_match")}</p>}
       {groups.map((g) => {
         const more = !q && !all[g.key] && g.key !== "pinned" && g.sessions.length > 5;
-        const isOpen = (s: AgentSession) => activeKey === `a:${s.id}`;
+        const isOpen = (s: AgentSession) => agentRowOpen(s, locateBotKey ?? activeKey);
         const rows = more ? firstAndCurrent(g.sessions, 5, isOpen) : g.sessions;
         const sec = sectionOf(g.key);
         return (
@@ -1469,9 +1536,21 @@ const LegacyPersonalAgents = memo(function LegacyPersonalAgents({ reg, hover, ac
 // memoized (props by identity: `s` is kept while the agent is unchanged, the functions are stable)
 export const AgentRow = memo(function AgentRow({ s, reg, hover, active, go, pinned, onMenu }: { s: AgentSession; reg: RegFn; hover: (k: string | null) => void; active: boolean; go: GoFn; pinned: boolean; onMenu: (s: AgentSession, el: HTMLElement) => void }) {
   const k = `a:${s.id}`;
+  // a bot whose chat the hub names opens that chat (#41197), which may have a row of its own in the Agents list
+  const to = agentRoute(s);
+  const chat = to.name === "session" ? to : undefined;
+  const chatKey = chat && sessionRowKey(chat.mid, chat.sid);
   // one ref for the row's life, so a re-render does not let go of it and register it again (useGlide's reg)
-  const regRow = useMemo(() => reg(k), [reg, k]);
-  const to: Route = { name: "agents", id: s.id };
+  const regRow = useMemo(() => {
+    const row = reg(k), asChat = chatKey && reg(botRowKey(chatKey));
+    return asChat ? (el: HTMLElement | null) => { row(el); asChat(el); } : row;
+  }, [reg, k, chatKey]);
+  const alongToChat = () => {
+    if (chat) takeDraftAlong(s.id, chat);
+    if (chatKey) holdSidebarScroll(chatKey); // the sidebar stays as it is under the pointer
+    return false; // the row's route opens as any other's
+  };
+  const rowDisplay = useConversationRowDisplay();
   const unread = s.unreadCount > 0;
   const title = s.title || t("lib-format.untitled_session");
   return (
@@ -1482,7 +1561,10 @@ export const AgentRow = memo(function AgentRow({ s, reg, hover, active, go, pinn
       <a
         ref={regRow}
         href={href(to)}
-        onClick={go(to)}
+        onPointerDown={chat && ((e) => {
+          if (e.button === 0 && !active && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) prefetchSessionItems(chat.mid, chat.sid);
+        })}
+        onClick={go(to, alongToChat)}
         {...sidebarRowHover(() => ({ title, agent: s }))}
         onMouseEnter={() => hover(k)}
         onFocus={() => hover(k)}
@@ -1490,9 +1572,13 @@ export const AgentRow = memo(function AgentRow({ s, reg, hover, active, go, pinn
         aria-current={active ? "page" : undefined}
         className={cx(NAV_ROW_CLASS, "transition-transform duration-100 active:scale-[0.98] [@media(hover:none)]:pr-11", active && cx(CURRENT_ROW, "pr-7"))}
       >
-        <AgentAvatar s={s} size={16} />
-        <span className={cx("min-w-0 flex-1 truncate text-[13px]", active || unread ? "font-medium text-ink" : "text-ink-2")}>{title}</span>
-        {unread && <span className={cx("flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-field px-1 text-[10px] font-semibold text-ink-2 tabular-nums", !active && "group-hover/row:invisible")}>{s.unreadCount}</span>}
+        {s.bot ? <BotRow s={s} open={active} ring="canvas" line={rowDisplay.secondaryHints} time={rowDisplay.timestamp} placementId={NAV_CONVERSATION_ROW_SECONDARY_HINTS} timePlacementId={NAV_CONVERSATION_ROW_TIMESTAMP} /> : (
+          <>
+            <AgentAvatar s={s} size={16} />
+            <span className={cx("min-w-0 flex-1 truncate text-[13px]", active || unread ? "font-medium text-ink" : "text-ink-2")}>{title}</span>
+            {unread && <span className={cx("flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-field px-1 text-[10px] font-semibold text-ink-2 tabular-nums", !active && "group-hover/row:invisible")}>{s.unreadCount}</span>}
+          </>
+        )}
       </a>
       <button
         type="button"

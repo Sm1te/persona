@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -72,14 +73,16 @@ type branchBook struct {
 }
 
 type rewindCallParams struct {
-	SessionID       wireids.SessionID  `json:"session_id"`
-	TargetItemID    proto.ItemID       `json:"target_item_id,omitempty"`
-	Prompt          string             `json:"prompt,omitempty"`
-	Occurrence      int                `json:"occurrence,omitempty"`
-	PromptsAfter    *int               `json:"prompts_after,omitempty"`
-	Restore         string             `json:"restore,omitempty"`
-	ExpectedHistory string             `json:"expected_history,omitempty"`
-	Reason          proto.RewindReason `json:"reason,omitempty"`
+	SessionID        wireids.SessionID  `json:"session_id"`
+	TargetItemID     proto.ItemID       `json:"target_item_id,omitempty"`
+	Prompt           string             `json:"prompt,omitempty"`
+	Occurrence       int                `json:"occurrence,omitempty"`
+	PromptsAfter     *int               `json:"prompts_after,omitempty"`
+	Restore          string             `json:"restore,omitempty"`
+	ExpectedHistory  string             `json:"expected_history,omitempty"`
+	Reason           proto.RewindReason `json:"reason,omitempty"`
+	Stop             bool               `json:"stop,omitempty"`
+	ExpectedBoundary string             `json:"expected_boundary,omitempty"`
 }
 
 type sendEditGroupParams struct {
@@ -131,7 +134,7 @@ func (c *Component) ApplyRewindSwitch(ctx context.Context, row *proto.Session) {
 	if row.Capabilities != nil {
 		caps := *row.Capabilities
 		caps.Rewind = proto.Bool(false)
-		caps.EditInPlace = false
+		caps.EditInPlace, caps.RewindAnyPoint = false, false
 		caps.RewindCode = proto.Bool(false)
 		row.Capabilities = &caps
 	}
@@ -231,12 +234,8 @@ func (s *Component) Rewind(ctx context.Context, machine string, call devicewire.
 			if c.Switch != nil && c.Switch.Phase != "active" {
 				return nil, &rpc.Error{Code: "rewind_busy", Message: "Wait for the conversation switch to finish before rewinding."}
 			}
-			if sw, ok := s.host.Store().(ports.LogicalSwitchStore); ok {
-				if pending, err := sw.ConversationInputPending(ctx, machine, sid); err != nil {
-					return nil, err
-				} else if pending {
-					return nil, &rpc.Error{Code: "rewind_busy", Message: "Wait for queued messages before rewinding."}
-				}
+			if err := s.rewindInputGate(ctx, machine, sid, req.Stop || req.ExpectedBoundary != ""); err != nil {
+				return nil, err
 			}
 			active, ok := c.Active()
 			if !ok {
@@ -340,6 +339,35 @@ func (s *Component) Rewind(ctx context.Context, machine string, call devicewire.
 		out = attachBranchReplyFields(out, pendingBranchID, pendingGroupID)
 	}
 	return out, nil
+}
+
+// PublicRewindPreview is a preview as the conversation shows it: the computer names the item by the id of its own transcript, the
+// conversation by that id under the active segment, and to what waits on the computer comes what waits in the conversation's own
+// queue. An answer to any other method is left as it is.
+func (s *Component) PublicRewindPreview(ctx context.Context, method, machine, session string, active logwire.Segment, raw json.RawMessage) json.RawMessage {
+	var doc map[string]json.RawMessage
+	if method != assistantwire.DeviceSessionRewindPreview || json.Unmarshal(raw, &doc) != nil {
+		return raw
+	}
+	var preview assistantwire.RewindPreview
+	if json.Unmarshal(raw, &preview) != nil {
+		return raw
+	}
+	if st, ok := s.host.Store().(WaitingInputStore); ok {
+		if queued, err := st.ConversationInputsWaiting(ctx, machine, session); err != nil {
+			s.host.Logf("rewind preview %s: messages that wait: %v", textfmt.Short(session), err)
+		} else if queued > 0 {
+			doc["waiting"], _ = json.Marshal(preview.Waiting + queued)
+		}
+	}
+	if active.Ordinal > 1 && preview.TargetItemID != "" {
+		doc["target_item_id"], _ = json.Marshal(proto.SegmentItemID(active.ID, string(preview.TargetItemID)))
+	}
+	out, err := json.Marshal(doc)
+	if err != nil {
+		return raw
+	}
+	return out
 }
 
 func (c *Component) dispatchSessionRewind(ctx context.Context, machine string, call devicewire.NodeCall, logicalConv *db.LogicalConversation) (json.RawMessage, error) {

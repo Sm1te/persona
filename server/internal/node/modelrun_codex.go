@@ -6,6 +6,7 @@ import (
 	"os/exec"
 
 	"github.com/nwverse/persona/server/internal/modelhttp/sourceproxy"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 )
 
@@ -16,7 +17,7 @@ func (n *Node) codexRunHome(dir string) (string, error) { return modelpool.Codex
 // codexExecDeps supplies the node-owned process and discovery operations the
 // codex preparation cores need.
 func (n *Node) codexExecDeps() modelpool.CodexExecDeps {
-	return modelpool.NewCodexExecDeps(codexStartProgram, agentExecutableOnDisk, killGroupOnCancel)
+	return modelpool.NewCodexExecDeps(codexstart.StartProgram, agentExecutableOnDisk, killGroupOnCancel)
 }
 
 // codexResolvePorts supplies the node-owned source attribution, shim rewrite
@@ -24,7 +25,7 @@ func (n *Node) codexExecDeps() modelpool.CodexExecDeps {
 func (n *Node) codexResolvePorts(ctx context.Context) modelpool.CodexResolvePorts {
 	return modelpool.NewCodexResolvePorts(
 		func() []string { return modelSourceEnvironment(sourceproxy.SourceOrBackground(ctx), n.bin) },
-		codexStartProgram,
+		codexstart.StartProgram,
 		guardCodexWritableSymlinks,
 		codexModelSource,
 	)

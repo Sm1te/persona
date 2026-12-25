@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -29,7 +30,7 @@ func (rh *RuntimeHost) a2aMCPToken(h *runtimeConn, params json.RawMessage) (any,
 	if n == nil {
 		return nil, errors.New("A2A MCP is temporarily unavailable")
 	}
-	if err := n.allowRuntimeToken(p.SessionID); err != nil {
+	if err := n.allowRuntimeToken(h, p.SessionID); err != nil {
 		return nil, err
 	}
 	token, err := a2aMCPDigest(h.id(), p.SessionID)
@@ -90,7 +91,7 @@ func (n *Node) scopedA2AMCP(ctx context.Context, req sockRequest) any {
 		if owner == nil {
 			session = ""
 		}
-		res, err := n.discoverMCP(ctx, mcpToolsParams(req.Input, session, false, guest))
+		res, err := n.discoverMCP(ctx, localext.Query(req.Input, session, false, guest))
 		if err != nil || res.Error != "" {
 			return map[string]any{"error": "A2A is temporarily unavailable"}
 		}
@@ -118,11 +119,11 @@ func (n *Node) scopedA2AMCP(ctx context.Context, req sockRequest) any {
 	return res
 }
 
-func (n *Node) allowRuntimeToken(id string) error {
+func (n *Node) allowRuntimeToken(h *runtimeConn, id string) error {
 	if n.state != nil && !n.recordsLoaded() {
 		return errors.New("A2A MCP is temporarily unavailable")
 	}
-	if guest, _, _, _, _ := n.guestSessionInfo(id, ""); guest {
+	if guest, _, _, _, _ := n.guestSessionInfo(id, ""); guest || !n.runtimeMayAsk(context.Background(), h, id, false) {
 		return errors.New("A2A MCP is not available in guest sessions")
 	}
 	return nil

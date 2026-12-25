@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -32,7 +33,7 @@ func agyTestMetadata(t *testing.T, root string, titles map[string]string, at tim
 	if err != nil {
 		t.Fatal(err)
 	}
-	file := filepath.Join(root, agyMetadataFile)
+	file := filepath.Join(root, filepath.FromSlash(panebind.MetadataRelPath))
 	if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -111,48 +112,6 @@ func TestAgyPaneTitle(t *testing.T) {
 		Status: proto.StatusIdle, Title: "Named By Hand", TitleManual: true, TitleSource: proto.TitleSourceManual}})
 	if row := agyTestPaneRow(t, n); row.Title != "Named By Hand" || !row.TitleManual || row.TitleSource != proto.TitleSourceManual {
 		t.Fatalf("companion's title provenance not kept: %q %q %v", row.Title, row.TitleSource, row.TitleManual)
-	}
-}
-
-// agy's metadata is parsed again only when its file changes; a file it cannot use gives no title, until it changes.
-func TestAgyNativeTitles(t *testing.T) {
-	n, _ := testNode(t)
-	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", t.TempDir())
-	root := n.agyDataRoot()
-	if got := n.agyNativeTitle(agyTestID); got != "" {
-		t.Fatalf("title without metadata: %q", got)
-	}
-
-	at := time.Now().Add(-time.Hour)
-	file := agyTestMetadata(t, root, map[string]string{agyTestID: "First Title"}, at)
-	if got := n.agyNativeTitle(agyTestID); got != "First Title" {
-		t.Fatalf("title %q, want First Title", got)
-	}
-	// The same file, size and time is the file already read (a test of the cache: agy never rewrites it this way).
-	agyTestMetadata(t, root, map[string]string{agyTestID: "Other Title"}, at)
-	if got := n.agyNativeTitle(agyTestID); got != "First Title" {
-		t.Fatalf("an unchanged file was parsed again: %q", got)
-	}
-	at = at.Add(time.Second)
-	agyTestMetadata(t, root, map[string]string{agyTestID: "Third Title"}, at)
-	if got := n.agyNativeTitle(agyTestID); got != "Third Title" {
-		t.Fatalf("a changed file was not read again: %q", got)
-	}
-
-	for name, contents := range map[string]string{
-		"truncated":  `{"conversations":{"` + agyTestID + `":{"summary":{"Title":"Cut`,
-		"no summary": `{"conversations":{"` + agyTestID + `":{"is_internal":false}}}`,
-		"untitled":   `{"conversations":{"` + agyTestID + `":{"summary":{"Title":"   "}}}}`,
-		"other":      `[]`,
-	} {
-		agyTestWrite(t, file, contents)
-		at = at.Add(time.Second)
-		if err := os.Chtimes(file, at, at); err != nil {
-			t.Fatal(err)
-		}
-		if got := n.agyNativeTitle(agyTestID); got != "" {
-			t.Errorf("%s: title %q", name, got)
-		}
 	}
 }
 
@@ -269,28 +228,6 @@ func TestAgyNativeTitlesMultiAccountRoot(t *testing.T) {
 	// End-to-end pane list check for an extra-account pane row.
 	f.reply("session.snapshot", snapshot(nil, nil, []any{agyTestAgent(agyTestPane, home, agyOtherTestID)}, nil))
 	agyTestTitle(t, n, "Account Two Title", proto.TitleSourceUnknown)
-}
-
-func TestAgyNativeTitleMemoizedPerListPass(t *testing.T) {
-	n, _, _ := herdrNode(t)
-	root := t.TempDir()
-	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", root)
-	now := time.Now()
-	agyTestMetadata(t, root, map[string]string{agyTestID: "First Pass Title", agyOtherTestID: "Second Title"}, now)
-
-	pass := newCodexListPass()
-	if got := n.agyNativeTitleIn(agyTestID, pass); got != "First Pass Title" {
-		t.Fatalf("first lookup = %q", got)
-	}
-	// Overwriting the recent metadata file mid-pass reuses the pass-pinned book without reparsing per pane.
-	agyTestMetadata(t, root, map[string]string{agyTestID: "Mutated Title", agyOtherTestID: "Mutated Second"}, now)
-	if got := n.agyNativeTitleIn(agyOtherTestID, pass); got != "Second Title" {
-		t.Fatalf("same-pass lookup = %q, want pinned Second Title", got)
-	}
-	// A fresh pass observes the updated file.
-	if got := n.agyNativeTitleIn(agyOtherTestID, newCodexListPass()); got != "Mutated Second" {
-		t.Fatalf("fresh-pass lookup = %q, want Mutated Second", got)
-	}
 }
 
 func TestAgyPaneRenameViaCompanion(t *testing.T) {

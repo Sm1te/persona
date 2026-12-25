@@ -61,7 +61,7 @@ func (s *Service) WriteDayRecaps(ctx context.Context, max int) (int, error) {
 		if err != nil {
 			return 0, err
 		}
-		if !exists || m.Kind != KindDay || m.Trimmed() {
+		if !exists || m.Kind != KindDay || m.Trimmed() || s.later.waiting(id, m, now) {
 			continue
 		}
 		if m.RecapDue != nil && m.RecapDue.Base == m.Base &&
@@ -87,6 +87,9 @@ func (s *Service) WriteDayRecaps(ctx context.Context, max int) (int, error) {
 		if _, err := s.runDayRecap(ctx, d.id); err != nil {
 			if isModelOutage(err) {
 				return n, nil
+			}
+			if errors.Is(err, ErrModelFailed) {
+				continue // the others go on, as with the minutes
 			}
 			return n, err
 		}
@@ -507,6 +510,12 @@ func (s *Service) recordRecapFailure(ctx context.Context, did kbdoc.DomainID, er
 		return nil, err
 	}
 	now := s.clock()
+	if errors.Is(err, ErrModelFailed) {
+		if m, _, exists, lerr := s.loadMeta(ctx, did); lerr == nil && exists {
+			s.later.put(did, m, "", nil, err, now)
+		}
+		return nil, err
+	}
 	reason, timeout := classifyMinutesError(err)
 	becameFailed := false
 	_, commitErr := s.commitMeta(ctx, did, func(cur *Meta) {
@@ -537,7 +546,7 @@ func (s *Service) recordRecapFailure(ctx context.Context, did kbdoc.DomainID, er
 	}
 	if becameFailed && s.notify.OnMinutesFailed != nil {
 		if m, _, _, lerr := s.loadMeta(ctx, did); lerr == nil {
-			s.notify.OnMinutesFailed(ctx, MinutesFailedEvent{ID: did, Revision: m.Revision, Reason: reason})
+			s.notify.OnMinutesFailed(ctx, MinutesFailedEvent{ID: did, Revision: m.Revision, Asks: m.RecapAsks, Reason: reason})
 		}
 	}
 	return nil, err

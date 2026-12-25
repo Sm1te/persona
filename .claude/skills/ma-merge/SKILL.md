@@ -28,13 +28,13 @@ configuration change. Read `docs/SUPER_RULES.md`, `CLAUDE.md`, `CONTRIBUTING.md`
 4. Require a completed, valid **ma-review** result bound by the trusted orchestrator to this repository/PR and
    exact base/head: `overall_correctness` is `patch is correct` and there are **zero P0/P1 findings**.
    P2/P3 notes remain visible and non-blocking. A stale review, timeout, denied tool, malformed JSON, self-written
-   approval, ordinary comment claiming a pass, or the legacy watcher's P1-as-note policy cannot satisfy this gate.
+   approval, ordinary comment claiming a pass, or a legacy watcher's P1-as-note policy cannot satisfy this gate.
    The review must apply the root `REVIEW.md` plus every colocated `REVIEW.md` in the changed paths' ancestor
    chain, including `docs/review/ux-invariants.md` and its synced block for client/UX and server
    projection changes; require the trusted exact-head verification result of
    `scripts/hooks/sync_review_ux.py --check` to be green when the diff touches those files (run it from
    the trusted maintainer checkout as part of the gates below, never from PR-controlled content).
-   The shipped `pr_watch.py` P0-only gate is not a substitute for this ma-review result.
+   The shipped `pr_watch.py` P0/P1 blocking gate mirrors this severity policy but is not a substitute for this ma-review result.
 5. Record commands, results, and artifact provenance against the exact head and tested merge base. A new head
    invalidates all review and verification evidence. If the base moves, stop and re-establish review and gates
    for the new merge result; do not reuse an exception or silently merge a different tree.
@@ -45,11 +45,13 @@ Apply `.claude/skills/ma-review/SKILL.md`'s complete first-fitting-rung ladder t
 `docs/extensions/capability-map.md` supplies the existing extension points/scopes. Do not merge if any rung
 is unsupported or review evidence does not establish it:
 
-- **Extension first:** new vertical features, single-channel/vendor integrations, and independent business
-  workflows belong in standalone extensions under top-level `extensions/<id>/`. A deliverable extension feature placed in Core, a new
-  vertical package under `server/internal/`, or vertical/single-channel functionality smuggled into existing
-  Core packages/files blocks automatic merge; return it for standalone-extension refactoring.
-- **Thin seam only:** retain business logic/data externally. Stable SDK/RPC/permission/contribution additions
+- **Extension first (extend existing, then create new):** new vertical features, single-channel/vendor
+  integrations, and independent business workflows belong in standalone extensions under top-level
+  `extensions/<id>/`—first check `extensions/` to extend a matching existing extension, otherwise create a
+  new `extensions/<id>/`. A deliverable extension feature placed in Core, a new vertical package under
+  `server/internal/`, or vertical/single-channel functionality smuggled into existing Core packages/files
+  or legacy `server/internal/modules/` blocks automatic merge; return it for standalone-extension refactoring.
+- **Thin seam only:** retain business logic/data in `extensions/<id>/`. Stable SDK/RPC/permission/contribution additions
   need two independent production domains, checked against
   `server/internal/archguard/public_contract_two_domain_test.go` and
   `server/internal/archguard/testdata/two_domain.txt`. An experimental single-domain seam needs explicit Core
@@ -60,10 +62,13 @@ is unsupported or review evidence does not establish it:
   `server/internal` imports even in tests. Never grow `internal_temp` or add a temporary Core implementation.
 - **Core last:** for any non-test change to a trusted `schema/core-paths.txt` tier-`core` path, require
   `core-change`, Core owners' review, and substantive, falsifiable Q1–Q3 answers under
-  `## Why this must change the core`: why external delivery fails; why a minimal Core seam plus external
-  business fails; and confirmation of no hardcoded single channel/vendor/vertical workflow, naming the
-  domain-neutral capability. Reject `n/a`, template comments, placeholders, vague assertions, and answers
-  contradicted by the implementation. Panel/module/docs/pure-test changes do not require this label/section.
+  `## Why this must change the core`: why neither extending an existing `extensions/<id>/` nor creating a new
+  standalone `extensions/<id>/` fits; why a minimal Core seam plus `extensions/<id>/` business logic fails;
+  and confirmation of no hardcoded single channel/vendor/vertical workflow, naming the domain-neutral
+  capability. For non-test `feat` or new-capability PRs touching `server/internal/`, require an explicit
+  `Extension-First:` determination in `ma-review`'s `overall_explanation` and reject missing or placeholder
+  Q1–Q3 answers. Reject `n/a`, template comments, placeholders, vague assertions, and answers contradicted by
+  the implementation. Panel/module/docs/pure-test changes do not require this label/section.
 
 Run the trusted `scripts/hooks/core-change-check.py` with `--snapshot <trusted PR snapshot>` and
 `--files-from <NUL-separated changed paths>` for the exact verified range. Generate that list with

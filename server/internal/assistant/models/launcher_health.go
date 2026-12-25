@@ -338,8 +338,8 @@ func (s *Component) ResolveHealthTarget(ctx context.Context, machine, name strin
 	caps := s.RuntimeCaps(ctx)
 	var match *StoredLauncher
 	for i := range stored {
-		if stored[i].Name != name {
-			continue
+		if stored[i].Name != name || stored[i].Local {
+			continue // a local launcher is checked and recorded as the computer's own by that name
 		}
 		match = &stored[i]
 		if stored[i].Kind != "api" {
@@ -1469,7 +1469,8 @@ func (r LauncherHealth) RepairNow() bool {
 }
 
 type executionHealthResponse struct {
-	Records []LauncherHealth `json:"records"`
+	Records           []LauncherHealth                      `json:"records"`
+	CapacityCooldowns []assistantwire.ModelCapacityCooldown `json:"capacity_cooldowns,omitempty"`
 }
 
 // ---- the loop and the routes ----
@@ -1528,7 +1529,12 @@ func (c *Component) LauncherHealthRoutes() {
 	c.manualQuotaRoutes()
 	c.host.Handle("GET /api/v1/launchers/health", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
-		apierr.WriteJSON(w, executionHealthResponse{Records: c.healthRecordsFor(r.Context(), q.Get("state"), q.Get("machine"), q.Get("channel"))})
+		state, machine, channel := strings.TrimSpace(q.Get("state")), strings.TrimSpace(q.Get("machine")), strings.TrimSpace(q.Get("channel"))
+		resp := executionHealthResponse{Records: c.healthRecordsFor(r.Context(), state, machine, channel)}
+		if state == "" || state == HealthFailing {
+			resp.CapacityCooldowns = c.ActiveModelCapacityCooldowns(r.Context(), machine, channel, c.purposeHealth.clock())
+		}
+		apierr.WriteJSON(w, resp)
 	})
 	// A check now: of one launcher on one machine, all of a machine's, or every reachable machine's.
 	c.host.Handle("POST /api/v1/launchers/health/check", func(w http.ResponseWriter, r *http.Request) {
@@ -1555,7 +1561,12 @@ func (c *Component) LauncherHealthRoutes() {
 	// Channel × Machine health matrix query and on-demand check.
 	c.host.Handle("GET /api/v1/execution/health", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
-		apierr.WriteJSON(w, executionHealthResponse{Records: c.healthRecordsFor(r.Context(), q.Get("state"), q.Get("machine"), q.Get("channel"))})
+		state, machine, channel := strings.TrimSpace(q.Get("state")), strings.TrimSpace(q.Get("machine")), strings.TrimSpace(q.Get("channel"))
+		resp := executionHealthResponse{Records: c.healthRecordsFor(r.Context(), state, machine, channel)}
+		if state == "" || state == HealthFailing {
+			resp.CapacityCooldowns = c.ActiveModelCapacityCooldowns(r.Context(), machine, channel, c.purposeHealth.clock())
+		}
+		apierr.WriteJSON(w, resp)
 	})
 	c.host.Handle("POST /api/v1/execution/health/check", func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)

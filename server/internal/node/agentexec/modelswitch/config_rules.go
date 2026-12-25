@@ -102,7 +102,7 @@ func FingerprintFields(m Execution, turn bool) Execution {
 	} else {
 		m.Source = AssistantModelSource(m.IsMain, m.Strict, m.Origin)
 	}
-	m.Source.Session = ""
+	m.Source = ProcessSource(m.Source)
 	m.Origin = AssistantOriginToolPolicy(m.Origin)
 	if !turn {
 		m.Model, m.Effort, m.UseEffort = "", "", false
@@ -117,6 +117,28 @@ func ExecutionOption(options []Execution) Execution {
 		return options[0]
 	}
 	return Execution{}
+}
+
+// SameTurn reports whether a and b share the same turn model and effort.
+func SameTurn(a, b Execution) bool {
+	return a.Model == b.Model && a.UseEffort == b.UseEffort &&
+		TurnEffort(a) == TurnEffort(b) && FoldedSpecEffort(a) == FoldedSpecEffort(b)
+}
+
+// TurnEffort returns the effective wire effort for a turn.
+func TurnEffort(m Execution) string {
+	if m.Effort == EffortAuto && FoldedSpecEffort(m) == "" {
+		return ""
+	}
+	return m.Effort
+}
+
+// FoldedSpecEffort returns the model-folded effort carried in Exec.Spec when wire effort is empty.
+func FoldedSpecEffort(m Execution) string {
+	if m.Exec != nil && m.Exec.WireEffort == "" {
+		return m.Exec.Spec.Effort
+	}
+	return ""
 }
 
 // WithExec applies the turn exec's wire model, carrying the spec along.

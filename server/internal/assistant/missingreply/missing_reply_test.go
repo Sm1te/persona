@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -38,6 +39,11 @@ func (h *fakeHost) AfterSettle(_ context.Context, _ func(context.Context, string
 	h.settled = append(h.settled, machine+"/"+sid)
 }
 func (h *fakeHost) AppendFeedOnce(_ context.Context, id, _, _, _ string, _ any) (bool, error) {
+	for _, existing := range h.feed {
+		if existing == id {
+			return false, nil // mirrors the store's once-per-id feed write
+		}
+	}
 	h.feed = append(h.feed, id)
 	return true, nil
 }
@@ -91,7 +97,9 @@ func TestMissingReplyExchange(t *testing.T) {
 		{name: "tools after the owner's input", items: []proto.Item{owner, tool, result}, ok: true, reply: []proto.Item{tool, result}},
 		{name: "after Persona's follow-up", items: []proto.Item{owner, tool, result, again, placeholder}, ok: true, retried: true,
 			reply: []proto.Item{placeholder}},
-		{name: "a second follow-up", items: []proto.Item{owner, again, with(again, func(it *proto.Item) { it.ID, it.Seq = "u6#0", 6 })}},
+		// Two durable answer_again nudges are one episode under the configurable N budget, not an attribution error.
+		{name: "a second follow-up", items: []proto.Item{owner, again, with(again, func(it *proto.Item) { it.ID, it.Seq = "u6#0", 6 })},
+			ok: true, retried: true, reply: nil},
 		{name: "a second ordinary input", items: []proto.Item{owner, tool, with(owner, func(it *proto.Item) {
 			it.ID, it.Seq, it.ClientMsgID, it.Text = "u6#0", 6, "app-2", "And yesterday's?"
 		})}},
@@ -303,4 +311,68 @@ func TestRecoverLeavesAHeldOrQueuedTurn(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestRecoverBoundedNudgesAndExhaustion drives Recover across separate settles: the default budget is two, each
+// still-empty nudge turn spends one attempt, and the next settle writes the one exhaustion notice without another
+// send. A profile with empty_turn_nudge=false sends nothing.
+func TestRecoverBoundedNudgesAndExhaustion(t *testing.T) {
+	const machine, sid = "server", "main-chat"
+	owner := proto.Item{ID: "u1#0", Seq: 1, Role: "user", Kind: proto.KindText, Text: "Summarize the run.", ClientMsgID: "app-1"}
+	tool := proto.Item{ID: "t2#0", Seq: 2, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "tool", ToolName: "Bash"}
+	result := proto.Item{ID: "r3#0", Seq: 3, Role: "user", Kind: proto.KindToolResult, ToolUseID: "tool", Text: "ok"}
+	newNudge := func(seq int) proto.Item {
+		return proto.Item{ID: fmt.Sprintf("u%d#0", seq), Seq: seq, Role: "user", Kind: proto.KindText,
+			Text:     prompts.RenderAssistantAnswerAgain(prompts.AssistantAnswerAgain{Language: "en"}),
+			Injected: &proto.Injected{Kind: proto.InjectedSystem, State: "answer_again"}}
+	}
+	emptyTail := func(seq int) proto.Item {
+		return proto.Item{ID: fmt.Sprintf("a%d#0", seq), Seq: seq, Role: "assistant", Kind: proto.KindText, Text: " \n "}
+	}
+
+	t.Run("default two then notice", func(t *testing.T) {
+		ctx := t.Context()
+		c, h := newFake(t)
+		h.claim = true
+		h.HandleCalls(func(context.Context, string, string, any) (any, error) { return nil, nil })
+		c.RememberInput(ctx, machine, sid, "app-1", time.Now())
+		page := []proto.Item{owner, tool, result}
+		h.page = page
+		c.Recover(ctx, machine, proto.Session{SessionID: sid, Status: proto.StatusDone})
+		if h.sends != 1 {
+			t.Fatalf("first settle sends = %d, want 1", h.sends)
+		}
+		page = append(page, newNudge(4), emptyTail(5))
+		h.page = page
+		c.Recover(ctx, machine, proto.Session{SessionID: sid, Status: proto.StatusDone})
+		if h.sends != 2 {
+			t.Fatalf("second empty nudge settle sends = %d, want 2", h.sends)
+		}
+		page = append(page, newNudge(6), emptyTail(7))
+		h.page = page
+		c.Recover(ctx, machine, proto.Session{SessionID: sid, Status: proto.StatusDone})
+		if h.sends != 2 {
+			t.Fatalf("after budget sends = %d, want 2", h.sends)
+		}
+		if len(h.feed) != 1 {
+			t.Fatalf("exhaustion notices = %d, want 1", len(h.feed))
+		}
+		// A repeated settle does not duplicate the notice or send again.
+		c.Recover(ctx, machine, proto.Session{SessionID: sid, Status: proto.StatusDone})
+		if h.sends != 2 || len(h.feed) != 1 {
+			t.Fatalf("repeat settle changed sends=%d notices=%d", h.sends, len(h.feed))
+		}
+	})
+
+	t.Run("disabled sends nothing", func(t *testing.T) {
+		ctx := t.Context()
+		c, h := newFake(t)
+		raw, _ := json.Marshal(map[string]any{"empty_turn_nudge": false})
+		h.MemStore().SetRaw(profileSettingsKey, raw)
+		h.page = []proto.Item{owner, tool, result}
+		c.Recover(ctx, machine, proto.Session{SessionID: sid, Status: proto.StatusDone})
+		if h.sends != 0 || len(h.feed) != 0 {
+			t.Fatalf("disabled: sends=%d feed=%d, want 0/0", h.sends, len(h.feed))
+		}
+	})
 }

@@ -9,6 +9,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -187,8 +188,8 @@ func (h *runtimeConn) runsTranscript(t string) (s proto.Session, ok bool) {
 }
 
 // t3codeThreadOf is the T3 Code thread live claude c runs (a thread on Claude): the T3 Code bridge's one row naming c's
-// Claude session as its transcript, when c is a child of the running T3 server. "" otherwise, two rows included: a
-// claude elsewhere that resumed the session (in a terminal, or under a thread's own claude) speaks for itself.
+// Claude session as its transcript, when the running T3 server started c directly or through its launcher.
+// Return "" for ambiguous rows or a Claude elsewhere resuming the session, including a nested Claude.
 func (n *Node) t3codeThreadOf(c claudeProc, parent func(int) (int, error)) string {
 	if n.runtimes == nil || c.SessionID == "" {
 		return ""
@@ -210,7 +211,7 @@ func (n *Node) t3codeThreadOf(c claudeProc, parent func(int) (int, error)) strin
 		return ""
 	}
 	st, ok := t3codeServerOf(t3codeHome())
-	if p, err := parent(c.pid); !ok || err != nil || p != st.PID {
+	if !ok || !st.LaunchedClaude(c.pid, parent, updateProcessArgv, processExecutable) {
 		return ""
 	}
 	return rows[0]
@@ -347,7 +348,7 @@ func (n *Node) mergeRuntimeTranscript(s *proto.Session) string {
 	if err != nil {
 		return ""
 	}
-	m := n.meta(p, st)
+	m := n.metaOfRow(p, st, s)
 	if s.Title == "" || s.Title == "Claude Code" {
 		s.Title = m.title
 	}
@@ -362,15 +363,14 @@ func (n *Node) mergeRuntimeTranscript(s *proto.Session) string {
 	if words := snippet(m.lastText); words != "" {
 		s.LastText = words
 	}
+	m.putQuietEnd(s)
 	s.Rev = st.Size()
 	if u := lastUsed(m, st); u.After(s.UpdatedAt) {
 		s.UpdatedAt = u.UTC()
 	}
 	m.putActivity(s)
 	s.WokeByTask = m.wake
-	if s.Status == proto.StatusWorking || s.Status == proto.StatusBlocked {
-		s.Queued = m.queue
-	}
+	runtimeextras.TranscriptQueue(s, m.queue)
 	own := s.Background
 	n.setBackground(s, m)                                         // as for a pane's session: its workflows, and the background tasks not shown as them
 	if held, ok := n.runtimes.backgroundHeldOf(s.SessionID); ok { // …less those the runtime ended (#31310)

@@ -9,6 +9,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/hub/sessioncache"
 	"github.com/nwverse/persona/server/internal/hub/transcripttext"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -104,45 +105,43 @@ func (h *Hub) decoratedArchivedSession(m *Machine, sid string) (proto.Session, b
 		return proto.Session{}, false
 	}
 	s, ok := h.decoratedSession(m, sid)
-	if !ok || !s.Archived || s.Assistant || s.IsDeleted() {
-		return proto.Session{}, false
-	}
-	if sessionHiddenByDeletion(s, h.deletedAt(m.cfg.ID)) {
+	if !ok || !sessioncache.ArchivedRowVisible(s, func(row proto.Session) bool { return sessionHiddenByDeletion(row, h.deletedAt(m.cfg.ID)) }) {
 		return proto.Session{}, false
 	}
 	return s, true
 }
 
-// archivedExactRow resolves an exact machine_id + session_id lookup against the hub's archived session cache when
-// opts.IncludeArchived is enabled and the active index did not contain the row.
-func (h *Hub) archivedExactRow(r *http.Request, opts sessionlist.Options, sid string) (any, bool) {
-	if !opts.IncludeArchived || opts.Machine == "" || sid == "" {
-		return nil, false
-	}
+func (h *Hub) exactFallbackRow(r *http.Request, opts sessionlist.Options, sid string) (any, bool) {
 	m := h.localMachine(opts.Machine)
 	if m == nil {
 		return nil, false
 	}
-	owner := h.machineOwner(m.cfg.ID)
-	if opts.Manager != "" && owner != opts.Manager {
-		return nil, false
+	mid, owner := m.cfg.ID, h.machineOwner(m.cfg.ID)
+	if row, ok := h.listCache.RecentStarts().ResolveExact(opts, mid, owner, sid, time.Now(),
+		func(row proto.Session) bool {
+			return m.conversationDeleted(sid) || sessionHiddenByDeletion(row, h.deletedAt(mid))
+		},
+		func() bool { _, listed := m.session(sid); return listed },
+		func(row proto.Session) proto.Session { return h.toldTo(r).Row(mid, row) }); ok {
+		return row, true
 	}
 	row, ok := h.decoratedArchivedSession(m, sid)
-	if !ok {
-		return nil, false
-	}
-	item, ok := sessioncache.ArchivedListItem(m.cfg.ID, owner, h.toldTo(r).Row(m.cfg.ID, row))
-	if !ok || !opts.MatchesExact(item, owner) {
-		return nil, false
-	}
-	if opts.Summary {
-		return item.Summary, true
-	}
-	return item.Full, true
+	return sessioncache.ResolveArchivedExact(opts, mid, owner, sid, h.toldTo(r).Row(mid, row), ok)
 }
 
-// archivedSearchItems collects archived Agent sessions visible to the caller for ranked runtime search when
-// include_archived=1 is requested. Authorization and deletion filters run before any search document is decoded.
+func (h *Hub) rememberRecentStart(mid, manager string, row proto.Session) {
+	if m := h.localMachine(mid); m != nil {
+		_, listed := m.session(row.SessionID)
+		h.listCache.RecentStarts().RecordIfUnlisted(m.cfg.ID, h.machineOwner(m.cfg.ID), manager, row, time.Now(), m.conversationDeleted(row.SessionID) || sessionHiddenByDeletion(row, h.deletedAt(m.cfg.ID)), listed)
+	}
+}
+
+func (h *Hub) observeConversationStartReply(manager string, r *http.Request, res assistantwire.HTTPResponse) {
+	if sess, ok := sessioncache.ParseConversationStartReply(r.Method, r.URL.Path, res.Status, res.Body); ok {
+		h.rememberRecentStart(sess.MachineID, manager, sess)
+	}
+}
+
 func (h *Hub) archivedSearchItems(r *http.Request, manager string, allowedMachines []string) []sessionlist.ArchivedItem {
 	sources := make([]sessioncache.ArchiveSource, 0)
 	for _, m := range h.machinesNow() {
@@ -150,7 +149,6 @@ func (h *Hub) archivedSearchItems(r *http.Request, manager string, allowedMachin
 		sources = append(sources, sessioncache.ArchiveSource{
 			MachineID: mid,
 			Owner:     h.machineOwner(mid),
-			// Read only for a machine in the caller's scope, as before #35646: its rows and its deletion ledger.
 			Rows: func() (archived, kept []proto.Session, hidden func(proto.Session) bool) {
 				list, archived := m.keptWhole()
 				del := h.deletedAt(mid)
@@ -158,47 +156,36 @@ func (h *Hub) archivedSearchItems(r *http.Request, manager string, allowedMachin
 			},
 		})
 	}
-	rows := sessioncache.CollectArchiveRows(sources, manager, allowedMachines)
-	out := make([]sessionlist.ArchivedItem, 0, len(rows))
-	for _, row := range rows {
-		item, ok := sessioncache.ArchivedListItem(row.MachineID, row.Manager, h.toldTo(r).Row(row.MachineID, row))
-		if !ok {
-			continue
-		}
-		out = append(out, sessionlist.NewArchivedItem(item, row.Manager))
-	}
-	return out
+	return sessioncache.ArchivedSearchItems(sources, manager, allowedMachines, func(mid string, row proto.Session) proto.Session {
+		return h.toldTo(r).Row(mid, row)
+	})
 }
 
-// sessionInfo handles GET /api/v1/sessions/{mid}/{sid}/info: it proxies session.info to the node and overlays
-// manager-owned archive metadata (archived, archive_changed_at, archive_source) when the session is archived.
-// When the node is offline or no longer holds the session, an archived session still answers from its hub snapshot.
+// sessionInfo reads one exact id. A transcript outside the list never enters the delivery index.
 func (h *Hub) sessionInfo(w http.ResponseWriter, r *http.Request, m *Machine) {
-	sid := r.PathValue("sid")
-	archivedRow, hasArchived := h.decoratedArchivedSession(m, sid)
+	mid, sid := m.cfg.ID, r.PathValue("sid")
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 	var out json.RawMessage
 	err := m.call(ctx, "session.info", map[string]any{"session_id": sid}, &out)
-	if err != nil {
-		if hasArchived && !errors.Is(r.Context().Err(), context.Canceled) {
-			writeJSON(w, h.toldTo(r).Row(m.cfg.ID, archivedRow))
-			return
-		}
-		if h.nodeOutdated(w, r, err, "", nil) {
-			return
-		}
-		readCallErr(w, r, err)
+	if writeClientClosedRequest(w, r) {
 		return
 	}
-	out = h.toldTo(r).Info(out)
-	if hasArchived {
-		if info := sessioncache.ArchivedInfo(out, h.toldTo(r).Row(m.cfg.ID, archivedRow), m.cfg.ID, sid); info != nil {
-			writeJSON(w, info)
-			return
-		}
+	row, listed := m.session(sid)
+	// The archive overlay and the offline fallback both use the hub row.
+	told := h.toldTo(r)
+	out, err = sessioncache.ResolveInfo(out, err, told.Row(mid, row), listed, mid, sid, h.machineOwner(mid), h.deletedAt(mid))
+	if status, code, msgKey, ok := sessioncache.InfoHTTPError(err); ok {
+		writeErrCode(w, status, code, i18n.Err(msgKey))
+		return
 	}
-	writeRawJSON(w, out)
+	if err != nil {
+		if !h.nodeOutdated(w, r, err, "", nil) {
+			readCallErr(w, r, err)
+		}
+		return
+	}
+	writeRawJSON(w, told.Info(out))
 }
 
 // The catalog of a paged runtime list (catalog=1, featureSessionsCatalog): the projects and the spaces its sessions
@@ -365,7 +352,7 @@ func (h *Hub) sessionItemsWindow(ctx context.Context, w http.ResponseWriter, r *
 	}
 	h.noteInlineViewPage(m.cfg.ID, string(p.SessionID), out.Items, out.History, out.MoreAfter || p.BeforeSeq > 0)
 	lang := h.requestLang(r)
-	out.Items = clientItemsCompat(lang, h.requestWants(r, featureCardRing), h.requestWants(r, featureMarkdownCloseout), h.requestWants(r, proto.FeatureToolViews), transcripttext.Items(lang, h.toldTo(r).Items(h.withInjected(out.Items))))
+	out.Items = transcripttext.ClientItems(lang, h.requestDraws(r), transcripttext.Items(lang, h.toldTo(r).Items(h.withInjected(out.Items))))
 	h.ttft.Annotate(m.cfg.ID, string(p.SessionID), out.Items, false)
 	out.Items = proto.WithoutImageData(out.Items)
 	writeItemsJSON(w, out)

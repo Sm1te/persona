@@ -134,7 +134,7 @@ const blocks = `<blockquote id="quote-block" data-reply-quote>
     </div></div><div data-code-notice></div></div>
     <pre id="pre"><code id="fenced-code"><span>draft</span></code></pre>
   </div>
-  <div class="md-table"><table id="table"><thead><tr><th id="th">Name</th></tr></thead>
+  <div class="md-table"><table id="table"><thead id="thead"><tr><th id="th">Name</th></tr></thead>
     <tbody><tr><td id="td">Draft</td></tr></tbody></table>
     <span data-table-copy id="table-copy"><button type="button">${toolIcon}</button></span>
   </div>`;
@@ -176,6 +176,9 @@ it.each([["inline code and a file link", ""], ["Markdown blocks and toolbars", b
         expect(css("table")).toContain("box-shadow: none");
         expect(css("th")).toContain(`color: ${rgb(pair.muted_text)}`);
         expect(css("table-copy")).toContain(rgb(pair.surface));
+        // the header's cells have no fill here, and a tall table's header goes over its rows (ui/table-head.css)
+        expect(css("th")).toContain("background: none");
+        expect(css("thead")).toContain(`background-color: ${rgb(pair.surface)}`);
       }
     }
     cleanup?.();

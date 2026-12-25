@@ -40,7 +40,7 @@ type Runtime struct {
 // Start starts the Orca server PERSONA_ORCA_ISO_SERVER names with a fresh HOME, profile and port, waits until
 // it is ready, checks it is the temporary one, and registers a throwaway repository (repo.add). Without the variable,
 // or off Linux, the test is skipped.
-func Start(t *testing.T) *Runtime {
+func Start(t *testing.T, prepare ...func(*testing.T, *Runtime)) *Runtime {
 	t.Helper()
 	server := os.Getenv("PERSONA_ORCA_ISO_SERVER")
 	if server == "" {
@@ -68,10 +68,13 @@ func Start(t *testing.T) *Runtime {
 	o := &Runtime{Root: root, Home: filepath.Join(root, "home")}
 	o.meta = filepath.Join(o.Home, ".local", "share", "Orca", "orca-runtime.json")
 	t.Cleanup(func() { o.stop(t) })
-	for _, d := range []string{filepath.Join(o.Home, ".config"), filepath.Join(o.Home, ".local", "share"), filepath.Join(o.Home, ".local", "state")} {
+	for _, d := range []string{o.bin(), filepath.Join(o.Home, ".config"), filepath.Join(o.Home, ".local", "share"), filepath.Join(o.Home, ".local", "state")} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatal(err)
 		}
+	}
+	for _, change := range prepare {
+		change(t, o)
 	}
 	logFile, err := os.Create(filepath.Join(root, "serve.log"))
 	if err != nil {
@@ -81,7 +84,7 @@ func Start(t *testing.T) *Runtime {
 	o.cmd = exec.Command(nodes[0], script, "--bind", "127.0.0.1", "--port", strconv.Itoa(freeLoopbackPort(t)), "--no-pairing", "--refuse-public")
 	o.cmd.Dir = o.Home
 	// An environment of its own: no ORCA_* variable of the user's Orca, no HOME or XDG directory of theirs.
-	o.cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + o.Home, "USER=" + os.Getenv("USER"), "LANG=C.UTF-8", "SHELL=/bin/bash",
+	o.cmd.Env = []string{"PATH=" + o.bin() + ":/usr/bin:/bin", "HOME=" + o.Home, "USER=" + os.Getenv("USER"), "LANG=C.UTF-8", "SHELL=/bin/bash",
 		"XDG_CONFIG_HOME=" + filepath.Join(o.Home, ".config"), "XDG_DATA_HOME=" + filepath.Join(o.Home, ".local", "share"),
 		"XDG_STATE_HOME=" + filepath.Join(o.Home, ".local", "state"), "ORCA_USER_DATA_PATH=" + filepath.Join(o.Home, ".config", "orca"),
 		"GIT_CONFIG_NOSYSTEM=1"}
@@ -134,6 +137,9 @@ func Start(t *testing.T) *Runtime {
 	}
 	return o
 }
+
+// bin holds the programs the test adds to the server's PATH (ChatAgent).
+func (o *Runtime) bin() string { return filepath.Join(o.Root, "bin") }
 
 // guard refuses to go on unless the client talks to the temporary runtime (checkMeta), and the runtime that answers is
 // the one the metadata names.

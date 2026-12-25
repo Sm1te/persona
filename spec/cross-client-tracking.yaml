@@ -1,5 +1,111 @@
 schema_version: 1
 items:
+  - id: orca-bot-rows
+    title: Say on a bot's row what it is doing and needs, and open its own chat
+    priority: P2
+    kind: feature
+    client_changes:
+      - Read `bot` of a personal Agent's row as the server sends it (docs/protocol/protocol.md, "An Orca bot's row"). Never work out a status or a count.
+      - Say on the row what matters now, the newest question first.
+      - Open `machineId` and `sessionId` as that computer's ordinary Agent chat. Without a `sessionId`, open the row's own messages as before.
+    impact: People see which of their bots works, waits for them or cannot be reached, and answer it in its own chat, with its approvals, questions, stop, model and images.
+    rollout: Rows of an older server have no `bot` and read as before. Clients without the change ignore it.
+    clients:
+      server:
+        status: shipped
+        note: Rows are made from the roster the manager read last, so a list asks no computer.
+      web:
+        status: shipped
+        note: The sidebar and the page `/a` (#41197). An old link to a bot turns into its chat.
+      ios:
+        status: gap
+        note: "In work: #41199."
+      android:
+        status: shipped
+        note: A Bots section on top of the Agents list (#41195). It starts hidden (Settings › Appearance › Interface layout).
+      harmony:
+        status: gap
+        note: No Bots list yet; lists personal Agent rows in the Personal Agents sheet and opens their own messages without reading `bot`.
+    exit_bar: Every client says the status, shows the newest question and opens the bot's own chat.
+    evidence:
+      issues: [41188]
+      paths:
+        - server/internal/agents/bot_row.go
+        - server/internal/extmgr/orcabots_rows.go
+        - server/internal/node/agentexec/termhost/orcahost/roster.go
+        - spec/fixtures/agent-bots/rows.json
+  - id: reply-visualizations
+    title: Draw HTML visualization pages in a reply
+    priority: P2
+    kind: feature
+    client_changes:
+      - Declare `visualizations` in the hello and item reads (docs/protocol/protocol.md, "Pages in a reply (`visualizations`)").
+      - Render `visualization` items inline (and full screen) by loading HTML from `session.visualization` in a sandbox with the app's theme tokens.
+      - Keep the page's title with a retry state when unavailable, and name pages in copied, forwarded or exported text.
+    impact: People see interactive charts, diagrams and tables from Codex, `::persona-visual` and Orca chats directly in the reply instead of a worded fallback.
+    rollout: Clients that do not declare `visualizations` receive a worded sentence naming each page at the end of the reply.
+    clients:
+      server:
+        status: shipped
+        note: "Parses Codex visualize, `::persona-visual` and Orca `::orca-visual` (#41194, #41414, #41558), serves sandboxed pages with theme tokens and names pages in words for clients without `visualizations`."
+      web:
+        status: shipped
+        note: "Draws `VisualizationCard` inline with theme tokens and chart colors (#10321, #41414)."
+      ios:
+        status: gap
+        note: "Tracked in #41217; receives the worded fallback until the client declares `visualizations`."
+      android:
+        status: shipped
+        note: "Renders `ReplyPageCard` and `ReplyHtmlPage` inline and full screen on phones and tablets (#41216, #41501, #41556, #41602); Space Pro declares nothing and receives the worded fallback."
+      harmony:
+        status: gap
+        note: "Draws no pages of replies yet; `AgentEvents.ts` shows a labelled receipt only, without fetching or rendering HTML."
+    exit_bar: Every client declares `visualizations` and renders reply HTML pages inline and full screen in a sandbox with app theme tokens.
+    evidence:
+      issues: [41194, 41216, 41217]
+      paths:
+        - server/internal/transcript/orca_visual.go
+        - server/internal/node/agentexec/termhost/orcahost/visual.go
+        - server/internal/hub/transcripttext/draws.go
+        - web/src/views/chat/VisualizationCard.tsx
+        - android/feature/chat/src/main/kotlin/persona/feature/chat/ReplyPageCard.kt
+        - android/feature/settings/src/main/kotlin/persona/feature/settings/ReplyHtmlPage.kt
+        - harmony/entry/src/main/ets/core/AgentEvents.ts
+  - id: rewind-any-point
+    title: Rewind a Persona conversation to any turn or reply
+    priority: P2
+    kind: feature
+    client_changes:
+      - Read capabilities.rewind_any_point and replay spec/fixtures/rewind-edit/rewind_points.json beside eligibility.json.
+      - Offer rewind on every turn and reply, with a preview before confirming, a new check when the conversation moves on meanwhile, and Stop and rewind on a running turn. (The server also takes a single tool step; no client offers one.)
+      - Add the list of turns, and Rewind to before this turn under a refused turn, whose confirmation leads to the list.
+    impact: A conversation whose turns are refused can be brought back from any point, not only from a message the owner typed.
+    rollout: Clients without the change keep rewinding the owner's own messages of an idle conversation.
+    clients:
+      server:
+        status: shipped
+        note: Claude Code conversations. Codex and Antigravity do not advertise the capability yet.
+      web:
+        status: shipped
+        note: List, confirmation, message menus and the refusal's action. The list's menu entry and the button on messages nobody typed start hidden (Interface Layout).
+      ios:
+        status: gap
+        note: Keeps the eligibility.json rule.
+      android:
+        status: gap
+        note: Keeps the eligibility.json rule.
+      harmony:
+        status: gap
+        note: Keeps the eligibility.json rule.
+    exit_bar: Every client replays rewind_points.json.
+    evidence:
+      issues: [40310]
+      paths:
+        - server/internal/transcript/rewind_point.go
+        - server/internal/node/assistant_rewind.go
+        - web/src/lib/rewind-points.ts
+        - web/src/pages/rewind/RewindPicker.tsx
+        - spec/fixtures/rewind-edit/rewind_points.json
   - id: selective-background-unread
     title: Selective background results in Agents Unread
     priority: P2
@@ -1990,6 +2096,39 @@ items:
         - android/feature/settings/src/main/kotlin/persona/feature/settings/IntegrationsState.kt
         - android/feature/settings/src/main/kotlin/persona/feature/settings/ExtensionUiScreen.kt
         - docs/extensions/extensions.md
+  - id: machine-op-guard-switch
+    title: Per-machine switch for the 1Password CLI guard
+    priority: P2
+    kind: feature
+    client_changes:
+      - Show the switch per computer from `GET /api/v1/machines/{mid}/op-guard` and change it with `PUT {"on"}`, on by default, with the risk of turning it off in its footer.
+      - Hide the switch when the hub answers 404 (a hub older than the route).
+    impact: An owner at their desk can let Agents run the 1Password CLI and approve it themselves, while unattended computers keep the guard.
+    rollout: Additive route and node.configure field; a hub or node that never says keeps the guard on, and the assistant can already change it through `persona_settings` with a phone card.
+    clients:
+      server:
+        status: shipped
+        note: "`devices/op_guard.go` keeps the switch and sends `node.configure op_guard`; `node/secgate/op_guard.go` applies it to the environment, the PATH shim and the PreToolUse gate; `hub/httpauth/self_settings_opguard.go` adds `agents.op_guard`."
+      web:
+        status: gap
+        note: No settings row yet; the switch is reachable through the API and the assistant's `persona_settings`.
+      ios:
+        status: gap
+        note: No settings row yet; the switch is reachable through the API and the assistant's `persona_settings`.
+      android:
+        status: gap
+        note: No settings row yet; the switch is reachable through the API and the assistant's `persona_settings`.
+      harmony:
+        status: gap
+        note: No settings row yet; the switch is reachable through the API and the assistant's `persona_settings`.
+    exit_bar: Every client with machine settings shows the switch for each computer, reads and writes the route, and hides it on a hub without the route.
+    evidence:
+      issues: [25340]
+      paths:
+        - server/internal/devices/op_guard.go
+        - server/internal/node/secgate/op_guard.go
+        - server/internal/hub/httpauth/self_settings_opguard.go
+        - docs/extensions/secret-providers.md
   - id: model-names-and-reply-model
     title: Friendly model names, the answering model on each reply, and switches that are no message
     priority: P2
@@ -1997,6 +2136,7 @@ items:
     client_changes:
       - Name models through the shared formatter checked against `spec/fixtures/model-names`; the composer button and lists name the model picked, never the gateway's echo.
       - Under each reply, name the model that answered; its exact reported id and a copy button one tap away; say plainly when it is not the model picked.
+      - Compare each reply with its own optional `turn_model` before using the session request or switch history. A dedicated supervision turn leaves the next message’s pick intact.
       - Draw a `model_switch` notice as "Switched to ..." on the next reply instead of a user message; keep the thinking effort across a switch where the model takes it.
     impact: People choose and read models by name, see which model actually answered, and never see a switch as a message they did not type.
     rollout: The new `model_switch` notice field is optional; older clients show it as a notice, and newer clients keep drawing an older hub's `/model` user message as before.
@@ -2018,7 +2158,7 @@ items:
         note: "The composer names the pick and each reply names the answering model, including switches and fallbacks (#26576, #31228). Node tests cover attribution. The emulator suite verified catalog discovery, handoff confirmation and refusal, then a successful pick. `ohosTest` against live `mock_hub.py` on the API 26 Mate 90 Pro emulator (#37339) passed 2/2 (`VISUAL_PASS`)."
     exit_bar: Every client passes the shared model-names fixture, names the picked model on its composer, labels each reply with the model that answered (loud when it differs from the pick), and draws a switch as a marker on the next reply.
     evidence:
-      issues: [26534, 26575, 26576, 31884, 31228, 37339]
+      issues: [26534, 26575, 26576, 31884, 31228, 37339, 40370]
       paths:
         - apple/Shared/ModelNames.swift
         - apple/Persona/Views/Chat/SessionModes.swift

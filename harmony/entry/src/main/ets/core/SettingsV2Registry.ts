@@ -201,7 +201,7 @@ function categoryMultilingualTerms(id: SettingsV2CategoryId): string[] {
     case 'automation': return ['automation', '自动化', '自動化', 'schedules', 'routines', '定时任务', 'triage', 'watches', 'follow-up', 'orchestration', 'autonomous', '自主', 'done close', 'idle close', 'inbox automation', 'command source', 'run-script', 'zero-token', 'unread quiet', '已完成自动关闭', '空闲关闭', '收件箱自动化', '命令源', '脚本自动化', '未读折叠', '完了後停止', 'コマンドソース', 'スクリプト自動化', '未読折りたたみ'];
     case 'safety': return ['safety', 'permissions', '安全', '权限', '権限', 'approval', 'privacy', '隐私', 'ledger', 'authorizations'];
     case 'models': return ['models', '模型', 'モデル', 'launchers', 'providers', '启动器', 'ランチャー'];
-    case 'agents': return ['agents', 'agent', 'エージェント', 'claude', 'codex', 'agy', 'antigravity', 'folders', 'cli'];
+    case 'agents': return ['agents', 'agent', 'エージェント', 'claude', 'codex', 'agy', 'antigravity', 'folders', 'cli', 'template', 'templates', 'agent console', '模板', '控制台', 'テンプレート', 'コンソール'];
     case 'repositories': return ['repositories', 'repo', 'repos', 'git', 'github', 'gitlab', '代码库', '仓库', 'リポジトリ'];
     case 'skills': return ['skills', 'skill', 'cli', 'shared', 'saved prompts', '技能', '提示词', 'スキル', 'プロンプト'];
     case 'integrations': return ['integrations', '集成', '連携', 'channels', 'connectors', 'inbox sources', 'extensions', '频道', '连接器'];
@@ -308,6 +308,8 @@ const ENTRIES: SettingsV2EntryMeta[] = [
     searchTerms: ['codex', 'openai', 'cli'] },
   { id: 'phone_agy_config', category: 'agents', titleKey: 'phone_agy_config', assistantScoped: true, requiresPairedHub: true,
     searchTerms: ['agy', 'antigravity', 'cli'] },
+  { id: 'phone_agent_templates', category: 'agents', titleKey: 'native_templates_title', assistantScoped: false, requiresPairedHub: true,
+    searchTerms: ['template', 'templates', 'agent console', 'default', 'plain', 'short', '模板', '控制台', '精简', 'テンプレート', 'コンソール'] },
 
   // Capabilities > Repositories
   { id: 'repositories', category: 'repositories', titleKey: 'repos_title', assistantScoped: true, requiresPairedHub: true, routePage: 'v2_category:repositories',

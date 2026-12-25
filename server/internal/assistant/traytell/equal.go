@@ -32,6 +32,8 @@ func trayTodoEqual(a, b *assistantwire.TrayTodo) bool {
 		a.ItemType != b.ItemType ||
 		a.Audience != b.Audience ||
 		a.Origin != b.Origin ||
+		a.DirectionID != b.DirectionID ||
+		a.EffectiveDirectionID != b.EffectiveDirectionID ||
 		a.PlanID != b.PlanID ||
 		a.PartOf != b.PartOf ||
 		a.DoneBy != b.DoneBy ||
@@ -461,6 +463,7 @@ func ownerAskEqual(a, b *assistantwire.OwnerAsk) bool {
 			ap.Mode != bp.Mode ||
 			ap.Source != bp.Source ||
 			ap.Reason != bp.Reason ||
+			ap.UnverifiedCause != bp.UnverifiedCause ||
 			ap.Workspace != bp.Workspace ||
 			ap.RoleLabel != bp.RoleLabel ||
 			!slices.Equal(ap.AllowedModes, bp.AllowedModes) {

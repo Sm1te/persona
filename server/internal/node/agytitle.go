@@ -9,26 +9,8 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// An agy pane's row is herdr's agent (sessions.go), titled with the terminal's title. agy sets none, so the row kept the
-// shell's ("user@host: /path") or nothing, and the apps showed herdr's tab name ("agent-2") even once the node read the
-// pane's conversation (#13639). Once the node knows that conversation (agyConversation, agypane.go), the row is titled
-// after it, as the companion titles the conversation's own row (integrations/antigravity, listSessions):
-//   - the companion's title for it, unless that is its stand-in for a conversation agy has not titled (agyStandInTitle);
-//   - else agy's own title: the summary the CLI keeps for each conversation in cache/conversation_metadata.json. agy
-//     does not record whether a person or its model chose it, so its provenance stays unknown and Persona's automatic
-//     naming leaves it as it is;
-//   - else the first message the user typed into it, clipped like any untitled row's (promptTitle), with title_source
-//     "prompt", which Persona's automatic naming may replace.
-// With none of them yet, and while the conversation is not known, the terminal's title stands.
-
 // agyStandIn is the title the companion gives a conversation agy has not titled and that has no folder.
 const agyStandIn = "Antigravity"
-
-// agyMetadataFile is where agy's CLI keeps a summary of each of its conversations, under its data directory.
-var agyMetadataFile = filepath.Join("cache", "conversation_metadata.json")
-
-// agyMetadataMax bounds the metadata file read for titles: a conversation's summary is under 2 KiB.
-const agyMetadataMax = 16 << 20
 
 type agyTitleBook = panebind.AgyTitleBook
 
@@ -44,7 +26,7 @@ func (n *Node) agyPaneTitleIn(s *proto.Session, conversation string, pass *codex
 		s.Title = ""
 	}
 	if conversation != "" {
-		if r, _, ok := n.runtimes.rowOf(agyAgent + "-" + conversation); ok && r.Title != "" && (r.TitleManual || !agyStandInTitle(r)) {
+		if r, _, ok := n.runtimes.rowOf(agyAgent + "-" + conversation); ok && r.Title != "" && (r.TitleManual || !panebind.IsStandInTitle(r, agyStandIn)) {
 			s.Title, s.TitleManual, s.TitleSource = r.Title, r.TitleManual, r.TitleSource
 			return true
 		}
@@ -93,14 +75,7 @@ func (n *Node) syncAgyHerdrTitle(id, pane, conversation string, s proto.Session)
 	})
 }
 
-// agyStandInTitle: the companion lists r under the name it gives a conversation agy has not titled (its folder's name,
-// else agyStandIn), not a title of the conversation's.
-func agyStandInTitle(r proto.Session) bool {
-	return r.Title == agyStandIn || r.Cwd != "" && r.Title == filepath.Base(r.Cwd)
-}
-
-// agyNativeTitle is agy's own title for conversation, "" while it has none or its metadata cannot be read. agy rewrites
-// the file as its conversations go on and the list is built every second, so it is parsed again only when it changed.
+// agyNativeTitle is agy's own title for conversation, "" while it has none or its metadata cannot be read.
 func (n *Node) agyNativeTitle(conversation string) string {
 	return n.agyNativeTitleIn(conversation, nil)
 }
@@ -111,7 +86,7 @@ func (n *Node) agyNativeTitleIn(conversation string, pass *codexListPass) string
 		passBooks = &pass.agyTitleBooks
 	}
 	return panebind.AgyResolveNativeTitle(
-		filepath.Join(n.agyRootKnownFor(conversation), agyMetadataFile), conversation, agyMetadataMax, passBooks,
+		filepath.Join(n.agyRootKnownFor(conversation), filepath.FromSlash(panebind.MetadataRelPath)), conversation, panebind.MetadataMaxBytes, passBooks,
 		func(path string) *agyTitleBook { n.mu.Lock(); defer n.mu.Unlock(); return n.agyTitles[path] },
 		func(path string, book *agyTitleBook) {
 			n.mu.Lock()

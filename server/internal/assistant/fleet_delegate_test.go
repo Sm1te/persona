@@ -171,7 +171,7 @@ func TestDelegateOnlyQuestions(t *testing.T) {
 }
 
 // An Orca item question stays with the owner. The assistant is not asked, and interaction_answer cannot
-// resolve it: the local runtime refuses the owner comment, so a delivered answer would not land.
+// resolve it: its answer reaches the bot as the owner's own words.
 func TestOrcaOwnerItemStaysWithTheOwner(t *testing.T) {
 	df := newDelegateFleet(t, func(DelegateParams) (DelegateResult, error) {
 		return DelegateResult{Answer: true, Answers: map[string]string{"用哪个分支？": "main"}}, nil

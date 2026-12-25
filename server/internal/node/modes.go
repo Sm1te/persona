@@ -100,11 +100,12 @@ func (p assistantValidationPort) StateLauncher(id string) string {
 func (p assistantValidationPort) ConversationAgent(id string) string {
 	return p.n.conversationAgent(id)
 }
-func (n *Node) setProcModelEffort(p *assistantProc, effort string, setProcEffort bool) {
+func (n *Node) setProcModelEffort(p *assistantProc, effort string, setProcEffort bool) bool {
 	if p == nil {
-		return
+		return false
 	}
 	p.mu.Lock()
+	sup := p.model.supervision
 	if setProcEffort {
 		p.effort = effort
 	}
@@ -112,7 +113,7 @@ func (n *Node) setProcModelEffort(p *assistantProc, effort string, setProcEffort
 	next.Effort = effort
 	if sameTurn(p.model, next) {
 		p.mu.Unlock()
-		return
+		return sup
 	}
 	p.model.Effort = effort
 	launcher, model, hasFP := p.launcher, p.model, p.fingerprint != ""
@@ -125,6 +126,7 @@ func (n *Node) setProcModelEffort(p *assistantProc, effort string, setProcEffort
 		}
 		p.mu.Unlock()
 	}
+	return sup
 }
 func modeFlags(mode, effort string) string { return modelpool.ModeFlags(mode, effort) }
 
@@ -278,7 +280,7 @@ func (n *Node) writeModes(id, cwd, mode, effort string, explicit, modelEffort bo
 		if patch.SetCwd() {
 			st.Cwd = patch.Cwd()
 		}
-		if preserveOrClearPlanThen(st, prevMode, mode) {
+		if preserveOrClearPlanThen(st, prevMode, mode, false) {
 			changed = true
 		}
 		if patch.SetAppMode() {
@@ -787,7 +789,7 @@ func (n *Node) saveStoppedClaudeSettings(ctx context.Context, id, model, mode, e
 }
 func applyStoppedSettingsPatch(v *sessionState, patch modelpool.StoppedSettingsPatch) {
 	if patch.SetMode() {
-		preserveOrClearPlanThen(v, patch.PrevMode(), patch.Mode())
+		preserveOrClearPlanThen(v, patch.PrevMode(), patch.Mode(), false)
 		v.AppMode, v.AppModeExplicit, v.AppModeAt = patch.Mode(), true, patch.ModeAt()
 	}
 	if patch.SetEffort() {
@@ -1131,17 +1133,20 @@ func (n *Node) recordAssistantMode(p *assistantProc, field, value string, explic
 			value = effortAuto
 		}
 	}
+	isExplicit := len(explicit) > 0 && explicit[0]
 	n = p.ownerOr(n)
 	if field == "mode" {
 		p.mu.Lock()
 		p.mode = value
 		p.mu.Unlock()
 		n.noteModes(p.id, value, "")
-		n.persistModesIn(p.id, p.cwd, value, "", explicit...)
+		n.persistModesIn(p.id, p.cwd, value, "", isExplicit)
 	} else {
-		n.setProcModelEffort(p, value, true)
-		n.noteModes(p.id, "", value)
-		n.persistModesWithModelEffort(p.id, p.cwd, "", value, false)
+		sup := n.setProcModelEffort(p, value, true)
+		if !sup || isExplicit {
+			n.noteModes(p.id, "", value)
+			n.persistModesWithModelEffort(p.id, p.cwd, "", value, false)
+		}
 	}
 }
 

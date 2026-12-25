@@ -16,7 +16,8 @@ import type { Session } from "../lib/types";
 import { useReviewSourceContext } from "./review-source-context";
 import { copyText, toast } from "./atoms";
 import { tableHtml, tableToTsv } from "./tableCopy";
-import { pinTableScrollbar } from "./table-scrollbar";
+import { pinTableScrollbar, SCROLL_BOXES } from "./table-scrollbar";
+import "./table-head.css";
 import { writeRichClipboard } from "./richClipboard";
 import { t } from "../i18n";
 import { Icon, type IconName } from "./icons";
@@ -57,6 +58,7 @@ import { renderMarkdown } from "./markdown-render";
 import { compileInWorker, markdownWorkerSupported } from "./markdown-worker";
 import { useBlockShare } from "./block-share";
 import { CodeTerminal, isShellLanguage } from "./code-terminal";
+import { SLOP } from "../lib/drawer";
 
 export { trimURL, splitCode, normalizeMath, linkify, hasMath } from "./markdown-syntax";
 export { rehypeTableBreaks } from "./markdown-rehype";
@@ -531,14 +533,18 @@ export function cellFits(node: unknown): boolean {
   return Boolean(node) && walk(node as HastNode);
 }
 
+/** Whether the page has text selected: a click that ends a selection is the selection's, not a copy. */
+function hasTextSelection(): boolean {
+  const sel = typeof window !== "undefined" ? window.getSelection?.() : null;
+  return sel ? (typeof sel.isCollapsed === "boolean" ? !sel.isCollapsed : Boolean(sel.toString?.())) : false;
+}
+
 function handleInlineCodeCopy(e: React.MouseEvent<HTMLElement> | React.KeyboardEvent<HTMLElement>) {
   // Ignore fenced code blocks and code inside links.
   const el = e.currentTarget;
   if (el.closest("pre, a")) return;
   if ("key" in e && e.key !== "Enter" && e.key !== " ") return;
-  const sel = typeof window !== "undefined" ? window.getSelection?.() : null;
-  const hasSelection = sel ? (typeof sel.isCollapsed === "boolean" ? !sel.isCollapsed : Boolean(sel.toString?.())) : false;
-  if (!("key" in e) && hasSelection) return;
+  if (!("key" in e) && hasTextSelection()) return;
   e.preventDefault?.();
   const text = el.textContent ?? "";
   if (!text) return;
@@ -562,6 +568,9 @@ function textOf(node: React.ReactNode): string {
   if (node && typeof node === "object" && "props" in node) return textOf((node as { props: { children?: React.ReactNode } }).props.children);
   return "";
 }
+
+// What a click in a code block's body leaves to itself rather than copying the block.
+const BODY_CONTROLS = "a, button, input, select, textarea, label, summary, [role='button'], [role='link'], [contenteditable='true']";
 
 // A fenced block colors itself once the grammars are in and it is near the viewport (stream/highlight.ts, #2465): its
 // <code> takes rehype-highlight's classes and tokens. Copying takes its text, which highlighting does not change.
@@ -589,6 +598,19 @@ function CodeBlock({ children, lang = "" }: { children: React.ReactNode; lang?: 
     setCopied(true);
     window.clearTimeout(timerRef.current);
     timerRef.current = window.setTimeout(() => setCopied(false), 1500);
+  };
+
+  // a click or tap on the block's body copies it as Copy does (#34241): only one that stayed where it went down (a drag
+  // selects or scrolls), left nothing selected, was not a long press (its menu) or taken by the page to scroll, and did
+  // not land on a link or control in the block
+  const press = useRef<{ x: number; y: number } | null>(null);
+  const handleBodyClick = (e: React.MouseEvent<HTMLPreElement>) => {
+    const start = press.current;
+    press.current = null;
+    if (!start || e.defaultPrevented || e.button !== 0 || Math.hypot(e.clientX - start.x, e.clientY - start.y) >= SLOP) return;
+    const hit = (e.target as Element).closest(BODY_CONTROLS);
+    if ((hit && e.currentTarget.contains(hit)) || hasTextSelection()) return;
+    handleCopy();
   };
 
   // a title bar on top, as Telegram draws it (#2984): the language, line-wrap toggle, and Copy. The bar and the notice
@@ -653,7 +675,15 @@ function CodeBlock({ children, lang = "" }: { children: React.ReactNode; lang?: 
         </div>
         {terminal && <div ref={setNotice} data-code-notice="" />}
       </div>
-      <pre ref={pre}>{lit && isValidElement(code) ? cloneElement(code as ReactElement<{ className?: string }>, lit) : children}</pre>
+      <pre
+        ref={pre}
+        onPointerDown={(e) => (press.current = e.button === 0 ? { x: e.clientX, y: e.clientY } : null)}
+        onPointerCancel={() => (press.current = null)}
+        onContextMenu={() => (press.current = null)}
+        onClick={handleBodyClick}
+      >
+        {lit && isValidElement(code) ? cloneElement(code as ReactElement<{ className?: string }>, lit) : children}
+      </pre>
     </div>
   );
 }
@@ -670,8 +700,9 @@ function CodeBlock({ children, lang = "" }: { children: React.ReactNode; lang?: 
 // read laid out every table's exchange when a long chat opened, the ones skipped off screen too (#2905). A table in a
 // skipped exchange is placed when the exchange is drawn; the button only shows on hover, so it is there before it is seen.
 // The same report says whether the table overflows its column; a wide one in a chat gets a horizontal scrollbar pinned to
-// the chat's bottom edge while its own is below it (table-scrollbar.ts).
-interface TableCapWrite { pin: () => void; place: () => void }
+// the chat's bottom edge while its own is below it (table-scrollbar.ts). And it says whether the table is taller than the
+// area it scrolls in: the header row of one that is stays at the top of that area (table-head.css).
+interface TableCapWrite { pin?: () => void; place: () => void }
 /** What each observed element's table reads; one ResizeObserver for every table on the page. Its report reads every
  *  table it names first, then moves the scrollbars, then writes every cap: a long chat's tables were each read after
  *  the last one's writes, and each read laid the page out again, two layouts a table when a chat with tables opened. */
@@ -682,7 +713,7 @@ function observeTableCap(els: (Element | null)[], read: () => TableCapWrite | nu
     const reads = new Set<() => TableCapWrite | null>();
     for (const e of entries) for (const r of tableCaps.get(e.target) ?? []) reads.add(r);
     const writes = [...reads].map((r) => r()).filter((w): w is TableCapWrite => w !== null);
-    for (const w of writes) w.pin();
+    for (const w of writes) w.pin?.();
     for (const w of writes) w.place();
   });
   const observer = tableCapObserver;
@@ -713,6 +744,15 @@ function setStyle(el: HTMLElement, key: "top" | "right" | "height", value: strin
   if (el.style[key] !== value) el.style[key] = value;
 }
 
+/** Marks a tall table and sets how far down it its header row can go (table-head.css); 0 for any other table. On the
+ *  wrap, not the table: a copied table is the table's own markup. */
+function setHeadTravel(wrap: HTMLElement, travel: number) {
+  const value = travel > 0 ? `${travel}px` : "";
+  if (wrap.style.getPropertyValue("--head-travel") === value) return;
+  wrap.style.setProperty("--head-travel", value);
+  wrap.toggleAttribute("data-tall-table", value !== "");
+}
+
 function TableBlock({ children, ref: _ref, ...rest }: React.ComponentProps<"table">) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const tableRef = useRef<HTMLTableElement>(null);
@@ -725,6 +765,20 @@ function TableBlock({ children, ref: _ref, ...rest }: React.ComponentProps<"tabl
     const cap = capRef.current;
     if (!table || !cap) return;
     const pin = pinTableScrollbar(table);
+    // How tall the table was at its own last report, and how far its header can go: a report of the area it scrolls in
+    // compares that height, and never reads a table again. A long document's tables off screen are not laid out.
+    let tall = 0;
+    let travel = 0;
+    // That area is looked up each time (a fold that opens is no longer one): the chat or a box in it, else the window.
+    const headTravel = () => tall > (table.closest(SCROLL_BOXES) ?? document.documentElement).clientHeight ? travel : 0;
+    const areaResized = (): TableCapWrite | null => {
+      if (!tall || !cap.parentElement) return null;
+      const host = cap.parentElement;
+      const far = headTravel();
+      return { place: () => setHeadTravel(host, far) };
+    };
+    const areas: Element[] = [document.documentElement];
+    for (let box = table.closest(SCROLL_BOXES); box; box = box.parentElement?.closest(SCROLL_BOXES) ?? null) areas.push(box);
     // Every read first, the writes after: the cap's placement, read in the same report as every other table's.
     const read = (): TableCapWrite | null => {
       const host = cap.parentElement;
@@ -735,24 +789,30 @@ function TableBlock({ children, ref: _ref, ...rest }: React.ComponentProps<"tabl
       // the header row, its bottom line left showing
       const head = table.rows[0];
       const height = head ? Math.max(0, head.offsetHeight - 1) : undefined;
+      tall = table.offsetHeight;
+      travel = table.tHead ? table.clientHeight - table.tHead.offsetHeight : 0;
+      const far = headTravel();
       return {
         pin: () => pin?.update(wide),
         place: () => {
           setStyle(cap, "top", `${top}px`);
           setStyle(cap, "right", `${gap}px`);
           if (height !== undefined) setStyle(cap, "height", `${height}px`);
+          setHeadTravel(host, far);
         },
       };
     };
     if (typeof ResizeObserver === "undefined") {
       const write = read();
-      write?.pin();
+      write?.pin?.();
       write?.place();
       return pin?.stop;
     }
     const stop = observeTableCap([table, cap.parentElement], read);
+    const stopAreas = observeTableCap(areas, areaResized);
     return () => {
       stop();
+      stopAreas();
       pin?.stop();
     };
   }, []);

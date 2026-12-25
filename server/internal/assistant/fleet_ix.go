@@ -165,9 +165,9 @@ func (s *Service) elicitationReachable(ix proto.Interaction) bool {
 
 // ---- telling ----
 
-// orcaOwnerItemCard is a bot item question (id prefix orcaitem_). From Orca 1.4.272 the local socket
-// is a local CLI, and bots.items.owner.comment answers invalid_argument "Only your owner changes items
-// this way, in Orca." An assistant conversation cannot deliver that answer. The card stays with the owner.
+// orcaOwnerItemCard is a bot item question (id prefix orcaitem_). The bot gets its answer as its owner's own
+// words, a comment on the item or a message in its chat (docs/integrations/orca.md "How an answer reaches the bot"),
+// so an assistant conversation never answers it. The card stays with the owner.
 func orcaOwnerItemCard(ix proto.Interaction) bool {
 	return cardpolicy.OrcaOwnerItemCard(ix)
 }
@@ -510,7 +510,8 @@ func (s *Service) markTold(ix proto.Interaction) {
 func (s *Service) nodeInteraction(ctx context.Context, ix proto.Interaction) (proto.Resolution, error) {
 	// Only native hook claims can reach the capability check. Never store
 	// them on a card or reuse them in another approval flow.
-	loop, write, read := dispatchcap.NativeClaims(ix)
+	loop, write, read, externalRead := dispatchcap.NativeClaims(ix)
+	planSelfEntered := ix.Kind == proto.IxPlan && ix.PlanSelfEntered
 	ix = codexq.StripCardFields(ix)
 	outboundvoice.ScrubIngress(&ix)
 	if reservedCard(ix) {
@@ -525,7 +526,8 @@ func (s *Service) nodeInteraction(ctx context.Context, ix proto.Interaction) (pr
 	}
 	// Session capabilities decide first, including read-only restrictions. Ambiguous commands still ask.
 	request := ix
-	request.LoopPathsVerified, request.WorkspaceWriteVerified, request.ReadPathsVerified = loop, write, read
+	request.LoopPathsVerified, request.WorkspaceWriteVerified, request.ReadPathsVerified, request.ExternalReadVerified = loop, write, read, externalRead
+	request.PlanSelfEntered = planSelfEntered
 	if r, decided, err := s.capabilityDecide(ctx, request, &ix.ReadPathsUnconfirmed); decided || err != nil {
 		return r, err
 	}
@@ -2271,7 +2273,8 @@ func honest(ix proto.Interaction, r proto.Resolution) proto.Resolution {
 // has a computer terminal to hand back to, a question no more than a permission (#23250), so NoHandBack is always set.
 func (s *Service) ownCard(ctx context.Context, ix proto.Interaction) proto.Interaction {
 	ix = s.resolveInteractionSessionTitle(ctx, ix)
-	ix.LoopPathsVerified, ix.WorkspaceWriteVerified, ix.ReadPathsVerified = false, false, false
+	ix.LoopPathsVerified, ix.WorkspaceWriteVerified, ix.ReadPathsVerified, ix.ExternalReadVerified = false, false, false, false
+	ix.PlanSelfEntered = false
 	ix.NoHandBack, ix.ReadOnlyCommand, ix.ReadPathsUnconfirmed = true, false, false // only a node's shell card carries the manager's read-only proof
 	if ix.Kind != proto.IxPermission {
 		return ix

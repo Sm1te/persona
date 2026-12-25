@@ -21,7 +21,8 @@ func TestStoppedForReview(t *testing.T) {
 		{"archived", archived, true},
 		{"read-only terminal exit", proto.Session{Status: proto.StatusOffline, Capabilities: &proto.SessionCapabilities{Read: true, StopCause: proto.StopExit}}, true},
 		{"network loss", proto.Session{Status: proto.StatusOffline}, false},
-		{"unknown runtime", proto.Session{Status: proto.StatusUnknown, Archived: true}, false},
+		{"unknown archived runtime", proto.Session{Status: proto.StatusUnknown, Archived: true}, true},
+		{"unknown unarchived runtime", proto.Session{Status: proto.StatusUnknown}, false},
 		{"interactive idle", proto.Session{Status: proto.StatusIdle, Archived: true}, false},
 		{"working", proto.Session{Status: proto.StatusWorking, Archived: true}, false},
 		{"conflicting state", proto.Session{Status: proto.StatusOffline, Archived: true, State: proto.StateWorking}, false},
@@ -163,5 +164,268 @@ func TestReviewNoActiveAgents(t *testing.T) {
 	}
 	if ReviewNoActiveAgents(ctx, 1, 0, false, false, false, false) != nil {
 		t.Fatal("cancelled context must refuse before proof creation")
+	}
+}
+
+func TestReviewResumedNoNewWork(t *testing.T) {
+	t0 := time.Date(2026, 12, 20, 11, 30, 0, 0, time.UTC)
+	resumed := t0.Add(13 * time.Minute)
+	row := proto.Session{
+		MachineID: "box", SessionID: "canonical-1", Title: "Worker",
+		Status: proto.StatusDone, State: proto.StateUnread,
+		Capabilities: &proto.SessionCapabilities{Read: true, Send: true},
+		UpdatedAt:    t0, Rev: 20,
+	}
+	row.SetAliases([]string{"pane-1"})
+	rows := []proto.Session{row}
+	live := row
+	fresh, complete, queued, epoch := true, true, 0, uint64(1)
+	noNew := true
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	mk := func(taskBlocked, roundRefuses bool, linkedAt time.Time) func() bool {
+		return ReviewResumedNoNewWork(ctx, 1, resumed, taskBlocked, func() bool { return roundRefuses },
+			func(int) (string, string, time.Time) { return "box", "pane-1", linkedAt },
+			func(context.Context, string) ([]proto.Session, map[string]bool, bool, error) {
+				return rows, nil, complete, nil
+			},
+			func(string, string) (proto.Session, bool, error) { return live, live.SessionID != "", nil },
+			func(string) bool { return fresh },
+			func(string) (uint64, time.Time) { return epoch, time.Time{} },
+			func(string) int { return queued },
+			func(proto.Session) bool { return false },
+			func(proto.Session) bool { return false },
+			func([]proto.Session, proto.Session) bool { return true },
+			func(proto.Session) bool { return noNew },
+		)
+	}
+
+	proof := mk(false, false, t0)
+	if proof == nil || !proof() {
+		t.Fatal("stopped aliased session with no new work must permit review")
+	}
+	// Write-boundary recheck invalidates on row rev change, working status, queued message, reconnect, or cancel.
+	live.Rev = 21
+	if proof() {
+		t.Fatal("advanced rev must invalidate proof at write boundary")
+	}
+	live = row
+	live.Status = proto.StatusWorking
+	if proof() {
+		t.Fatal("working row must invalidate proof at write boundary")
+	}
+	live = row
+	queued = 1
+	if proof() {
+		t.Fatal("queued input must invalidate proof at write boundary")
+	}
+	queued = 0
+	epoch++
+	if proof() {
+		t.Fatal("reconnect must invalidate proof at write boundary")
+	}
+
+	// Task-level guards, roundRefuses, or post-resumed link must refuse.
+	if mk(true, false, t0) != nil || mk(false, true, t0) != nil || mk(false, false, resumed.Add(time.Second)) != nil {
+		t.Fatal("task-level guard must refuse no-new-work review bypass")
+	}
+
+	// Missing session, stale machine, incomplete list, working alias, or noNewWork=false must refuse.
+	fresh = false
+	if mk(false, false, t0) != nil {
+		t.Fatal("stale machine must refuse")
+	}
+	fresh, complete = true, false
+	if mk(false, false, t0) != nil {
+		t.Fatal("incomplete inventory must refuse")
+	}
+	complete, noNew = true, false
+	if mk(false, false, t0) != nil {
+		t.Fatal("noNewWork=false must refuse")
+	}
+	noNew = true
+	workingAlias := proto.Session{MachineID: "box", SessionID: "other", Status: proto.StatusWorking}
+	workingAlias.SetAliases([]string{"pane-1"})
+	rows = []proto.Session{row, workingAlias}
+	if mk(false, false, t0) != nil {
+		t.Fatal("working alias must refuse")
+	}
+	rows = nil
+	if mk(false, false, t0) != nil {
+		t.Fatal("missing session must refuse")
+	}
+	rows = []proto.Session{row}
+	cancel()
+	if mk(false, false, t0) != nil {
+		t.Fatal("cancelled context must refuse")
+	}
+}
+
+func TestReviewResumedNoNewWorkChecksArchivedPredecessorSafely(t *testing.T) {
+	t0 := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	resumed := t0.Add(20 * time.Minute)
+	oldAt, newAt := t0.Add(time.Minute), t0.Add(2*time.Minute)
+	afterResumed := resumed.Add(time.Minute)
+	newRow := proto.Session{
+		MachineID: "box", SessionID: "current", Title: "Current worker",
+		Status: proto.StatusDone, State: proto.StateIdle, UpdatedAt: t0,
+	}
+	for _, tc := range []struct {
+		name           string
+		oldRow         proto.Session
+		oldLinkAt      time.Time
+		oldNoNewWork   bool
+		currentSettled bool
+		fresh          bool
+		wantProof      bool
+		wantOldRead    bool
+	}{
+		{
+			name: "pre-resumed archive row boundary avoids another transcript read",
+			oldRow: proto.Session{
+				MachineID: "box", SessionID: "old", Title: "Previous worker",
+				Status: proto.StatusUnknown, State: proto.StateUnknown, Archived: true, UpdatedAt: t0,
+			},
+			oldLinkAt:      oldAt,
+			currentSettled: true,
+			fresh:          true,
+			wantProof:      true,
+		},
+		{
+			name: "post-resumed archive update must prove no new work and refuses",
+			oldRow: proto.Session{
+				MachineID: "box", SessionID: "old", Title: "Previous worker",
+				Status: proto.StatusUnknown, State: proto.StateUnknown, Archived: true,
+				UpdatedAt: afterResumed, ArchiveChangedAt: &afterResumed,
+			},
+			oldLinkAt:      oldAt,
+			currentSettled: true,
+			fresh:          true,
+			wantOldRead:    true,
+		},
+		{
+			name: "post-resumed archive update with a clean no-new-work proof passes",
+			oldRow: proto.Session{
+				MachineID: "box", SessionID: "old", Title: "Previous worker",
+				Status: proto.StatusUnknown, State: proto.StateUnknown, Archived: true,
+				UpdatedAt: afterResumed, ArchiveChangedAt: &afterResumed,
+			},
+			oldLinkAt:      oldAt,
+			oldNoNewWork:   true,
+			currentSettled: true,
+			fresh:          true,
+			wantProof:      true,
+			wantOldRead:    true,
+		},
+		{
+			name: "unarchived unknown predecessor still blocks",
+			oldRow: proto.Session{
+				MachineID: "box", SessionID: "old", Title: "Previous worker",
+				Status: proto.StatusUnknown, State: proto.StateUnknown, UpdatedAt: t0,
+			},
+			oldLinkAt:      oldAt,
+			currentSettled: true,
+			fresh:          true,
+		},
+		{
+			name: "same-time archived link is not assumed superseded",
+			oldRow: proto.Session{
+				MachineID: "box", SessionID: "old", Title: "Previous worker",
+				Status: proto.StatusUnknown, State: proto.StateUnknown, Archived: true, UpdatedAt: t0,
+			},
+			oldLinkAt:      newAt,
+			currentSettled: true,
+			fresh:          true,
+			wantOldRead:    true,
+		},
+		{
+			name: "archived predecessor with a pending question still blocks",
+			oldRow: proto.Session{
+				MachineID: "box", SessionID: "old", Title: "Previous worker",
+				Status: proto.StatusUnknown, State: proto.StateUnknown, Archived: true,
+				PendingInteractions: 1, UpdatedAt: t0,
+			},
+			oldLinkAt:      oldAt,
+			currentSettled: true,
+			fresh:          true,
+		},
+		{
+			name: "unsettled current successor blocks even when the predecessor is historical",
+			oldRow: proto.Session{
+				MachineID: "box", SessionID: "old", Title: "Previous worker",
+				Status: proto.StatusUnknown, State: proto.StateUnknown, Archived: true, UpdatedAt: t0,
+			},
+			oldLinkAt: oldAt,
+			fresh:     true,
+		},
+		{
+			name: "unreachable machine blocks",
+			oldRow: proto.Session{
+				MachineID: "box", SessionID: "old", Title: "Previous worker",
+				Status: proto.StatusUnknown, State: proto.StateUnknown, Archived: true, UpdatedAt: t0,
+			},
+			oldLinkAt:      oldAt,
+			currentSettled: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rows := []proto.Session{tc.oldRow, newRow}
+			linkAt := []time.Time{tc.oldLinkAt, newAt}
+			oldReads := 0
+			proof := ReviewResumedNoNewWork(t.Context(), 2, resumed, false, func() bool { return false },
+				func(i int) (string, string, time.Time) {
+					return "box", []string{"old", "current"}[i], linkAt[i]
+				},
+				func(context.Context, string) ([]proto.Session, map[string]bool, bool, error) {
+					return rows, nil, true, nil
+				},
+				func(_, sid string) (proto.Session, bool, error) {
+					for _, c := range rows {
+						if c.SessionID == sid {
+							c.Archived = false // the raw node lookup has no manager archive overlay
+							return c, true, nil
+						}
+					}
+					return proto.Session{}, false, nil
+				},
+				func(string) bool { return tc.fresh },
+				func(string) (uint64, time.Time) { return 1, time.Time{} },
+				func(string) int { return 0 },
+				func(proto.Session) bool { return false },
+				func(proto.Session) bool { return false },
+				func(_ []proto.Session, c proto.Session) bool {
+					return c.SessionID != "current" || tc.currentSettled
+				},
+				func(c proto.Session) bool {
+					if c.SessionID == "old" {
+						oldReads++
+						return tc.oldNoNewWork
+					}
+					return true
+				},
+			)
+			if tc.wantProof && (proof == nil || !proof()) {
+				t.Fatal("review did not pass with a settled current successor")
+			}
+			if !tc.wantProof && proof != nil {
+				t.Fatal("unsafe predecessor or successor was skipped")
+			}
+			if (oldReads > 0) != tc.wantOldRead {
+				t.Fatalf("old transcript proof calls = %d, want read=%v", oldReads, tc.wantOldRead)
+			}
+		})
+	}
+}
+
+func TestWithoutEndKeepsArchivedUnknownFailClosed(t *testing.T) {
+	row := proto.Session{
+		MachineID: "box", SessionID: "old", Agent: "pi",
+		Status: proto.StatusUnknown, State: proto.StateUnknown, Archived: true,
+		UpdatedAt: time.Now().UTC(),
+	}
+	stop := withoutEnd("box / old", row, nil, row.UpdatedAt.Add(-time.Minute))
+	if !stop.Refuses() {
+		t.Fatalf("withoutEnd accepted an archived unknown row without native turn-end proof: %+v", stop)
 	}
 }

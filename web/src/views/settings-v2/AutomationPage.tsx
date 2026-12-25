@@ -2,6 +2,7 @@
 // Organizes proactive runs (routines, watches, lazy AI twin), consolidated conversation/follow-up flow,
 // task dispatch & trust rules, agent follow-up, flat supervision & orchestration, session triage,
 // and consolidated session compaction & idle release.
+import { placementAction } from "../../lib/ui-placement-menu";
 import { Suspense, useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, type FormEvent } from "react";
 import { moduleById, moduleOn, useModuleStates } from "../../core/module-host";
 import { moduleSwitchedOff } from "../../core/module-switch";
@@ -12,6 +13,7 @@ import { lazyPage } from "../../lib/lazy-page";
 import { MANAGER_HEADER, useKnownDefault } from "../../lib/manager-choice";
 import { navigate } from "../../lib/router";
 import { momentLabel, upcoming, type Task } from "../../lib/routines";
+import { agentApprovalModeTitle, CODING_AGENT_PERMISSION_ANCHOR } from "../../lib/agent-permission-copy";
 import { integrationHref, settingsHref } from "../../lib/settings-href";
 import { githubAuthSettingsHref } from "../../lib/delivery-verification";
 import { useDeliveryGateAuthStatus } from "../../lib/useDeliveryGateAuthStatus";
@@ -95,6 +97,8 @@ interface AutomationProfile extends AgentAutoNamingState, AutoCompactProfile, To
   orchestration_policy?: string;
   /** "model_led_retired" when the hub moved the retired model_led tier to guided. */
   orchestration_policy_notice?: string;
+  /** Unified three-tier permission level ("default" | "auto" | "bypassPermissions"). Present on unified managers. */
+  permission_tier?: string;
   task_lessons?: boolean;
   wait_until?: boolean;
   accept_goal_landing_check?: boolean;
@@ -390,6 +394,8 @@ function AutomationPageInner({
     || (typeof info?.cache_keepalive_minutes === "number" && info.cache_keepalive_minutes !== CACHE_KEEPALIVE_DEFAULTS.cache_keepalive_minutes)
     || (typeof info?.cache_keepalive_max === "number" && info.cache_keepalive_max !== CACHE_KEEPALIVE_DEFAULTS.cache_keepalive_max);
   const workGuideCustomized = info?.work_guide === false;
+  const deliveryAuthNeedsAttention = info?.delivery_gate !== undefined && info.delivery_gate !== "off"
+    && (githubAuthStatus?.state === "missing" || githubAuthStatus?.state === "error");
 
   const hasAgentFollowUp = Boolean(
     info && (
@@ -470,7 +476,22 @@ function AutomationPageInner({
         </PageBoundary>
       </Group>
 
-      <ParkWatchAutoApprove manager={manager} profile={info} onSaved={(saved) => setInfo((current) => current ? { ...current, ...saved } : current)} />
+      {typeof info?.permission_tier === "string" && info.permission_tier !== "" ? (
+        <Group title={t("settings-park-watch.title")}>
+          <Row
+            anchor="park-watch-auto-approve"
+            label={t("settings-park-watch.auto_approve")}
+            hint={t("settings-agent-permissions.unified_managed_hint")}
+            wrapHint
+            wrapLabel
+            onClick={() => navigate(`${settingsHref("safety", null, false, manager)}#${CODING_AGENT_PERMISSION_ANCHOR}`)}
+          >
+            <span className="text-submeta text-ink-2">{agentApprovalModeTitle(info.permission_tier)}</span>
+          </Row>
+        </Group>
+      ) : (
+        <ParkWatchAutoApprove manager={manager} profile={info} onSaved={(saved) => setInfo((current) => current ? { ...current, ...saved } : current)} />
+      )}
       <WatchStallSettings manager={manager} profile={info} onSaved={(saved) => setInfo((current) => current ? { ...current, ...saved } : current)} />
 
       {/* 2. Conversation & follow-up flow: consolidates legacy single-switch cards & footers */}
@@ -738,7 +759,7 @@ function AutomationPageInner({
         <PageBoundary page="workspace-naming">
           <Suspense
             fallback={(
-              <Group anchor="workspace-naming" title={t("workspace-naming.title")}>
+              <Group anchor="workspace-naming" title={t("workspace-naming.title")} collapsible>
                 <div className="px-4 py-3"><Loading /></div>
               </Group>
             )}
@@ -749,6 +770,7 @@ function AutomationPageInner({
               version={info.workspace_naming_version}
               title={t("workspace-naming.title")}
               anchor="workspace-naming"
+              collapsible
             />
           </Suspense>
         </PageBoundary>
@@ -764,7 +786,7 @@ function AutomationPageInner({
 
       {/* 4. Agent follow-up & lifecycle */}
       {hasAgentFollowUp && info && (
-        <Group anchor="agents" title={t("settings-assistantsettings.agents_title")}>
+        <Group anchor="agents" title={t("settings-assistantsettings.agents_title")} collapsible>
           {supportsAgentAutoNaming(info) && (
             <AgentAutoNaming
               info={info}
@@ -927,7 +949,7 @@ function AutomationPageInner({
 
       {/* 5. Flat supervision & orchestration (no nested Advanced Disclosure wrapper) */}
       {hasSupervision && info && (
-        <Group anchor="advanced-automation" title={t("settings-v2.section_supervision")}>
+        <Group anchor="advanced-automation" title={t("settings-v2.section_supervision")} collapsible reveal={deliveryAuthNeedsAttention}>
           {typeof info.main_supervises_own_tasks === "boolean" && (
             <Row
               anchor="main-supervises"
@@ -1148,7 +1170,18 @@ function AutomationPageInner({
               />
             </Row>
           )}
-          {typeof info.orchestration_policy === "string" && (
+          {typeof info.permission_tier === "string" && info.permission_tier !== "" ? (
+            <Row
+              anchor="orchestration-policy"
+              label={t("settings-assistantsettings.orchestration_policy")}
+              hint={t("settings-agent-permissions.unified_managed_hint")}
+              wrapHint
+              wrapLabel
+              onClick={() => navigate(`${settingsHref("safety", null, false, manager)}#${CODING_AGENT_PERMISSION_ANCHOR}`)}
+            >
+              <span className="text-submeta text-ink-2">{agentApprovalModeTitle(info.permission_tier)}</span>
+            </Row>
+          ) : typeof info.orchestration_policy === "string" && (
             <OrchestrationPolicyRow
               value={info.orchestration_policy}
               notice={info.orchestration_policy_notice}
@@ -1184,10 +1217,13 @@ function AutomationPageInner({
                 data-ui-placement={SCHEDULES_USAGE_TASK_OUTCOMES}
                 on={info.usage_task_outcomes}
                 disabled={readOnly || busyField === "usage_task_outcomes"}
-                onChange={(on) => void patchOptimistic("usage_task_outcomes", { usage_task_outcomes: on }, {
-                  confirmKey: "usage_task_outcomes",
-                  unconfirmedKey: "settings-assistantsettings.save_failed",
-                })}
+                onChange={placementAction(
+                  phoneLayout ? "compact" : "regular", "core/schedules.automation-toolbar", SCHEDULES_USAGE_TASK_OUTCOMES, "direct",
+                  (on: boolean) => void patchOptimistic("usage_task_outcomes", { usage_task_outcomes: on }, {
+                    confirmKey: "usage_task_outcomes",
+                    unconfirmedKey: "settings-assistantsettings.save_failed",
+                  }),
+                )}
                 label={t("settings-assistantsettings.usage_task_outcomes")}
               />
             </Row>
@@ -1364,7 +1400,7 @@ function SessionCompactionGroup({
 
   return (
     <form noValidate onSubmit={(event) => void submit(event)}>
-      <Group anchor="auto-compaction" title={t("settings-autocompact.title")}>
+      <Group anchor="auto-compaction" title={t("settings-autocompact.title")} collapsible>
         {legacy && <SettingsHint caution>{t("settings-autocompact.legacy")}</SettingsHint>}
         <CompactNumberRow
           anchor="main-compact-window"
@@ -1516,7 +1552,7 @@ function CompactNumberRow({
       wrapHint
       wrapLabel
       hint={
-        <span id={hintId} title={hintText} className={invalid ? "text-red" : undefined}>
+        <span id={hintId} role={invalid ? "alert" : undefined} title={hintText} className={invalid ? "text-red" : undefined}>
           {hintText}
         </span>
       }

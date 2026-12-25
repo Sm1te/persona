@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"context"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/ownerwait"
@@ -49,6 +50,24 @@ func (limits relayTimings) routineSupervisionSuppressedAt(t Todo, g superviseSig
 	}
 	return t.DoneAt != nil || ownerwait.SuppressesRoutineSignal(triageReviewState(t), g.Kind == sigStalled) ||
 		t.Supervision != nil && t.Supervision.Waits != nil || includeOwnerInput && limits.recentOwnerInput(t, now)
+}
+
+// signalAgain raises g, which the watch works out anew at each pass. One the digest would drop now is not raised, and so
+// not written: a pass after its task's wait raises it. If raising it would add it to the outbox, its task counts until
+// then as one with a signal (sweepMatters).
+func (s *Service) signalAgain(ctx context.Context, g superviseSignal, now time.Time) {
+	if g.Kind == sigStalled || g.Kind == sigNoProgress {
+		if handled, known := s.stalledHandled(ctx, g.Todo, g.Kind, g.Session, g.Key); known && handled {
+			return
+		}
+	}
+	if s.routineSignalSuppressed(g, now) {
+		if g.askOnly = true; s.signalReplacing(nil, g) {
+			s.supervise.heldBack.Add(g.Todo)
+		}
+		return
+	}
+	s.signal(g)
 }
 
 func (s *Service) routineSignalSuppressed(g superviseSignal, now time.Time) bool {

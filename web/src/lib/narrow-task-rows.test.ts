@@ -6,8 +6,13 @@ import { describe, expect, it } from "vitest";
 import type { TaskSummary } from "../features/tasks/types";
 import { assistantEntries, type AssistantEntries } from "./assistant-entries";
 import { partitionRunningDetails } from "./assistant-overview";
-import type { FeedItem } from "./feed";
+import { computeConversationSubtaskStatuses } from "./conversation-subtask-status";
+import { withTrayRunning } from "./conversation-tray";
+import type { ConversationTray } from "./conversation-tray-wire";
+import type { FeedItem, TaskPlan } from "./feed";
+import { beingStarted } from "./start-retry";
 import { stateName, waitName } from "./state-labels";
+import { agentRowKey } from "./task-row-status";
 import { enrichDomainTaskRows, taskSummaryToTodo, withLinkedAgents } from "./todo-domain-wire";
 import { ownerNeeds, todoBucket, triage } from "./todo-triage";
 import { todoLook } from "./todo-wait-reason";
@@ -87,6 +92,26 @@ const CASES: Case[] = [
     full: wide("t_ask", { agents: [agent("s_ask")], view: { phase: "needs_you", section: "needs_you", reason: "agent_asks", rank: 0 } }),
     summary: narrow("t_ask", { phase: "needs_you", needs: { kind: "question", since: at(2) } }),
     sessions: [session("s_ask", "t_ask", { state: "needs_you", status: "blocked" })],
+  },
+  {
+    name: "settled supervised finish, unseen (judge unable to assess)",
+    full: wide("t_fin", {
+      agents: [agent("s_fin")],
+      supervision: { supervisor: DIR, state: "" },
+      check: { verdict: "waiting", reason: "the judge model is not configured", at: at(30) },
+      view: { phase: "ready", section: "just_finished", reason: "finished_unseen", rank: 0, since: at(30) },
+    }),
+    summary: narrow("t_fin", { phase: "idle", idle: { reason: "finished", since: at(30) } }),
+    sessions: [session("s_fin", "t_fin", { state: "unread" })],
+  },
+  {
+    name: "first message not sent waits on the owner",
+    full: wide("t_first", {
+      agents: [agent("s_first")],
+      view: { phase: "needs_you", section: "needs_you", reason: "agent_asks", rank: 0 },
+    }),
+    summary: narrow("t_first", { phase: "needs_you", needs: { kind: "question", since: at(2) } }),
+    sessions: [session("s_first", "t_first", { state: "idle", status: "idle", awaiting_first_message: true })],
   },
   {
     name: "the owner's check, no detail read",
@@ -169,7 +194,7 @@ function trays(rows: Todo[], conversation: string, feed: FeedItem[] = []) {
 }
 
 describe("a narrow row whose Agents are not at hand reads as its To-dos row", () => {
-  const same = CASES.filter((c) => c.name !== "done, handed out by the main conversation");
+  const same = CASES.filter((c) => c.name !== "done, handed out by the main conversation" && c.name !== "settled supervised finish, unseen (judge unable to assess)");
   it.each(same.map((c) => [c.name, c] as const))("%s", (_name, c) => {
     expect(reading(thin(c.full.id))).toEqual(reading(c.full));
   });
@@ -181,6 +206,18 @@ describe("a narrow row whose Agents are not at hand reads as its To-dos row", ()
     expect(todoStatus(thin("t_bg"), lookup)).toBe("waiting");
     expect(todoStatus(thin("t_idle"), lookup)).toBe("follow_up");
     expect(todoStatus(thin("t_new"), lookup)).toBe("not_started");
+  });
+
+  it("does not read a settled Core finish as Not started or Starting; a linked session carries the unread mark", () => {
+    // An absent seen_at is also an older manager that cannot say whether the row was seen, so the narrow status stays
+    // conservative; the linked session list supplies the unread state and the tray still excludes Not started.
+    expect(todoStatus(thin("t_fin"), lookup)).toBe("follow_up");
+    expect(beingStarted(thin("t_fin"), {})).toBe(false);
+    const linkedFinish = withLinkedAgents([thin("t_fin")], sessions)[0];
+    expect(todoStatus(linkedFinish, lookup)).toBe("unread");
+    expect(todoStatus(thin("t_first"), lookup)).toBe("needs_you");
+    expect(beingStarted(thin("t_first"), {})).toBe(false);
+    expect(todoStatus(full("t_first"), lookup)).toBe("needs_you");
   });
 
   it("files each row in the same tray of the main and the direction conversation", () => {
@@ -209,6 +246,44 @@ describe("a narrow row whose Agents are not at hand reads as its To-dos row", ()
 
   it("counts on the To-dos badge what the wide rows count", () => {
     expect([...ownerNeeds(thinRows, lookup, NOW)].sort()).toEqual([...ownerNeeds(fullRows, lookup, NOW)].sort());
+  });
+});
+
+describe("narrow rows whose old plans are still on the page (#40216)", () => {
+  const planOf = (ids: string[]): Record<string, TaskPlan> => ({ plan_old: { id: "plan_old", conversation: DIR, state: "started",
+    tasks: ids.map((id) => ({ title: id, prompt: "", machine: "mac", cwd: "/work", todo_id: id })) } });
+  const plans = planOf(CASES.map((c) => c.full.id));
+
+  it.each(CASES.filter((c) => c.name !== "starting").map((c) => [c.name, c] as const))("starts nothing under its conversation in the sidebar: %s", (_name, c) => {
+    const statuses = computeConversationSubtaskStatuses({ todos: [thin(c.full.id)], sessions: c.sessions, plans, knownConversationIds: new Set([DIR]), mainId: MAIN, now: NOW });
+    expect(statuses.get(DIR)?.starting ?? 0).toBe(0);
+  });
+
+  it("folds in the In progress drawer the tasks the To-dos rows fold", () => {
+    const partition = (rows: Todo[]) => {
+      const entries = assistantEntries({ conversation: MAIN, main: MAIN, todos: rows, sessions, interactions: [], plans, feed: mainFeed, now: NOW });
+      const parts = partitionRunningDetails({ running: entries.running, shelved: entries.shelved, todos: rows, sessions, plans, now: NOW });
+      const ids = (items: readonly { kind: string; todo?: Todo }[]) => items.map((item) => item.todo?.id ?? "agent").sort();
+      return { working: ids(parts.working), queued: ids(parts.queued.map((q) => q.item)), notStarted: ids(parts.notStarted) };
+    };
+    expect(partition(thinRows)).toEqual(partition(fullRows));
+    expect(partition(thinRows).notStarted).toContain("t_new");
+  });
+
+  it("lists in In progress what it counts: seven finished checks are To verify, and a retried task has one row", () => {
+    const checks = [1, 2, 3, 4, 5, 6, 7].map((n) => narrow(`t_check_${n}`, { phase: "pending_review", ask_pending: true, quiet: true, effective_direction_id: undefined }));
+    const retried = narrow("t_retried", { phase: "working", working: { reason: "running" }, effective_direction_id: undefined });
+    const old = planOf([retried, ...checks].map((row) => row.id));
+    const running = [session("s_retried", "t_retried", { state: "working", status: "working" })];
+    const tray = { epoch: "e", rev: 1, as_of: 0, entries: { running: { n: 1, rows: [{ key: "task:t_retried" }] } } } as unknown as ConversationTray;
+    for (const rows of [enrichDomainTaskRows([retried, ...checks], new Map()), [retried, ...checks].map(taskSummaryToTodo)]) {
+      const own = assistantEntries({ conversation: MAIN, main: MAIN, todos: withLinkedAgents(rows, running), sessions: running, interactions: [], plans: old, feed: [], now: NOW });
+      const drawn = withTrayRunning(own, tray);
+      expect(drawn.running).toBe(1);
+      expect(drawn.entries.running.map((item) => item.key)).toEqual(["task:t_retried"]);
+      expect(drawn.entries.verify.map((item) => item.todo.id).sort()).toEqual(checks.map((row) => row.id));
+      for (const row of rows) expect(agentRowKey({ live: false, status: todoStatus(row), todo: true, starting: beingStarted(row, old) }), row.id).not.toBe("starting");
+    }
   });
 });
 
@@ -312,6 +387,20 @@ describe("Agents from the sessions' own task links", () => {
       session("s_mine", "t_own", { manager: "m1" }),
     ];
     expect(withLinkedAgents([summary], rows)[0].agents?.map((a) => a.session_id)).toEqual(["s_mine"]);
+  });
+
+  it("links completed_todo sessions for closed narrow Core summaries without leaking onto open tasks", () => {
+    const closed = taskSummaryToTodo(narrow("t_done", { phase: "done", done_at: at(5) }));
+    const open = taskSummaryToTodo(narrow("t_open", { phase: "working", working: { reason: "running" } }));
+    const rows = [
+      session("s_done", undefined, { completed_todo: { id: "t_done", title: "t_done" }, manager: "m1" }),
+      session("s_done_other", undefined, { completed_todo: { id: "t_done", title: "t_done" }, manager: "m2" }),
+      session("s_done_deleted", undefined, { completed_todo: { id: "t_done", title: "t_done" }, manager: "m1", deleted: true }),
+      session("s_open_released", undefined, { completed_todo: { id: "t_open", title: "t_open" }, manager: "m1" }),
+    ];
+    const [closedLinked, openLinked] = withLinkedAgents([closed, open], rows);
+    expect(closedLinked.agents?.map((a) => a.session_id)).toEqual(["s_done"]);
+    expect(openLinked.agents).toBeUndefined();
   });
 
   it("leaves Agents a manager sent, rows with a view and To-dos rows alone", () => {

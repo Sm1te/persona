@@ -60,6 +60,9 @@ var catalog = sync.OnceValue(func() assistantwire.SettingsMetadataCatalog {
 	}
 
 	add(followAccount, basic, low, "choice:default", settings.UIPlacementsKey, "web.fonts.sans", "web.fonts.mono")
+	add(account, advanced, medium, on, settings.EmptyTurnNudgeKey)
+	add(account, advanced, medium, "int:2", settings.EmptyTurnNudgeMaxAttemptsKey)
+	add(followAccount, advanced, medium, "empty:list", settings.UIPlacementsUsageKey)
 	assistant(experimental, medium, off,
 		"wait_until", "conversation_topics_context", "conversation_topics_auto",
 		"main_auto_compact_turn_end", "prioritize_owner_requests", "main_background_holds_turn",
@@ -112,6 +115,7 @@ var catalog = sync.OnceValue(func() assistantwire.SettingsMetadataCatalog {
 	add(account, advanced, medium, "int:60", "inbox.recheck_minutes")
 	assistant(advanced, high, "choice:rules_and_model", "outbound_privacy")
 	assistant(advanced, high, "choice:bot", "outbound_identity")
+	assistant(advanced, high, on, "outbound_user_confirm")
 	assistant(advanced, high, "choice:off", "outbound_voice_gate")
 	assistant(advanced, high, "choice:off", "outbound_compose_mode")
 	assistant(advanced, high, "choice:off", "outbound_doc_brief_mode")
@@ -161,6 +165,10 @@ var catalog = sync.OnceValue(func() assistantwire.SettingsMetadataCatalog {
 	assistant(experimental, low, off, "sidebar_derived_nav")
 	assistant(basic, medium, "choice:off", "meeting_attendance_default")
 	assistant(basic, high, "choice:device", "meeting_transcription_default")
+	add(account, basic, medium, off, settings.MeetingLiveExplainerKey)
+	add(account, basic, low, "empty:text", settings.MeetingLiveExplainerContextKey)
+	add(account, basic, low, on, settings.MeetingPrivateAskEnabledKey)
+	add(account, basic, medium, "choice:direct", settings.MeetingPrivateAskModeKey)
 	add(account, advanced, high, "choice:merged", settings.DeliveryGateKey)
 	assistant(advanced, medium, "int:100", "review_sample_percent")
 	assistant(advanced, medium, "empty:list", "leaders", "limit_fallbacks", "rulebooks")

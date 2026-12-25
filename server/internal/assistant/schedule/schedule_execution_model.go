@@ -30,8 +30,10 @@ func (c *Component) TaskModelOn(ctx context.Context, machine string, b assistant
 		return b, nil
 	}
 	name := strings.TrimPrefix(b.Provider, "launcher.")
-	if managed, ok := c.host.Models().ManagedNamed(ctx, name); ok && c.host.Models().UsableOn(ctx, managed, machine) {
-		return b, nil // a managed provider retains its identity across computers in its scope
+	if managed, ok := c.host.Models().ManagedOn(ctx, machine, name); ok && (managed.Local || c.host.Models().UsableOn(ctx, managed, machine)) {
+		// A managed provider retains its identity across computers in its scope. A local launcher registered there does
+		// even when the computer's Persona is too old: the start says to update it, and no other launcher runs.
+		return b, nil
 	}
 	local := assistantwire.ModelBinding{Provider: b.Provider}
 	r := c.host.Models().MainChatFitState(ctx, machine, name, false)
@@ -110,8 +112,9 @@ func (c *Component) recoverTaskLauncher(ctx context.Context, machine string, b a
 	return b, nil
 }
 
-// recoverUnlistedTaskDefault keeps an inherited scheduled run off a default its gateway no longer lists. It uses the
-// default role's existing healthy candidate order. An explicit task model or provider override never takes this path.
+// recoverUnlistedTaskDefault keeps an inherited scheduled run off a default its gateway no longer lists. It uses
+// FallbackLaunchers's healthy listed candidate order (the assistant's current default launcher when listed, followed
+// by the default collaboration role). An explicit task model or provider override never takes this path.
 func (c *Component) recoverUnlistedTaskDefault(ctx context.Context, machine string, b assistantwire.ModelBinding) (assistantwire.ModelBinding, error) {
 	if strings.TrimSpace(b.Model) != "" {
 		return b, nil

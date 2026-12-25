@@ -33,6 +33,7 @@ type reopenDeadlockHub struct {
 	failItemsErr    error
 	onDeviceCall    func(context.Context, assistant.DeviceCall)
 	afterDeviceCall func(assistant.DeviceCall)
+	listPending     sync.Map // machine -> true: reconnected, its session list not complete yet (accept_gone_report_test.go)
 }
 
 func (h *reopenDeadlockHub) DeviceCall(ctx context.Context, p assistant.DeviceCall) (json.RawMessage, error) {
@@ -217,7 +218,7 @@ func setupReopenDeadlockEnv(t *testing.T, judgeReply string) (*assistant.Service
 		Status: proto.StatusIdle, State: proto.StateIdle, Cwd: "/home/u/.persona/assistant",
 	})
 	devs := &settleIntegrationDevices{Devices: devices.New(devices.Options{}), hub: base}
-	s := assistant.New(assistant.Options{
+	s := newService(assistant.Options{
 		Hub: hub, Devices: devs, Store: func() assistant.Store { return database }, Logf: safeTestLogf(t),
 	})
 	t.Cleanup(s.Close)
@@ -981,7 +982,7 @@ func TestSuppressedCompactionRealPromptStaysRefusedAndJudged(t *testing.T) {
 		hub2.setItems(sid, later...)
 		hub2.setSessions("box", boxSession(sid, proto.StatusWorking, proto.StateWorking, 20, cAt.Add(4*time.Second), nil))
 		devs2 := &settleIntegrationDevices{Devices: devices.New(devices.Options{}), hub: hub2.settleIntegrationHub}
-		restarted := assistant.New(assistant.Options{
+		restarted := newService(assistant.Options{
 			Hub: hub2, Devices: devs2, Store: func() assistant.Store { return database }, Logf: safeTestLogf(t),
 		})
 		t.Cleanup(restarted.Close)
@@ -1227,7 +1228,7 @@ func TestParkedPRWakeAfterCheckDoneResumedRoundAccepts(t *testing.T) {
 		hub2.setItems(sid, closedClaudeItems(t3.Add(2*time.Second), "turn-2", "Addressed nit on "+prURL)...)
 		hub2.setSessions("box", boxSession(sid, proto.StatusIdle, proto.StateIdle, 25, t3.Add(2*time.Second), nil))
 		devs2 := &settleIntegrationDevices{Devices: devices.New(devices.Options{}), hub: hub2.settleIntegrationHub}
-		s = assistant.New(assistant.Options{
+		s = newService(assistant.Options{
 			Hub: hub2, Devices: devs2, Store: func() assistant.Store { return database }, Logf: safeTestLogf(t),
 		})
 		t.Cleanup(s.Close)
@@ -1273,7 +1274,7 @@ func TestParkedPRWakeAfterCheckDoneResumedRoundAccepts(t *testing.T) {
 			}
 		}
 		s.Close()
-		s = assistant.New(assistant.Options{
+		s = newService(assistant.Options{
 			Hub: hub2, Devices: devs2, Store: func() assistant.Store { return database }, Logf: safeTestLogf(t),
 		})
 		t.Cleanup(s.Close)
@@ -1437,7 +1438,7 @@ func TestManagerStopDuringOffQueueListStartCheckWritesNothing(t *testing.T) {
 	})
 	hub2.setSessions("box", boxSession(sid, proto.StatusIdle, proto.StateIdle, 12, t1.Add(time.Second), nil))
 	devs2 := &settleIntegrationDevices{Devices: devices.New(devices.Options{}), hub: hub2.settleIntegrationHub}
-	s = assistant.New(assistant.Options{
+	s = newService(assistant.Options{
 		Hub: hub2, Devices: devs2, Store: func() assistant.Store { return database }, Logf: safeTestLogf(t),
 	})
 	t.Cleanup(s.Close)
@@ -1552,6 +1553,7 @@ func TestNotDoneBeforePRMergeThenMergedArchivedWorkerAccepts(t *testing.T) {
 	}{
 		{"archived_row_listed", true, false, false, false, false, false, false},
 		{"archived_row_unlisted", false, false, false, false, false, false, false},
+		// The node answers not_found for a transcript that is gone: nothing is left to judge, and the earlier judgment stands.
 		{"archived_row_unlisted_unreadable_transcript", false, true, false, false, false, false, false},
 		{"archived_row_unlisted_new_round_after_check", false, false, true, false, false, false, true},
 		{"archived_row_unlisted_open_round_after_check", false, false, false, true, false, true, false},
@@ -1610,6 +1612,7 @@ func TestNotDoneBeforePRMergeThenMergedArchivedWorkerAccepts(t *testing.T) {
 			hub2 := &reopenDeadlockHub{
 				settleIntegrationHub: newSettleIntegrationHub(t, `{"verdict":"done","reason":"PRs merged"}`),
 				failItems:            tc.unreadable,
+				failItemsErr:         transcriptNotFound, // The node answers not_found for a transcript it does not have; an ordinary read error refuses the acceptance (accept_gone_report_test.go).
 			}
 			hub2.setSessions("server", proto.Session{
 				SessionID: "main0001", MachineID: "server", Assistant: true,
@@ -1643,7 +1646,7 @@ func TestNotDoneBeforePRMergeThenMergedArchivedWorkerAccepts(t *testing.T) {
 				settleIntegrationDevices: &settleIntegrationDevices{Devices: devices.New(devices.Options{}), hub: hub2.settleIntegrationHub},
 				hub2:                     hub2,
 			}
-			s2 := assistant.New(assistant.Options{
+			s2 := newService(assistant.Options{
 				Hub: hub2, Devices: devs2, Store: func() assistant.Store { return database }, Logf: safeTestLogf(t),
 			})
 			t.Cleanup(s2.Close)
@@ -1654,8 +1657,12 @@ func TestNotDoneBeforePRMergeThenMergedArchivedWorkerAccepts(t *testing.T) {
 			})
 			judged := hub2.judgeCalls.Load() - beforeJudge
 			if tc.wantErr {
-				if err == nil || !strings.Contains(err.Error(), "new round of work") {
-					t.Fatalf("expected refusal, got res=%q err=%v judged=%d", res, err, judged)
+				want := "new round of work"
+				if tc.unreadable {
+					want = "could not be read in full"
+				}
+				if err == nil || !strings.Contains(err.Error(), want) {
+					t.Fatalf("expected refusal containing %q, got res=%q err=%v judged=%d", want, res, err, judged)
 				}
 				return
 			}
@@ -1664,6 +1671,9 @@ func TestNotDoneBeforePRMergeThenMergedArchivedWorkerAccepts(t *testing.T) {
 			}
 			if tc.wantJudged && judged == 0 {
 				t.Fatalf("expected post-check round to be judged before acceptance, got judged=0")
+			}
+			if tc.unreadable && judged != 0 { // no transcript to judge on
+				t.Fatalf("judged a round whose transcript is gone: %d judgments", judged)
 			}
 			final := readReopenTodo(t, s2, todoID)
 			if final.DoneAt == nil || final.Supervision == nil || final.Supervision.State != "accepted" {
@@ -1737,7 +1747,7 @@ func TestDoneCheckUnlistedWorkerNewRoundAfterCheck(t *testing.T) {
 				settleIntegrationDevices: &settleIntegrationDevices{Devices: devices.New(devices.Options{}), hub: hub2.settleIntegrationHub},
 				hub2:                     hub2,
 			}
-			s2 := assistant.New(assistant.Options{
+			s2 := newService(assistant.Options{
 				Hub: hub2, Devices: devs2, Store: func() assistant.Store { return database }, Logf: safeTestLogf(t),
 			})
 			t.Cleanup(s2.Close)
@@ -1917,6 +1927,7 @@ func TestMultiAgentUnlistedReconcileAcceptsAndJudges(t *testing.T) {
 			hub2 := &reopenDeadlockHub{
 				settleIntegrationHub: newSettleIntegrationHub(t, `{"verdict":"done","reason":"Post-check round verified"}`),
 				failItemsFor:         failFor,
+				failItemsErr:         transcriptNotFound, // The node answers not_found for a transcript it does not have; an ordinary read error refuses the acceptance (accept_gone_report_test.go).
 			}
 			hub2.setSessions("server", proto.Session{
 				SessionID: "main0001", MachineID: "server", Assistant: true,
@@ -1956,7 +1967,7 @@ func TestMultiAgentUnlistedReconcileAcceptsAndJudges(t *testing.T) {
 				settleIntegrationDevices: &settleIntegrationDevices{Devices: devices.New(devices.Options{}), hub: hub2.settleIntegrationHub},
 				hub2:                     hub2,
 			}
-			s2 := assistant.New(assistant.Options{
+			s2 := newService(assistant.Options{
 				Hub: hub2, Devices: devs2, Store: func() assistant.Store { return database }, Logf: safeTestLogf(t),
 			})
 			t.Cleanup(s2.Close)
@@ -2059,7 +2070,7 @@ func TestUnconfirmedStartUnlistedWorkerInspectsTranscript(t *testing.T) {
 				settleIntegrationDevices: &settleIntegrationDevices{Devices: devices.New(devices.Options{}), hub: hub2.settleIntegrationHub},
 				hub2:                     hub2,
 			}
-			s2 := assistant.New(assistant.Options{
+			s2 := newService(assistant.Options{
 				Hub: hub2, Devices: devs2, Store: func() assistant.Store { return database }, Logf: safeTestLogf(t),
 			})
 			t.Cleanup(s2.Close)
@@ -2116,11 +2127,13 @@ func TestUnconfirmedStartUnlistedWorkerInspectsTranscript(t *testing.T) {
 // unavailable, explicit acceptance still succeeds via the read-only history fallback.
 func TestResumedReadOnlyHistoryJudgesClosedTurnBeforeFallback(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		judgeFail bool
+		name       string
+		judgeFail  bool
+		doneReport bool
 	}{
-		{"judges_closed_turn_before_accept", false},
-		{"judge_unavailable_falls_back_to_readonly_history_accept", true},
+		{"judges_closed_turn_before_accept", false, false},
+		{"judge_unavailable_falls_back_to_readonly_history_accept", true, false},
+		{"judge_unavailable_after_done_report", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, hub, _, todoID, sid := setupReopenDeadlockEnv(t, `{"verdict":"done","reason":"Round one done"}`)
@@ -2149,6 +2162,11 @@ func TestResumedReadOnlyHistoryJudgesClosedTurnBeforeFallback(t *testing.T) {
 				Capabilities: &proto.SessionCapabilities{Read: true},
 				UpdatedAt:    t2, Rev: 20,
 			})
+			if tc.doneReport {
+				if _, err := runAgentToolOn(t, s, "box", sid, "report_to_supervisor", map[string]any{"kind": "done", "text": "Follow-up done", "phase": "done"}); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if tc.judgeFail {
 				hub.setJudge("", true)
 			} else {
@@ -2163,8 +2181,8 @@ func TestResumedReadOnlyHistoryJudgesClosedTurnBeforeFallback(t *testing.T) {
 			if err != nil {
 				t.Fatalf("expected task_review(accepted) to succeed, got err=%v res=%q judged=%d", err, res, judged)
 			}
-			if judged == 0 {
-				t.Fatalf("expected reconciliation to attempt judging the readable closed turn first, got judged=0")
+			if judged != 1 {
+				t.Fatalf("one accept must attempt exactly one judgment, got %d", judged)
 			}
 			got := readReopenTodo(t, s, todoID)
 			if got.DoneAt == nil || got.Supervision == nil || got.Supervision.ResumedAt != nil || got.Supervision.State != "accepted" {
@@ -2199,7 +2217,7 @@ func setupReviewedListOnlyEnv(t *testing.T) unconfirmedRecoveryEnv {
 		settleIntegrationDevices: &settleIntegrationDevices{Devices: devices.New(devices.Options{}), hub: hub.settleIntegrationHub},
 		hub2:                     hub,
 	}
-	s := assistant.New(assistant.Options{Hub: hub, Devices: devs, Store: func() assistant.Store { return database }, Logf: safeTestLogf(t)})
+	s := newService(assistant.Options{Hub: hub, Devices: devs, Store: func() assistant.Store { return database }, Logf: safeTestLogf(t)})
 	t.Cleanup(s.Close)
 	id, sid := startPlannedReopenTask(t, s, "Fix supervision state machine", nil)
 	now := time.Now().UTC()
@@ -2312,7 +2330,7 @@ func TestListOnlyRoundWithUnreadableTranscriptAccepts(t *testing.T) {
 	e := setupReviewedListOnlyEnv(t)
 	before := e.hub.judgeCalls.Load()
 	t2 := time.Now().UTC().Add(time.Second)
-	e.setReadFailure(true, nil)
+	e.setReadFailure(true, transcriptNotFound) // The node answers not_found for a transcript it does not have; an ordinary read error refuses the acceptance (accept_gone_report_test.go).
 	e.listOnlyStart(t, 20, t2)
 	idle := boxSession(e.sid, proto.StatusIdle, proto.StateIdle, 21, t2.Add(time.Second), nil)
 	idle.LastText = "Follow-up change done and tested."
@@ -2332,7 +2350,7 @@ func TestNoTranscriptWorkerDoneThenExitsAccepts(t *testing.T) {
 	e := setupReviewedListOnlyEnv(t)
 	before := e.hub.judgeCalls.Load()
 	t2 := time.Now().UTC().Add(time.Second)
-	e.setReadFailure(true, nil)
+	e.setReadFailure(true, transcriptNotFound) // The node answers not_found for a transcript it does not have; an ordinary read error refuses the acceptance (accept_gone_report_test.go).
 	e.listOnlyStart(t, 20, t2)
 	done := boxSession(e.sid, proto.StatusDone, proto.StateUnread, 21, t2.Add(time.Second), nil)
 	done.LastText = "Follow-up change done and tested."
@@ -2413,4 +2431,37 @@ func TestUncoveredUnlistedRoundTransientReadFailureAndNotFound(t *testing.T) {
 			t.Fatalf("explicit not_found on unlisted worker refused forever: %v", err)
 		}
 	})
+}
+
+func TestTaskGetUnconfirmedStartOnly(t *testing.T) {
+	e := setupReviewedListOnlyEnv(t)
+	e.setReadFailure(true, nil)
+	e.listOnlyStart(t, 20, time.Now().UTC().Add(time.Second))
+	if readReopenTodo(t, e.s, e.id).Supervision.ResumedAt != nil {
+		t.Fatal("expected only an unconfirmed start")
+	}
+	view, err := runToolOn(t, e.s, "server", "main0001", "task_get", map[string]any{"id": e.id})
+	if err != nil || !strings.Contains(view, "new_round_pending") {
+		t.Fatalf("task_get omitted pending round: %v %s", err, view)
+	}
+	if err := e.accept(t); err == nil {
+		t.Fatal("accepted an unconfirmed start")
+	}
+}
+
+func TestUnlistedHeardStartWithoutDone(t *testing.T) {
+	e := setupReviewedListOnlyEnv(t)
+	e.s.TurnStarted(t.Context(), assistant.SessionRef{MachineID: "box", SessionID: e.sid})
+	if readReopenTodo(t, e.s, e.id).Supervision.ResumedAt == nil {
+		t.Fatal("expected a resumed round")
+	}
+	t2 := time.Now().UTC()
+	e.hub.setItems(e.sid, append(closedClaudeItems(e.t1, "turn-1", "Round 1 done."), closedClaudeItems(t2, "turn-2", "Follow-up finished.")...)...)
+	setBoxSessions(e.s, e.hub)
+	e.canary.drain(t, e.s, e.hub, boxSession("other001", proto.StatusIdle, proto.StateIdle, 1, t2, nil))
+	before := e.hub.judgeCalls.Load()
+	err := e.accept(t)
+	if calls := e.hub.judgeCalls.Load() - before; err != nil || calls != 1 {
+		t.Fatalf("expected acceptance with one transcript judgment before restart, got %d calls, err=%v", calls, err)
+	}
 }

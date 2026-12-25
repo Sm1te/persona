@@ -258,6 +258,9 @@ final class VideoAttachments {
     @ObservationIgnored private var last: Task<Void, Never>?
 
     var ready: [AttachedFile] { items.compactMap(\.file) }
+    var readyItems: [(id: UUID, file: AttachedFile)] {
+        items.compactMap { item in item.file.map { (item.id, $0) } }
+    }
     var busy: Bool { items.contains { $0.file == nil } }
 
     /// `staged`: a private copy in a directory of its own (the 「+」 panel's, `AttachLibrary.movie`), sent as it is and
@@ -292,6 +295,12 @@ final class VideoAttachments {
 
     /// The message went with the ready ones.
     func sent() { items.removeAll { $0.file != nil } }
+
+    /// Removes only the ready videos captured in a completed send snapshot, preserving any additions made while waiting.
+    func sent(ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        items.removeAll { ids.contains($0.id) && $0.file != nil }
+    }
 
     /// Videos already on the machine, ready cards again (a queued message taken back to edit, #3022), as many as fit;
     /// returns the ones that did not.
@@ -402,7 +411,7 @@ struct VideoAttachmentsBar: View {
     var body: some View {
         VStack(spacing: Theme.Space.sm) {
             ForEach(videos.items) { item in
-                AttachmentRow(symbol: Theme.Icon.video, name: item.name, status: Self.status(item), progress: Self.progress(item),
+                AttachmentRow(symbol: Theme.Icon.video, symbolTint: FileGlyph.video.tint, name: item.name, status: Self.status(item), progress: Self.progress(item),
                               removeLabel: item.file == nil ? String(localized: "Cancel \(item.name)") : String(localized: "Remove \(item.name) [Beautiful U I Bridge 271f20]")) {
                     videos.remove(item.id)
                 }

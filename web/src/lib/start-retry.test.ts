@@ -55,7 +55,18 @@ describe("beingStarted: the server's word first, then a wait or a review, the pl
     // the server says nobody works on it: the old plan does not bring the start back. A Core row under way reads queued
     // until its Agent is linked, so an idle one whose Agent was unlinked is not starting either
     expect(beingStarted(task(view("todo", "rest")), plan())).toBe(false);
-    for (const reason of ["not_started", "stopped", "finished"]) expect(beingStarted(task({ plan_id: undefined, phase: "idle", idle: { reason } }), plan()), reason).toBe(false);
+    for (const reason of ["not_started", "stopped", "finished", "start_failed"]) expect(beingStarted(task({ plan_id: undefined, phase: "idle", idle: { reason } }), plan()), reason).toBe(false);
+  });
+
+  it("gives way to a completion judgment or done report newer than the stale starting view", () => {
+    const started = { ...view("working", "starting"), view: { ...view("working", "starting").view, since: AT } };
+    expect(beingStarted(task({ ...started, check: { verdict: "waiting", at: "2026-12-22T09:00:00Z" } }), plan())).toBe(false);
+    expect(beingStarted(task({ ...started, supervision: { supervisor: "main", progress: { kind: "done", text: "done", at: "2026-12-22T09:00:00Z" } } }), plan())).toBe(false);
+  });
+
+  it("keeps starting when completion evidence predates the current start round", () => {
+    const started = { ...view("working", "starting"), view: { ...view("working", "starting").view, since: "2026-12-22T08:30:00Z" } };
+    expect(beingStarted(task({ ...started, check: { verdict: "waiting", at: "2026-12-22T08:00:00Z" } }), plan())).toBe(true);
   });
 
   it("gives way to a wait and to a review, but not to work sent back", () => {
@@ -63,6 +74,15 @@ describe("beingStarted: the server's word first, then a wait or a review, the pl
     expect(beingStarted(task({ ...wait, phase: "waiting" }), plan())).toBe(false);
     for (const state of ["pending_review", "user_check", "needs_user", "accepted", "parked"]) expect(beingStarted(task(review(state)), plan()), state).toBe(false);
     expect(beingStarted(task(review("rework")), plan())).toBe(true);
+  });
+
+  it.each(["waiting", "needs_you", "pending_review", "done", "cancelled"])("is not a Core row at %s that has no review or wait at hand (#40216)", (phase) => {
+    expect(beingStarted(task({ phase }), plan())).toBe(false);
+  });
+
+  it("is a Core row at work only while the server says its Agent is starting (#40216)", () => {
+    expect(beingStarted(task({ phase: "working", working: { reason: "starting" } }), plan())).toBe(true);
+    for (const reason of ["running", "background", "reviewing"]) expect(beingStarted(task({ phase: "working", working: { reason } }), plan()), reason).toBe(false);
   });
 
   it("is not one whose start failed or that is closed", () => {

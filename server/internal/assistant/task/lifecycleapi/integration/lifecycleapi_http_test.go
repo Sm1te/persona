@@ -327,4 +327,369 @@ func TestManualCloseGuardWarningsStrictAndForce(t *testing.T) {
 	}
 }
 
+func doExtJSON(svc *assistant.Service, ext, method, target, body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, target, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(assistantwire.RoleHeader, "extension")
+	req.Header.Set(assistantwire.ExtensionHeader, ext)
+	rec := httptest.NewRecorder()
+	svc.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestStorelessLifecycleWritesAdvanceRevision(t *testing.T) {
+	svc := newService(t)
+	rec := doJSON(svc, http.MethodPost, "/api/v1/todos", `{"title":"Track storeless revisions"}`, "")
+	if rec.Code != http.StatusCreated && rec.Code != http.StatusOK {
+		t.Fatalf("create todo: %d %s", rec.Code, rec.Body.String())
+	}
+	var todoReply struct {
+		Todo struct {
+			ID            string `json:"id"`
+			StateRevision int64  `json:"state_revision"`
+		} `json:"todo"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &todoReply); err != nil {
+		t.Fatal(err)
+	}
+	id, rev := todoReply.Todo.ID, todoReply.Todo.StateRevision
+	if rev != 0 {
+		t.Fatalf("initial rev = %d, want 0", rev)
+	}
+
+	// PUT /someday advances revision from 0 -> 1 and rejects stale expected_version=0.
+	rec = doJSON(svc, http.MethodPut, "/api/v1/todos/"+id+"/someday", `{}`, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("put someday: %d %s", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &todoReply); err != nil {
+		t.Fatal(err)
+	}
+	if todoReply.Todo.StateRevision != 1 {
+		t.Fatalf("after put someday rev = %d, want 1", todoReply.Todo.StateRevision)
+	}
+	if stale := doJSON(svc, http.MethodPatch, "/api/v1/todos/"+id, `{"notes":"stale","expected_version":0}`, ""); stale.Code != http.StatusConflict {
+		t.Fatalf("stale PATCH after put someday = %d, want 409", stale.Code)
+	}
+
+	// DELETE /someday advances revision from 1 -> 2.
+	rec = doJSON(svc, http.MethodDelete, "/api/v1/todos/"+id+"/someday", "", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("delete someday: %d %s", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &todoReply); err != nil {
+		t.Fatal(err)
+	}
+	if todoReply.Todo.StateRevision != 2 {
+		t.Fatalf("after delete someday rev = %d, want 2", todoReply.Todo.StateRevision)
+	}
+
+	// Close (2 -> 3), then PUT /seen (3 -> 4) and DELETE /seen (4 -> 5).
+	rec = doJSON(svc, http.MethodPatch, "/api/v1/todos/"+id, `{"done":true,"expected_version":2}`, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("close todo: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = doJSON(svc, http.MethodPut, "/api/v1/todos/"+id+"/seen", "", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("put seen: %d %s", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &todoReply); err != nil {
+		t.Fatal(err)
+	}
+	if todoReply.Todo.StateRevision != 4 {
+		t.Fatalf("after put seen rev = %d, want 4", todoReply.Todo.StateRevision)
+	}
+	if stale := doJSON(svc, http.MethodPatch, "/api/v1/todos/"+id, `{"notes":"stale","expected_version":3}`, ""); stale.Code != http.StatusConflict {
+		t.Fatalf("stale PATCH after put seen = %d, want 409", stale.Code)
+	}
+
+	rec = doJSON(svc, http.MethodDelete, "/api/v1/todos/"+id+"/seen", "", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("delete seen: %d %s", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &todoReply); err != nil {
+		t.Fatal(err)
+	}
+	if todoReply.Todo.StateRevision != 5 {
+		t.Fatalf("after delete seen rev = %d, want 5", todoReply.Todo.StateRevision)
+	}
+	if stale := doJSON(svc, http.MethodPatch, "/api/v1/todos/"+id, `{"notes":"stale","expected_version":4}`, ""); stale.Code != http.StatusConflict {
+		t.Fatalf("stale PATCH after delete seen = %d, want 409", stale.Code)
+	}
+}
+
+func TestStaleCASDoesNotWithdrawPendingOutsideDecision(t *testing.T) {
+	svc := newService(t)
+	rev := true
+	reqBody, err := json.Marshal(assistantwire.OutsideDecisionRequest{
+		Ref:           "cas-guard-ref-1",
+		Title:         "Ship release?",
+		Background:    "Checks passed.",
+		WhyOwner:      "priority",
+		Recommend:     "Hold",
+		CostOfWaiting: "Next cut waits",
+		Reversible:    &rev,
+		Options: []assistantwire.OutsideDecisionOption{
+			{Label: "Ship", LeadsTo: "Goes out"},
+			{Label: "Hold", LeadsTo: "Stays queued"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := doExtJSON(svc, "nightly", http.MethodPost, "/api/v1/decisions", string(reqBody))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("raise outside decision: %d %s", rec.Code, rec.Body.String())
+	}
+	var raised assistantwire.OutsideDecisionReply
+	if err := json.Unmarshal(rec.Body.Bytes(), &raised); err != nil || raised.Decision == nil {
+		t.Fatalf("decode outside decision: err=%v body=%s", err, rec.Body.String())
+	}
+	askTodoID := string(raised.Decision.AskTodoID)
+	decisionID := string(raised.Decision.ID)
+
+	pollState := func() assistantwire.OutsideDecisionState {
+		t.Helper()
+		p := doExtJSON(svc, "nightly", http.MethodGet, "/api/v1/decisions/"+decisionID, "")
+		if p.Code != http.StatusOK {
+			t.Fatalf("poll outside decision: %d %s", p.Code, p.Body.String())
+		}
+		var out assistantwire.OutsideDecisionReply
+		if err := json.Unmarshal(p.Body.Bytes(), &out); err != nil || out.Decision == nil {
+			t.Fatalf("decode polled decision: err=%v body=%s", err, p.Body.String())
+		}
+		return out.Decision.State
+	}
+
+	// Bump backing todo's state_revision from 0 -> 1 and attach an external wait so we can also test strict close guard.
+	rec = doJSON(svc, http.MethodPatch, "/api/v1/todos/"+askTodoID, `{"notes":"bumped","waiting_kind":"external","waiting_on":"Waiting on QA"}`, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("bump backing todo: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 1. Stale PATCH {done: true, expected_version: 0} must fail with 409 version_conflict and keep decision pending.
+	rec = doJSON(svc, http.MethodPatch, "/api/v1/todos/"+askTodoID, `{"done":true,"expected_version":0}`, "")
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("stale owner close: %d %s, want 409", rec.Code, rec.Body.String())
+	}
+	if got := pollState(); got != assistantwire.OutsideDecisionPending {
+		t.Fatalf("outside decision state after stale PATCH close = %q, want pending", got)
+	}
+
+	// 2. Strict close guard failure on owner PATCH must also leave the outside decision pending.
+	rec = doJSON(svc, http.MethodPatch, "/api/v1/todos/"+askTodoID, `{"done":true,"expected_version":1,"require_close_guard":true}`, "")
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("strict-blocked owner close: %d %s, want 409", rec.Code, rec.Body.String())
+	}
+	if got := pollState(); got != assistantwire.OutsideDecisionPending {
+		t.Fatalf("outside decision state after blocked close = %q, want pending", got)
+	}
+
+	// 3. Stale POST /cancel with expected_version: 0 must fail with 409 version_conflict and keep decision pending.
+	rec = doJSON(svc, http.MethodPost, "/api/v1/todos/"+askTodoID+"/cancel", `{"reason":"stale cancel","expected_version":0}`, "")
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("stale cancel: %d %s, want 409", rec.Code, rec.Body.String())
+	}
+	if got := pollState(); got != assistantwire.OutsideDecisionPending {
+		t.Fatalf("outside decision state after stale cancel = %q, want pending", got)
+	}
+
+	// 4. Matching expected_version=1 cancels the backing todo AND withdraws the outside decision.
+	rec = doJSON(svc, http.MethodPost, "/api/v1/todos/"+askTodoID+"/cancel", `{"reason":"owner cancelled","expected_version":1}`, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("matching cancel: %d %s, want 200", rec.Code, rec.Body.String())
+	}
+	if got := pollState(); got != assistantwire.OutsideDecisionWithdrawn {
+		t.Fatalf("outside decision state after valid cancel = %q, want withdrawn", got)
+	}
+}
+
+type typedActionRollbackStore struct {
+	*platformtest.MemStore
+	claims                 map[string]bool
+	failNextCancel         bool
+	cancelCtxDuringCancel  context.CancelFunc
+	lastRestoreHadDeadline bool
+	cancelRev              int64
+}
+
+func (s *typedActionRollbackStore) SaveOutsideAction(_ context.Context, write db.OutsideActionWrite, asks, outside any) (*db.TodoRow, error) {
+	key := write.ID + "|" + write.Caller + "|" + write.Key
+	if write.Create {
+		if _, exists := s.claims[key]; exists {
+			return nil, db.ErrActionConsumed
+		}
+		s.claims[key] = !write.Receipt.FinishedAt.IsZero()
+	} else {
+		consumed, exists := s.claims[key]
+		if !exists || consumed {
+			return nil, db.ErrActionConsumed
+		}
+		s.claims[key] = !write.Receipt.FinishedAt.IsZero()
+	}
+	_ = s.PutSetting(context.Background(), "assistant.acceptance", asks)
+	_ = s.PutSetting(context.Background(), "assistant.outside_decisions", outside)
+	return nil, nil
+}
+
+func (s *typedActionRollbackStore) RestoreOutsideAction(ctx context.Context, write db.OutsideActionWrite, asks, outside any) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	_, s.lastRestoreHadDeadline = ctx.Deadline()
+	key := write.ID + "|" + write.Caller + "|" + write.Key
+	if !s.claims[key] {
+		return db.ErrActionConsumed
+	}
+	s.claims[key] = false
+	_ = s.PutSetting(context.Background(), "assistant.acceptance", asks)
+	_ = s.PutSetting(context.Background(), "assistant.outside_decisions", outside)
+	return nil
+}
+
+func (s *typedActionRollbackStore) CancelTodo(ctx context.Context, id, reason string, expectedVersion *int64, updatedAt time.Time) (*db.TodoRow, error) {
+	if s.cancelCtxDuringCancel != nil {
+		cancel := s.cancelCtxDuringCancel
+		s.cancelCtxDuringCancel = nil
+		cancel()
+		return nil, ctx.Err()
+	}
+	if s.failNextCancel {
+		s.failNextCancel = false
+		return nil, db.NewTodoVersionConflict(0, 1)
+	}
+	if err := db.CheckExpectedVersion(expectedVersion, s.cancelRev); err != nil {
+		return nil, err
+	}
+	row := db.TodoRow{ID: id, Title: "Typed action", CreatedAt: updatedAt, UpdatedAt: updatedAt, StateRevision: s.cancelRev}
+	row.ProjectCancelled(reason, updatedAt)
+	s.cancelRev = row.StateRevision
+	return &row, nil
+}
+
+func TestTypedActionClaimRolledBackOnDBCASConflict(t *testing.T) {
+	st := &typedActionRollbackStore{
+		MemStore:       &platformtest.MemStore{},
+		claims:         map[string]bool{},
+		failNextCancel: true,
+	}
+	svc := assistant.New(assistant.Options{
+		ID:      assistantwire.AssistantID,
+		Hub:     stubHub{},
+		Store:   func() assistant.Store { return st },
+		Modules: []modapi.Module{},
+		Logf:    t.Logf,
+	})
+
+	// Raise a typed_action outside decision (creates an unconsumed action claim).
+	reqBody := `{"typed_action":{"target_kind":"todo","target_id":"todo_target_1","expected_version":123456,"idempotency_key":"idem-rb-1","action":"set_priority","priority":"high"}}`
+	rec := doExtJSON(svc, "nightly", http.MethodPost, "/api/v1/decisions", reqBody)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("raise typed action decision: %d %s", rec.Code, rec.Body.String())
+	}
+	var raised assistantwire.OutsideDecisionReply
+	if err := json.Unmarshal(rec.Body.Bytes(), &raised); err != nil || raised.Decision == nil {
+		t.Fatalf("decode typed action decision: err=%v body=%s", err, rec.Body.String())
+	}
+	askTodoID := string(raised.Decision.AskTodoID)
+	decisionID := string(raised.Decision.ID)
+
+	poll := func() assistantwire.OutsideDecisionReply {
+		t.Helper()
+		p := doExtJSON(svc, "nightly", http.MethodGet, "/api/v1/decisions/"+decisionID, "")
+		if p.Code != http.StatusOK {
+			t.Fatalf("poll decision: %d %s", p.Code, p.Body.String())
+		}
+		var out assistantwire.OutsideDecisionReply
+		if err := json.Unmarshal(p.Body.Bytes(), &out); err != nil || out.Decision == nil {
+			t.Fatalf("decode polled decision: err=%v body=%s", err, p.Body.String())
+		}
+		return out
+	}
+
+	// Simulate an out-of-band DB CAS conflict during CancelTodo AFTER ow.commit consumed the action claim.
+	rec = doJSON(svc, http.MethodPost, "/api/v1/todos/"+askTodoID+"/cancel", `{"reason":"conflict","expected_version":0}`, "")
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("conflicted cancel: got %d %s, want 409", rec.Code, rec.Body.String())
+	}
+
+	// Rollback must restore BOTH the decision state/receipt AND unconsume the action claim.
+	afterConflict := poll()
+	if afterConflict.Decision.State != assistantwire.OutsideDecisionPending {
+		t.Fatalf("decision state after CAS conflict = %q, want pending", afterConflict.Decision.State)
+	}
+	if afterConflict.Receipt == nil || afterConflict.Receipt.Status != "pending" || !afterConflict.Receipt.FinishedAt.IsZero() {
+		t.Fatalf("typed action receipt after CAS conflict = %+v, want pending with zero FinishedAt", afterConflict.Receipt)
+	}
+
+	// A subsequent retry with the matching version must succeed (proving the claim was unconsumed).
+	rec = doJSON(svc, http.MethodPost, "/api/v1/todos/"+askTodoID+"/cancel", `{"reason":"retry ok","expected_version":0}`, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("retry cancel after rollback: got %d %s, want 200", rec.Code, rec.Body.String())
+	}
+	afterSuccess := poll()
+	if afterSuccess.Decision.State != assistantwire.OutsideDecisionWithdrawn || afterSuccess.Receipt == nil || afterSuccess.Receipt.Status != "revoked" {
+		t.Fatalf("decision after retry cancel = %+v, want withdrawn/revoked", afterSuccess)
+	}
+}
+
+func TestTypedActionRollbackSucceedsWhenRequestContextCanceled(t *testing.T) {
+	st := &typedActionRollbackStore{
+		MemStore: &platformtest.MemStore{},
+		claims:   map[string]bool{},
+	}
+	svc := assistant.New(assistant.Options{
+		ID:      assistantwire.AssistantID,
+		Hub:     stubHub{},
+		Store:   func() assistant.Store { return st },
+		Modules: []modapi.Module{},
+		Logf:    t.Logf,
+	})
+
+	reqBody := `{"typed_action":{"target_kind":"todo","target_id":"todo_target_2","expected_version":654321,"idempotency_key":"idem-ctx-cancel-1","action":"set_priority","priority":"low"}}`
+	rec := doExtJSON(svc, "nightly", http.MethodPost, "/api/v1/decisions", reqBody)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("raise typed action decision: %d %s", rec.Code, rec.Body.String())
+	}
+	var raised assistantwire.OutsideDecisionReply
+	if err := json.Unmarshal(rec.Body.Bytes(), &raised); err != nil || raised.Decision == nil {
+		t.Fatalf("decode raised decision: err=%v body=%s", err, rec.Body.String())
+	}
+	askTodoID := string(raised.Decision.AskTodoID)
+	decisionID := string(raised.Decision.ID)
+
+	// Cancel the HTTP request context mid-flight inside CancelTodo after ow.commit consumed the action claim.
+	reqCtx, cancelReq := context.WithCancel(t.Context())
+	defer cancelReq()
+	st.cancelCtxDuringCancel = cancelReq
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/todos/"+askTodoID+"/cancel", strings.NewReader(`{"reason":"disconnect","expected_version":0}`)).WithContext(reqCtx)
+	req.Header.Set("Content-Type", "application/json")
+	cancelRec := httptest.NewRecorder()
+	svc.ServeHTTP(cancelRec, req)
+	if cancelRec.Code != http.StatusInternalServerError {
+		t.Fatalf("canceled request status = %d %s, want 500", cancelRec.Code, cancelRec.Body.String())
+	}
+	if !st.lastRestoreHadDeadline {
+		t.Fatal("expected RestoreOutsideAction compensation write to run with a bounded detached deadline")
+	}
+
+	// Polling must still observe pending state and receipt, and a fresh retry must succeed without ErrActionConsumed.
+	pollRec := doExtJSON(svc, "nightly", http.MethodGet, "/api/v1/decisions/"+decisionID, "")
+	if pollRec.Code != http.StatusOK {
+		t.Fatalf("poll after canceled request: %d %s", pollRec.Code, pollRec.Body.String())
+	}
+	var polled assistantwire.OutsideDecisionReply
+	if err := json.Unmarshal(pollRec.Body.Bytes(), &polled); err != nil || polled.Decision == nil {
+		t.Fatalf("decode polled: err=%v body=%s", err, pollRec.Body.String())
+	}
+	if polled.Decision.State != assistantwire.OutsideDecisionPending || polled.Receipt == nil || polled.Receipt.Status != "pending" {
+		t.Fatalf("expected pending decision/receipt after canceled request rollback, got %+v", polled)
+	}
+
+	retryRec := doJSON(svc, http.MethodPost, "/api/v1/todos/"+askTodoID+"/cancel", `{"reason":"retry ok","expected_version":0}`, "")
+	if retryRec.Code != http.StatusOK {
+		t.Fatalf("retry cancel after detached rollback: %d %s, want 200", retryRec.Code, retryRec.Body.String())
+	}
+}
+
 var _ = db.ErrTodoNotFound

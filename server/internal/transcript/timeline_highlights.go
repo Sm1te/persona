@@ -89,6 +89,7 @@ func UserInputPositionsWithHighlights(items []proto.Item, metaOnly bool, pending
 	}
 	for i := range out {
 		if p, ok := byRef[out[i].Ref()]; ok {
+			out[i].TS = p.TS
 			out[i].Preview = p.Preview
 			out[i].Answer = p.Answer
 			out[i].Attachments = p.Attachments
@@ -242,7 +243,7 @@ func navigationHighlightLine(seq int, line []byte, meta *Meta) []proto.Item {
 		return ParseLine(seq, line, meta)
 	default:
 		if h.UUID != "" {
-			meta.tree = treeLine{uuid: h.UUID, parent: h.ParentUUID, sidechain: h.IsSidechain}
+			meta.tree = treeLine{seq: seq, uuid: h.UUID, parent: h.ParentUUID, sidechain: h.IsSidechain}
 		}
 		return nil
 	}

@@ -57,6 +57,7 @@ func MergeNodeSession(newer *NodeSession, older NodeSession) {
 	newer.RemoteAgent = newer.RemoteAgent || older.RemoteAgent
 	newer.RuntimeAssistant = newer.RuntimeAssistant || older.RuntimeAssistant
 	newer.IsSubagent = newer.IsSubagent || older.IsSubagent
+	newer.Visitor = newer.Visitor || older.Visitor
 	// guest, guest_kind, guest_room_id and revoked_guest_room_id latch in lockstep with PutNodeSession: once revoked ([]),
 	// stay revoked permanently, clear guest_room_id, and preserve the earliest room tombstone in revoked_guest_room_id;
 	// an incoming nil cannot strip an existing guest allowlist; specific guest_kind (excluding fallback "revoked") and
@@ -110,6 +111,21 @@ func MergeNodeSession(newer *NodeSession, older NodeSession) {
 	}
 	newer.SegmentInputs = mergeSegmentInputs(older.SegmentInputs, newer.SegmentInputs)
 	newer.ContentTaint = newer.ContentTaint.Clone()
+	if newer.BoundaryConstraints.Active() {
+		if norm, err := newer.BoundaryConstraints.Normalize(); err == nil {
+			newer.BoundaryConstraints = norm
+		} else {
+			newer.BoundaryConstraints = newer.BoundaryConstraints.Clone()
+		}
+	} else if older.BoundaryConstraints.Active() {
+		if norm, err := older.BoundaryConstraints.Normalize(); err == nil {
+			newer.BoundaryConstraints = norm
+		} else {
+			newer.BoundaryConstraints = older.BoundaryConstraints.Clone()
+		}
+	} else {
+		newer.BoundaryConstraints = nil
+	}
 }
 
 // firstNonEmpty matches the SQL terms that keep an existing non-empty value and accept the incoming

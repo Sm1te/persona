@@ -208,12 +208,12 @@ func (k *KBDoc) commitDomain(ctx context.Context, in commitInput) (receipt kbdoc
 		}
 	}
 
-	// BaseRevision is the record revision the caller based the commit on;
-	// zero means create-only, as the DTO states.
+	// BaseRevision is the record's number the caller based the commit on
+	// (kbdocToken); zero means create-only, as the DTO states.
 	switch {
 	case c.BaseRevision == 0 && exists:
 		return kbdoc.CommitReceipt{}, kbdocConflict("base_revision", "base revision 0 requires a new domain")
-	case c.BaseRevision > 0 && (!exists || existing.Revision != c.BaseRevision):
+	case c.BaseRevision > 0 && (!exists || kbdocToken(existing) != c.BaseRevision):
 		return kbdoc.CommitReceipt{}, kbdocConflict("base_revision", "domain revision does not match the base")
 	}
 	create := !exists
@@ -335,9 +335,9 @@ func (k *KBDoc) commitDomain(ctx context.Context, in commitInput) (receipt kbdoc
 
 	if coreChanged {
 		if create {
-			core.Revision = 1
+			numberKBDocCommit(core, nil, false)
 		} else {
-			core.Revision = existing.Revision + 1
+			numberKBDocCommit(core, existing, haveSegments && core == existing)
 		}
 		if err := st.commitRecording(core, segs); err != nil {
 			return kbdoc.CommitReceipt{}, mapKBDocCommitError(err)
@@ -471,10 +471,10 @@ func (k *KBDoc) commitDomain(ctx context.Context, in commitInput) (receipt kbdoc
 
 	rev := int64(0)
 	if existing != nil {
-		rev = existing.Revision
+		rev = kbdocToken(existing)
 	}
 	if coreChanged {
-		rev = core.Revision
+		rev = kbdocToken(core)
 	}
 	receipt = kbdoc.CommitReceipt{
 		DomainID:    c.DomainID,
@@ -1248,7 +1248,7 @@ func (k *KBDoc) ReadSnapshot(ctx context.Context, id kbdoc.DomainID, kinds ...kb
 		// Store.Recording's ok=false behavior used by the previous resolution.
 		return kbdoc.Snapshot{}, kbdocNotFound("domain_id", "no such domain")
 	}
-	snap := kbdoc.Snapshot{DomainID: id, Revision: r.Revision, UpdatedAt: r.Updated}
+	snap := kbdoc.Snapshot{DomainID: id, Revision: kbdocToken(&r), UpdatedAt: r.Updated}
 
 	for _, kind := range ordered {
 		raw, err := st.recordingReadLocked(rid, kbdocDocFile[kind])
@@ -1256,7 +1256,7 @@ func (k *KBDoc) ReadSnapshot(ctx context.Context, id kbdoc.DomainID, kinds ...kb
 			return kbdoc.Snapshot{}, kbdocStoreError(err)
 		}
 		if raw != nil {
-			snap.Parts = append(snap.Parts, kbdoc.DocPart{Kind: kind, Content: raw, Revision: kbdocPartRevision(kind, raw, r.Revision)})
+			snap.Parts = append(snap.Parts, kbdoc.DocPart{Kind: kind, Content: raw, Revision: kbdocPartRevision(kind, raw, snap.Revision)})
 		}
 	}
 	// Every book and the asset manifest are read fail-closed: an unreadable
@@ -1317,7 +1317,7 @@ func (k *KBDoc) ReadPart(ctx context.Context, id kbdoc.DomainID, kind kbdoc.DocK
 	if raw == nil {
 		return kbdoc.DocPart{}, kbdocNotFound("part", fmt.Sprintf("%s part does not exist", kind))
 	}
-	return kbdoc.DocPart{Kind: kind, Content: raw, Revision: kbdocPartRevision(kind, raw, r.Revision)}, nil
+	return kbdoc.DocPart{Kind: kind, Content: raw, Revision: kbdocPartRevision(kind, raw, kbdocToken(r))}, nil
 }
 
 // ReadBook reads exactly one structured book (photos, artifacts or meeting) for
@@ -1361,7 +1361,7 @@ func (k *KBDoc) ReadBook(ctx context.Context, id kbdoc.DomainID, book kbdoc.Book
 }
 
 // kbdocPartRevision is the CAS token a part carries in a snapshot. Most parts
-// share the core record revision; the meeting part's token is the meeting
+// share the record's own number (kbdocToken); the meeting part's token is the meeting
 // book's monotonic revision sum, computed from the same raw bytes so content and
 // token come from one read.
 func kbdocPartRevision(kind kbdoc.DocKind, raw []byte, coreRev int64) int64 {
@@ -1512,7 +1512,7 @@ func (k *KBDoc) List(ctx context.Context, q kbdoc.ListQuery) (kbdoc.ListPage, er
 		r := items[i]
 		page.Items = append(page.Items, kbdoc.Snapshot{
 			DomainID:  kbdoc.DomainID(r.ID),
-			Revision:  r.Revision,
+			Revision:  kbdocToken(r),
 			UpdatedAt: r.Updated,
 		})
 	}

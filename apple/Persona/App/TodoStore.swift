@@ -25,7 +25,9 @@ final class TodoStore {
 
     private(set) var todos: [TodoItem] = [] {
         didSet {
+            todosRevision &+= 1
             byID = Self.index(todos)
+            listsEachTodoOnce = byID.count == todos.count
             let q = QuietTasks(todos)
             if q != quiet { quiet = q } // read by the badges and the Mac's menu bar: told only when it changes
             let f = Self.taskFollowers(todos)
@@ -51,7 +53,17 @@ final class TodoStore {
     /// Each row's view by to-do id, as the last read of the list had them; none from an older manager. Kept apart from
     /// `todos`: a change to a view alone (a run's latest line) redraws nothing that reads the facts, and tells the watch
     /// and the widgets nothing (`hubListChanged`).
-    private(set) var views: [String: TodoSummary] = [:]
+    private(set) var views: [String: TodoSummary] = [:] {
+        didSet { viewsRevision &+= 1 }
+    }
+    /// Bumped on every change of `todos` and of `views`: what `supersededFailedStarts(now:)` keeps its last result by.
+    @ObservationIgnored private(set) var todosRevision: UInt64 = 0
+    @ObservationIgnored private(set) var viewsRevision: UInt64 = 0
+    @ObservationIgnored private var supersededMemo: SupersededMemo?
+    #if DEBUG
+    /// How many times `supersededFailedStarts(now:)` worked its set out rather than reusing it (tests).
+    @ObservationIgnored private(set) var supersededWorkedOut = 0
+    #endif
     /// The list's counts as the hub sent them; nil from a hub without them. Pages read `countsSource`.
     private(set) var counts: TodoCounts?
     /// The board's due buckets as the last read had them (#19376, the list's By Due Date): nil from a hub that sends
@@ -91,6 +103,9 @@ final class TodoStore {
     /// When the owner last read the list themselves (`ownerRead`): within `pushes.cooldown` of it, pushed reads wait only
     /// `pushes.ownerFloor` after the last one, so the hub's echo of their write and an Agent starting on it show soon.
     @ObservationIgnored private var ownerReadAt: ContinuousClock.Instant?
+    /// An owner read took over a push that waited for the cooldown (`ownerRead`) when `readsBegun` was this: the push stays
+    /// owed until a read begun after it succeeds; if that read fails, the push is put back (`fetch`).
+    @ObservationIgnored private var pushCoveredAfter: Int?
     /// The pushed read's wait for the cooldown to pass: cancelled by a push that cannot wait (`pushed(now:)`).
     @ObservationIgnored private var cooldownWait: Task<Void, Never>?
     /// A push that cannot wait came while the pushed reads' loop was waiting: the next read goes at once.
@@ -335,6 +350,7 @@ final class TodoStore {
         let initialIndex = Self.index(initial)
         todos = initial
         byID = initialIndex
+        listsEachTodoOnce = initialIndex.count == initial.count
         quiet = QuietTasks(initial)
         taskFollowers = Self.taskFollowers(initial) // as `todos`' didSet would, which a stored initial value skips
         lastPushed = initialIndex
@@ -395,7 +411,7 @@ final class TodoStore {
     /// `taskFollowers` of `list`: the hub's `openSupervisedTask` (not done, a supervisor named) and its active Agents.
     nonisolated static func taskFollowers(_ list: [TodoItem]) -> Set<String> {
         var out: Set<String> = []
-        for todo in list where todo.doneAt == nil && !(todo.supervision?.supervisor ?? "").isEmpty {
+        for todo in list where todo.effectiveDoneAt == nil && !(todo.supervision?.supervisor ?? "").isEmpty {
             for agent in todo.agents where agent.isActive { out.insert(agent.machineID + "/" + agent.sessionID) }
         }
         return out
@@ -408,13 +424,44 @@ final class TodoStore {
         return todos.filter { scope.has($0.manager) }
     }
     var openTodos: [TodoItem] { scopedTodos.filter { !$0.isDone } }
+    /// The last `supersededFailedStarts(now:)`: the revisions it was worked out from, the moments it holds between, and
+    /// the set.
+    private struct SupersededMemo {
+        let todos: UInt64, views: UInt64
+        let from: Date, until: Date
+        let ids: Set<String>
+    }
+
+    /// `TodoTriageLogic.supersededFailedStarts(todos, now:, views:)`, worked out once per list and views (#40471): the
+    /// action bar, the widget snapshot, the badge and the to-do page ask for the same set. The clock only counts for a
+    /// to-do put off until a date (`somedayUntil`), so a set holds from the last such date at or before the moment it was
+    /// worked out until the next one after it. A set it reuses reads nothing a view observes: a caller that must follow the
+    /// list reads `todos` / `byID` and `views` itself, as the action bar and the badge do; the widget snapshot is written on
+    /// `hubListChanged`, and the to-do page asks from an action.
+    func supersededFailedStarts(now: Date = .now) -> Set<String> {
+        if let m = supersededMemo, m.todos == todosRevision, m.views == viewsRevision, m.from <= now, now < m.until {
+            return m.ids
+        }
+        let ids = TodoTriageLogic.supersededFailedStarts(todos, now: now, views: views)
+        #if DEBUG
+        supersededWorkedOut += 1
+        #endif
+        let dates = todos.compactMap(\.somedayUntil)
+        supersededMemo = SupersededMemo(todos: todosRevision, views: viewsRevision,
+                                        from: dates.filter { $0 <= now }.max() ?? .distantPast,
+                                        until: dates.filter { $0 > now }.min() ?? .distantFuture, ids: ids)
+        return ids
+    }
+
+    /// Whether `byID` holds every to-do of `todos` (no id twice): a set worked out from one is the other's too. Kept with
+    /// the list and not observed: reading it from a view's `body` does not make the view follow `todos` as well as `byID`.
+    @ObservationIgnored private(set) var listsEachTodoOnce = true
+
     /// The To-dos badge (the drawer, the Mac's sidebar): the current assistant's open todos, quiet tasks left out (#1731,
     /// the main conversation tells about them). The list itself still has them.
     var badgeCount: Int {
         let scoped = scopedTodos
-        let superseded = scoped.contains(where: \.failedToStart)
-            ? TodoTriageLogic.supersededFailedStarts(todos, now: .now, views: views)
-            : Set<String>()
+        let superseded = scoped.contains(where: \.failedToStart) ? supersededFailedStarts(now: .now) : Set<String>()
         return scoped.count { Self.countsForOwner($0, view: views[$0.id], superseded: superseded.contains($0.id)) }
     }
 
@@ -474,6 +521,7 @@ final class TodoStore {
         listReadEnded = nil
         pushUrgent = false
         ownerReadAt = nil
+        pushCoveredAfter = nil
         pushDirty = false
         pushAPI = nil
         revision = nil
@@ -548,14 +596,24 @@ final class TodoStore {
     /// A read the owner caused (a write's confirmation, a pull, a page coming up): within a cooldown after it, pushed reads
     /// are kept only `ownerFloor` apart instead of a cooldown, so the hub's echo of the owner's own write and an Agent
     /// starting on it show within about that, while a busy hub's pushes still read at most once per floor. A push already
-    /// waiting for the cooldown is covered by this read, which starts after it: it reads nothing more.
+    /// waiting for the cooldown is covered by this read, which starts after it: it reads nothing more, unless that read
+    /// fails or its answer is thrown away (`coveredPushSettled`), and then it is read again.
     private func ownerRead() {
         ownerReadAt = pushes.now()
         if cooldownWait != nil {
             pushDirty = false
             pushUrgent = false
+            pushCoveredAfter = readsBegun
             cooldownWait?.cancel()
         }
+    }
+
+    /// A read numbered `readNumber` ended: one begun after a takeover (`pushCoveredAfter`) settles the push it took over,
+    /// read if it succeeded, put back to be read again if it failed.
+    private func coveredPushSettled(by readNumber: Int, succeeded: Bool) {
+        guard let after = pushCoveredAfter, readNumber > after else { return }
+        pushCoveredAfter = nil
+        if !succeeded { pushed() }
     }
 
     /// Whether a pushed read now is within the owner's window (`ownerRead`).
@@ -595,7 +653,7 @@ final class TodoStore {
         guard pushLoop == nil else { return }
         pushLoops += 1
         let id = pushLoops, requested = generation
-        let task = Task { [self] in
+        let task = Task<Void, Never> { [self] in
             defer { if pushLoop?.id == id { pushLoop = nil } }
             while pushDirty, generation == requested, !Task.isCancelled {
                 // The cooldown first, then the pages: a page that went behind meanwhile holds the read, and one that comes
@@ -741,6 +799,11 @@ final class TodoStore {
         let requestedRevision = mutationRevision
         readsBegun += 1
         let readNumber = readsBegun
+        // An answer thrown away (the owner changed something meanwhile, or the store moved on) did not read a push
+        // this read took over: it goes again (`coveredPushSettled`).
+        func discarded() {
+            if generation == requestedGeneration { coveredPushSettled(by: readNumber, succeeded: false) }
+        }
         activeReadRevision = requestedRevision
         loading = true
         defer {
@@ -751,7 +814,7 @@ final class TodoStore {
         }
         do {
             let answer = try await read(api, lastRead?.etag)
-            guard generation == requestedGeneration, mutationRevision == requestedRevision, !Task.isCancelled else { return }
+            guard generation == requestedGeneration, mutationRevision == requestedRevision, !Task.isCancelled else { discarded(); return }
             let page: TodosPage
             if answer.list != nil {
                 page = answer
@@ -769,6 +832,7 @@ final class TodoStore {
             } else if let kept = lastRead?.page {
                 page = kept
             } else {
+                discarded()
                 return // a 304 to a tag this store did not send
             }
             // The revision these rows are current at: the answer's own, else one asked before this read began; none
@@ -790,6 +854,8 @@ final class TodoStore {
             for row in list {
                 routesByID[row.id] = api.manager(managers.naming(row.manager)).taskRouteFeatures
             }
+            let landing = SDKOperations.beginLanding("read", "todos")
+            let revisionsBefore = (todosRevision, viewsRevision)
             let prepared = Self.prepareCoreRows(list, previousByID: previousByID, previousViews: previousViews,
                                                 pageViews: page.views, routesByID: routesByID,
                                                 interactions: interactions)
@@ -806,8 +872,12 @@ final class TodoStore {
             // offline says the time the hub last answered, not the last time a view changed.
             if readAtKept.map({ at.timeIntervalSince($0) >= 60 }) ?? true { persistView() }
             recount()
+            SDKOperations.endLanding(landing, changed: Set([todosRevision != revisionsBefore.0 ? "todos" : nil,
+                                                            viewsRevision != revisionsBefore.1 ? "views" : nil].compactMap { $0 }),
+                                     rows: rows.count)
             error = nil
             viewsRead = true
+            coveredPushSettled(by: readNumber, succeeded: true)
             // The Core list carries narrow summaries. Active and pending-review rows get their rich detail row on first
             // load or when `updatedAt` changes, fetched off the main actor with bounded concurrency and cached by version.
             let targets = coreDetailTargets(rows, api: api)
@@ -853,17 +923,19 @@ final class TodoStore {
             await readPlaces(api, listChanged: answer.list != nil, generation: requestedGeneration)
             if v1.isOn(), generation == requestedGeneration { v1.answered(readNumber) }
         } catch let apiErr where TodosLogic.isOldHub(apiErr) {
-            guard generation == requestedGeneration, mutationRevision == requestedRevision, !Task.isCancelled else { return }
+            guard generation == requestedGeneration, mutationRevision == requestedRevision, !Task.isCancelled else { discarded(); return }
             // Older hub without todos: hide entrance without error
             isSupported = false
             spacesSupported = false
             if due != nil { due = nil }
             error = nil
             viewsRead = true
+            coveredPushSettled(by: readNumber, succeeded: true)
         } catch {
-            guard generation == requestedGeneration, mutationRevision == requestedRevision, !Task.isCancelled else { return }
+            guard generation == requestedGeneration, mutationRevision == requestedRevision, !Task.isCancelled else { discarded(); return }
             if let shown = error.shown { self.error = shown }
             viewsRead = true
+            coveredPushSettled(by: readNumber, succeeded: false) // a push it took over is read again
         }
     }
 
@@ -958,7 +1030,7 @@ final class TodoStore {
         if item.askPending == true { return true }
         if ["working", "waiting", "needs_you", "pending_review"].contains(phase) { return true }
         if item.failedToStart && !item.isCancelled { return true }
-        return phase == "idle" && item.doneAt == nil && !item.isCancelled
+        return phase == "idle" && item.effectiveDoneAt == nil && !item.isCancelled
     }
 
     private nonisolated static let coreDetailConcurrency = 4

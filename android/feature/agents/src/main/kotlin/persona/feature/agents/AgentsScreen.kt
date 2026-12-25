@@ -169,9 +169,11 @@ internal fun AgentsScreen(
     // The pill counts what the Needs You section of a page would draw, from the requests the screen shows for that page.
     val feed = rememberAgentsFeed(latestPage, { p ->
         agentsFeedNeedsYou(p, shownRequests(everyRequest, group, assistant, p.sessions, p.hiddenSessions)) { key -> model.operationState.value.sessions[key]?.closed == true }
-    }, listOf(group?.namespace, assistant.id, assistant.group, latestPage.settings, latestPage.preferences, PersonaTheme.style,
+    }, listOf(group?.namespace, assistant.id, assistant.group, latestPage.settings, latestPage.preferences, latestPage.bots?.folded == true, PersonaTheme.style,
         window.screenWidthDp, window.screenHeightDp), listState, onProgrammaticScroll = listTapMotion::onProgrammaticScroll)
     val page = feed.page
+    val (agentConsole, consoleSegmentState) = rememberAgentConsoleSegment(model)
+    var consoleSegment by consoleSegmentState
     LaunchedEffect(model, assistant) { model.show(assistant) }
     // The shell keeps the picked computer for the next launch: it follows the filter however that changes (a chip, or
     // let go by a switch of assistant or hub group).
@@ -260,7 +262,8 @@ internal fun AgentsScreen(
     val now by nowState
     AgentsScreenEffects(model, navigator, creationModel, creation, newAgentState, historyMachineState, historySessionState,
         cardRequests, everyRequest, allRequestsState, requestDetailState, nowState, page.machines, connection, feedback, toast,
-        archives, archiveState, showArchives, notice, clock)
+        archives, archiveState, showArchives, notice, clock, botsShown = directory.pinned(DirectoryBots))
+    val bots = page.bots?.takeIf { directory.pinned(DirectoryBots) }
     val nameWithGroup = stringResource(R.string.agents_machine_with_group)
     val names = AgentMachineNames(page, groups, nameWithGroup)
     val requests = remember(pending, page.sessions, page.preferences, page.settings, operations.sessions) {
@@ -436,11 +439,12 @@ internal fun AgentsScreen(
     // By project and By Machine fold opened idle agents again with "Hide N Idle" across every style (#4338 A8 / #9319).
     val hideIdle = page.preferences.grouping == AgentGrouping.Machine ||
         page.preferences.grouping == AgentGrouping.MachineSpace
-    val tree = remember(page.list, page.settings.machineFilter, tabs, page.preferences.foldedTabs, page.preferences.mutes, expandedTasks, repoTree, hideIdle) {
+    val underBots = sidebar != null && bots != null
+    val tree = remember(page.list, page.settings.machineFilter, tabs, page.preferences.foldedTabs, page.preferences.mutes, expandedTasks, repoTree, hideIdle, underBots) {
         agentTreeEntries(page.list, page.settings.machineFilter, tabs, page.preferences.foldedTabs, page.preferences.mutes, expandedTasks,
             showAll = page.settings.expandedAll.takeIf {
                 page.settings.query.isEmpty() && page.settings.quick == AgentQuickFilter.All && !page.pagination.paged
-            }, idleRepos = repoTree, hideIdle = hideIdle)
+            }, idleRepos = repoTree, hideIdle = hideIdle, follows = underBots)
     }
     // The motion follows this screen's model. A second model (the shot loop, or a new key) must not
     // leave the flag on the previous one: that list then folds with nothing armed.
@@ -478,7 +482,8 @@ internal fun AgentsScreen(
     val showHost = AgentsShowHost(page)
     val spacesById = page.spacesById
     val detail = LocalDetailKey.current
-    val selectedEntry = if (sidebar == null || detail == null) null else remember(tree, detail) {
+    val litBot = bots?.lights(detail) == true
+    val selectedEntry = if (sidebar == null || detail == null || litBot) null else remember(tree, detail) {
         tree.firstOrNull { entry -> when (entry) {
             is TreeRowEntry -> isSessionSelected(detail, entry.row.session.key)
             is TreeTabEntry -> entry.folded && entry.tab.members.any { isSessionSelected(detail, it.session.key) }
@@ -508,6 +513,9 @@ internal fun AgentsScreen(
     val listContent: LazyListScope.() -> Unit = {
         val tapScope = ListTapLazyScope(this, listTapMotion, listState, page.tapEpoch)
         with(tapScope) {
+            if (agentConsole && sidebar == null) item("agent-console-mode") {
+                AgentConsoleModeBar(consoleSegment) { consoleSegment = it }
+            }
             if (sidebar == null && directory.shown(DirectorySearch)) item("search") {
                 val settings by model.listSettings.collectAsStateWithLifecycle()
                 androidx.compose.animation.AnimatedVisibility(directory.pinned(DirectorySearch) || !homeChrome || searchVisible || settings.query.isNotBlank()) {
@@ -681,6 +689,9 @@ internal fun AgentsScreen(
                     chevron = false, onClick = { confirmRead = markAll })
             }
             if (closeSpace?.pendingUndo != null) item("close-space-undo") { CloseSpaceUndoBanner(closeSpace, Modifier.padding(horizontal = Tokens.Space.l, vertical = Tokens.Space.xs)) }
+            agentsBotsItems(bots, now, detail.takeIf { litBot || sidebar != null && selectedEntry == null }, model::foldBots) { bot ->
+                model.openBot(bot, names[bot.machineId])?.let { navigator.navigate(ChatRoute(it.machineId, it.sessionId, kind = ConversationKind.Agent)) }
+            }
             if (firstPageIncomplete) item("initial-state") {
                 if (page.pagination.failed) JNotice(
                     text = stringResource(persona.core.designsystem.R.string.designsystem_load_failed),
@@ -693,32 +704,11 @@ internal fun AgentsScreen(
             val firstRun = page.allCount == 0 && page.settings.query.isEmpty() &&
                 !(page.machines.isEmpty() && page.settings.machineFilter.isEmpty())
             val showArchivedSearch = sidebar == null && page.settings.query.isNotBlank() && archivedSearchHits.isNotEmpty()
-            if (page.loaded && page.list.groups.isEmpty() && !showArchivedSearch) item("empty") {
-                // Three cases, as iOS: a search with no result (no New session, which read as if the agents were gone), no
-                // sessions at all, and a quick filter with nothing left (Show all).
-                when {
-                    // An offline assistant with nothing the hub still keeps of it (no agent, no computer): out of reach, not a first run;
-                    // with a computer online it can start a session now.
-                    assistant.offline != null && page.allCount == 0 && page.settings.query.isEmpty() &&
-                        page.machines.isEmpty() && page.settings.machineFilter.isEmpty() -> JAssistantOffline(assistant)
-                    page.allCount == 0 && page.settings.query.isNotEmpty() -> JEmptyState(
-                        stringResource(R.string.agents_empty_search_title, page.settings.query),
-                        stringResource(R.string.agents_empty_search_hint), icon = PhIcons.MagnifyingGlass)
-                    // No computer at all: no session can start anywhere, so the step is adding one (docs/assistant/onboarding.md 4.5).
-                    page.allCount == 0 && page.machines.isEmpty() && page.settings.machineFilter.isEmpty() -> JEmptyState(
-                        stringResource(R.string.agents_empty_no_computer_title), stringResource(R.string.agents_empty_no_computer_hint),
-                        icon = PhIcons.Desktop,
-                        action = { JButton(stringResource(ReadinessActionId.AddComputer.label), { navigator.navigate(persona.core.navigation.AddComputerRoute()) }) })
-                    firstRun -> JEmptyState(
-                        stringResource(if (page.settings.machineFilter.isEmpty()) R.string.agents_empty_first_title else R.string.agents_empty_machine_title),
-                        stringResource(R.string.agents_empty_first_hint), icon = PhIcons.Robot,
-                        action = if (directory.pinned(DirectoryNew)) ({ JButton(stringResource(R.string.agents_action_new_session), { newSession() }) }) else null)
-                    else -> JEmptyState(
-                        stringResource(R.string.agents_empty_filter_title, page.settings.quick.label),
-                        stringResource(if (page.settings.machineFilter.isEmpty()) R.string.agents_empty_filter_hint else R.string.agents_empty_filter_machine_hint),
-                        icon = PhIcons.CheckCircle,
-                        action = { JButton(stringResource(R.string.agents_empty_show_all), { model.filter(AgentQuickFilter.All) }, kind = JButtonKind.Secondary) })
-                }
+            if (page.loaded && page.list.groups.isEmpty() && !showArchivedSearch && (bots == null || !page.botsAnswer)) item("empty") {
+                AgentsEmptyStateContent(agentConsole, consoleSegment, assistant, page, firstRun, directory.pinned(DirectoryNew),
+                    onAddComputer = { navigator.navigate(persona.core.navigation.AddComputerRoute()) },
+                    onNewSession = { newSession() },
+                    onShowAll = { model.filter(AgentQuickFilter.All) })
             }
             if (starPrompt != null && starState != null && page.loaded && page.list.groups.isEmpty() && firstRun && showsStarPill(starState)) {
                 item("star-pill") { StarPill(onStar = { starPrompt.star(context) }, onHide = starPrompt::hidePill) }
@@ -891,7 +881,7 @@ internal fun AgentsScreen(
                         val sideUnread = unreadSideSummary(row.session, visibleSessionsByKey[row.session.key], visibleSessions)
                         // In a repository's card the rows sit under their line at its level, without rules between them (iOS).
                         Box(if (slot != null) Modifier.repoCard(slot.first, slot.last) else Modifier) {
-                            CompositionLocalProvider(LocalDetailKey provides detail.takeIf { sidebar == null || entry.key == selectedEntry }) {
+                            CompositionLocalProvider(LocalDetailKey provides detail.takeIf { !litBot && (sidebar == null || entry.key == selectedEntry) }) {
                             SlotRow(row, names[row.session.machineId], infoWithDelivery, now, page.preferences.compact,
                                 row.id in page.preferences.pins.sessions, page.preferences.mutes.mutes(row),
                                 depth = slot?.level ?: entry.depth, position = if (slot != null) GroupPosition(true, entry.last) else GroupPosition(entry.first, entry.last),
@@ -933,7 +923,7 @@ internal fun AgentsScreen(
                             depth = slot?.level ?: entry.depth, kind = stringResource(R.string.agents_child_tasks_kind))
                     }
                     is TreeTabEntry -> item(entry.key, contentType = "tab") {
-                        CompositionLocalProvider(LocalDetailKey provides detail.takeIf { sidebar == null || entry.key == selectedEntry }) {
+                        CompositionLocalProvider(LocalDetailKey provides detail.takeIf { !litBot && (sidebar == null || entry.key == selectedEntry) }) {
                             AgentTabEntryRow(entry, now, page.preferences.compact, onOpen = { openRow(entry.tab.lead) }, onToggle = { model.foldTab(entry.tab) },
                                 card = requestCards[entry.tab.lead.session.key], muted = page.preferences.mutes.mutes(entry.tab.lead),
                                 preferHerdrTabName = page.preferences.prefersHerdrTabName(entry.tab.lead.session))
@@ -1058,6 +1048,42 @@ internal fun AgentsScreen(
     AgentRowShareSheetHost(shareController, page.preferences, names::get)
 }
 
+@Composable
+private fun AgentsEmptyStateContent(
+    agentConsole: Boolean,
+    consoleSegment: AgentConsoleAgentsMode,
+    assistant: persona.core.contracts.api.CurrentAssistant,
+    page: AgentsPageState,
+    firstRun: Boolean,
+    canCreateNew: Boolean,
+    onAddComputer: () -> Unit,
+    onNewSession: () -> Unit,
+    onShowAll: () -> Unit,
+) {
+    when {
+        agentConsole && consoleSegment == AgentConsoleAgentsMode.External && page.settings.query.isEmpty() ->
+            AgentConsoleExternalEmptyState()
+        assistant.offline != null && page.allCount == 0 && page.settings.query.isEmpty() &&
+            page.machines.isEmpty() && page.settings.machineFilter.isEmpty() -> JAssistantOffline(assistant)
+        page.allCount == 0 && page.settings.query.isNotEmpty() -> JEmptyState(
+            stringResource(R.string.agents_empty_search_title, page.settings.query),
+            stringResource(R.string.agents_empty_search_hint), icon = PhIcons.MagnifyingGlass)
+        page.allCount == 0 && page.machines.isEmpty() && page.settings.machineFilter.isEmpty() -> JEmptyState(
+            stringResource(R.string.agents_empty_no_computer_title), stringResource(R.string.agents_empty_no_computer_hint),
+            icon = PhIcons.Desktop,
+            action = { JButton(stringResource(ReadinessActionId.AddComputer.label), onAddComputer) })
+        firstRun -> JEmptyState(
+            stringResource(if (page.settings.machineFilter.isEmpty()) R.string.agents_empty_first_title else R.string.agents_empty_machine_title),
+            stringResource(R.string.agents_empty_first_hint), icon = PhIcons.Robot,
+            action = if (canCreateNew) ({ JButton(stringResource(R.string.agents_action_new_session), onNewSession) }) else null)
+        else -> JEmptyState(
+            stringResource(R.string.agents_empty_filter_title, page.settings.quick.label),
+            stringResource(if (page.settings.machineFilter.isEmpty()) R.string.agents_empty_filter_hint else R.string.agents_empty_filter_machine_hint),
+            icon = PhIcons.CheckCircle,
+            action = { JButton(stringResource(R.string.agents_empty_show_all), onShowAll, kind = JButtonKind.Secondary) })
+    }
+}
+
 @Stable
 internal class AgentRowShareController(
     private val provider: persona.core.contracts.api.AgentSharesProvider?,
@@ -1116,6 +1142,7 @@ internal fun agentStoppedSessionMenuItems(
     val placement = rememberSecondaryPlacement(SecondaryPlacementRegion.AgentRow)
     // A stopped session must still open even when every optional tool is hidden.
     val openReadOnly = JAction(stringResource(R.string.agents_action_open_read_only), onClick = onOpen)
+    if (row.session.unlisted) return listOf(openReadOnly)
     return placement.menu(buildList {
         shareAction?.let { add(placement.bind(AgentShare, agentShareAction(enabled = !busy && hubOnline, onClick = it))) }
         add(null to openReadOnly)
@@ -1839,6 +1866,7 @@ internal fun AgentSessionMenuItems(
     nested: Boolean = false,
     archive: JAction? = null,
 ): List<JAction> {
+    if (row.session.unlisted) return emptyList()
     val copy = rememberCopy()
     val session = row.session
     val compareHost = persona.feature.agents.compareruns.LocalCompareRunsHost.current

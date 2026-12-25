@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook/meetingbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/readiness"
@@ -249,7 +250,7 @@ type modelCall struct{ System, User string }
 func newFakeHub() *fakeHub {
 	// "Notify tasks from the main chat only in the main chat" is on by default (tasks from the main conversation are quiet, #1731).
 	return &fakeHub{sessions: map[string][]proto.Session{}, sessionsFail: map[string]int{}, known: map[string]bool{},
-		offline: map[string]bool{}, hello: Hello{UnverifiedP0Held: true},
+		offline: map[string]bool{}, hello: Hello{UnverifiedP0Held: true, IncompleteSessions: true},
 		tokens: map[string][]map[string]map[string]string{}, managed: map[string][]proto.ManagedLauncher{}}
 }
 
@@ -522,6 +523,8 @@ func (f *fakeHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage
 	var a map[string]any
 	_ = json.Unmarshal(p.Params, &a)
 	switch p.Method {
+	case devicewire.MethodResumeSessionOnce:
+		return nil, &rpc.Error{Code: "unknown_method", Message: "unknown method " + p.Method}
 	case proto.MethodWatchCheck:
 		return json.Marshal(proto.RoutineCheckResult{ExitCode: 0, OutputHash: strings.Repeat("0", 64)})
 	case "fs.stat":
@@ -790,7 +793,7 @@ func (f *fakeHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage
 		return json.Marshal(map[string]any{"session": sess, "instead": instead})
 	case "session.interrupt": // a node whose agent's turn ended (settled); tests answer otherwise through f.nodes
 		return json.RawMessage(`{"ok":true,"settled":true}`), nil
-	case DeviceSessionSend:
+	case DeviceSessionSend, proto.MethodSessionSendUnseen:
 		if f.failSend != nil {
 			return nil, f.failSend
 		}
@@ -1214,7 +1217,7 @@ var overrideDB, overrideRepos = platformtest.OverrideDB, platformtest.OverrideRe
 
 // memStore adds the root package's outside directions to the shared in-memory settings and channel admissions.
 type memStore struct {
-	platformtest.ChannelStore
+	meetingbooktest.ChannelStore
 	noPlanHistory
 	mu      sync.Mutex
 	outside map[string]db.OutsideDirection
@@ -1271,10 +1274,8 @@ func (m *memStore) ConfirmPendingPlacement(ctx context.Context, taskID, machine,
 	return true, nil
 }
 
-// noPlanHistory is noPlans' answer to the two plan and feed reads platformtest.MemStore lacks. memStore cannot embed
-// noPlans beside platformtest.MemStore, as the methods both have would cancel out; embedding this keeps the two
-// methods one level deep in memStore, as they were with noPlans, so a store embedding both a memStore and another
-// noPlans store still resolves them (ownerActionAttributionStore).
+// noPlanHistory supplies the plan and feed reads platformtest.MemStore lacks. memStore cannot embed noPlans beside
+// MemStore because the duplicate methods cancel; this keeps them one level deep for stores that also embed noPlans.
 type noPlanHistory struct{}
 
 func (noPlanHistory) TaskPlansMadeSince(ctx context.Context, since time.Time) ([]db.TaskPlanRow, error) {

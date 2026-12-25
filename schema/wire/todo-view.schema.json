@@ -153,6 +153,12 @@
       "type": "string",
       "enum": ["answer", "open_only"]
     },
+    "OfferUnverifiedCause": {
+      "description": "Why a decision card's offer whose reason is unverified could not be verified, so the card can say what to do: agent_unknown, computer_offline and target_unresolved as on a plan's row (PlanUnverifiedCause); agent_settings, the agent's own settings decide its permission, so there is no mode Persona could grant; card_outdated, the task's conversation or folder is no longer the one the card was raised for. Closed: a client decodes a value a newer hub sends as unknown and shows its generic sentence.",
+      "type": "string",
+      "x-enum": "closed",
+      "enum": ["agent_unknown", "agent_settings", "computer_offline", "target_unresolved", "card_outdated"]
+    },
     "TodoExecutionPermission": {
       "description": "The manager's permission offer for a writable continuation of this specific read-only assignment. An empty allowed_modes blocks execution. Only the owner's explicit selection can authorize a new mode.",
       "type": "object",
@@ -168,6 +174,10 @@
         "source": {"type": "string"},
         "allowed_modes": {"type": "array", "items": {"type": "string"}},
         "reason": {"type": "string"},
+        "unverified_cause": {
+          "$ref": "#/$defs/OfferUnverifiedCause",
+          "description": "Why an offer whose reason is unverified could not be verified; omitted for any other reason."
+        },
         "workspace": {"type": "string"},
         "role_label": {"type": "string"}
       }
@@ -286,6 +296,22 @@
         }
       }
     },
+    "TodoCloseGuardCode": {
+      "description": "Server guard blocking completion of an open to-do. Open: a newer hub may send other values.",
+      "type": "string",
+      "enum": ["outside_decision_pending", "investigation_review_required", "investigation_findings_open", "investigation_handoff_open"]
+    },
+    "TodoCloseGuard": {
+      "description": "A server guard blocking completion of an open to-do; absent when completion is allowed or closed.",
+      "type": "object",
+      "required": ["code"],
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/TodoCloseGuardCode",
+          "description": "Machine-readable reason code matching the server close guard."
+        }
+      }
+    },
     "TodoSummary": {
       "description": "The view of a to-do: the row's `view` on GET /api/v1/todos and GET /api/v1/todos/{id}. The manager works it out from the to-do, its runs' sessions, its asks and the time, so every client draws the same row without rules of its own (proposal 6.1, 6.3). A row without it comes from an older manager and is drawn as before; so is a row whose section or reason the client does not know.",
       "type": "object",
@@ -334,6 +360,10 @@
         "steps": {
           "$ref": "#/$defs/TodoStepCount",
           "description": "Its steps; absent when it has none."
+        },
+        "close_guard": {
+          "$ref": "#/$defs/TodoCloseGuard",
+          "description": "Server close blocker; absent when completion is allowed or the to-do is closed."
         }
       }
     },

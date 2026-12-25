@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"sort"
 	"time"
@@ -259,6 +260,8 @@ func (s *Service) snapshotTasksIncludingRecent(ctx context.Context, web string, 
 			children[parentID] = children[parentID].RollState(row.st)
 		}
 	}
+	type origin struct{ id, title, link string }
+	origins := map[string]origin{} // each conversation looked up once for all the tasks it handed out
 	for _, row := range rows {
 		t, agents, st := row.todo, row.agents, row.st
 		if t.DoneAt == nil {
@@ -299,15 +302,20 @@ func (s *Service) snapshotTasksIncludingRecent(ctx context.Context, web string, 
 			task.Last = clip(oneLine(t.StartError), 80) // why it did not start, for the morning brief (#4124)
 		}
 		task.Link = todoLink(web, t.ID)
-		task.OriginID, task.OriginTitle, task.OriginLink = s.originAttribution(ctx, t, web)
+		from, known := origins[t.Origin]
+		if !known {
+			from.id, from.title, from.link = s.originAttribution(ctx, t, web)
+			origins[t.Origin] = from
+		}
+		task.OriginID, task.OriginTitle, task.OriginLink = from.id, from.title, from.link
 		if t.Supervision != nil && t.Supervision.Supervisor != "" && t.Supervision.Supervisor != cfg.Main {
 			task.SupervisedElsewhere = true
 		}
 		if t.Cancelled() {
-			task.CancelledReason = clip(oneLine(t.DoneReason), 80)
-			if v := t.Supervision; v != nil {
-				for i := len(v.Reviews) - 1; i >= 0; i-- {
-					if r := v.Reviews[i]; r.Verdict == reviewCancelled && r.Note != "" {
+			task.CancelledReason = clip(oneLine(cmp.Or(t.CancelledReason, t.DoneReason)), 80)
+			if !projection.DirectCancelOverride(t.DoneBy, t.DoneReason) && t.Supervision != nil {
+				for i := len(t.Supervision.Reviews) - 1; i >= 0; i-- {
+					if r := t.Supervision.Reviews[i]; r.Verdict == reviewCancelled && r.Note != "" && projection.ReviewCancelApplies(r.At, t.ReopenedAt) {
 						task.CancelledReason = clip(oneLine(r.Note), 80)
 						break
 					}
@@ -399,14 +407,7 @@ func (s *Service) taskStartInFlight(id string) bool {
 	if busy {
 		return true
 	}
-	s.rolePipelines.mu.Lock()
-	defer s.rolePipelines.mu.Unlock()
-	for k, on := range s.rolePipelines.starting {
-		if on && k.todoID == id {
-			return true
-		}
-	}
-	return false
+	return s.rolePipelines.StartingFor(id)
 }
 
 func snapshotTask(t Todo, st string, agents []proto.Session, now time.Time) prompts.SnapshotTask {

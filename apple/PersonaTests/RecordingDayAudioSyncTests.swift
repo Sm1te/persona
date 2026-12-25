@@ -1,5 +1,6 @@
 import Foundation
 import os
+import PersonaModuleAPI
 import Testing
 @testable import Persona
 
@@ -34,17 +35,27 @@ private final class FakeDayAudioHub: Sendable {
         var hubID: String
     }
 
+    /// What a `PUT .../audio` answer carries as `audio_until`: nothing (an older hub), a timestamp, or a value of
+    /// another shape.
+    enum PutDeadline: Sendable {
+        case absent
+        case text(String)
+        case number(Double)
+    }
+
     private struct State: Sendable {
         var putAttemptHubIDs: [String] = []
         var puts: [PutCall] = []
         var completes: [CompleteCall] = []
         var toggleCalls: [Bool] = []
         var heldSpans: [String: [(Int64, Int64)]] = [:]
+        var putResults: [Error?] = []
         var putFailures: [Error] = []
         var completeFailures: [Error] = []
         var toggleFailure: Error?
         var gateHeld = false
         var gateArrived = 0
+        var putDeadline: PutDeadline = .absent
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
@@ -56,8 +67,10 @@ private final class FakeDayAudioHub: Sendable {
     var arrivedAtGate: Int { state.withLock { $0.gateArrived } }
 
     func failPut(_ error: Error) { state.withLock { $0.putFailures.append(error) } }
+    func queuePutResults(_ results: [Error?]) { state.withLock { $0.putResults.append(contentsOf: results) } }
     func failComplete(_ error: Error) { state.withLock { $0.completeFailures.append(error) } }
     func setToggleFailure(_ error: Error?) { state.withLock { $0.toggleFailure = error } }
+    func answerPuts(audioUntil: PutDeadline) { state.withLock { $0.putDeadline = audioUntil } }
     func holdGate() { state.withLock { $0.gateHeld = true } }
     func releaseGate() { state.withLock { $0.gateHeld = false } }
 
@@ -99,7 +112,11 @@ private final class FakeDayAudioHub: Sendable {
             return try state.withLock { s in
                 let hubID = String(request.path.split(separator: "/")[3])
                 s.putAttemptHubIDs.append(hubID)
-                if !s.putFailures.isEmpty {
+                if !s.putResults.isEmpty {
+                    if let failure = s.putResults.removeFirst() {
+                        throw failure
+                    }
+                } else if !s.putFailures.isEmpty {
                     throw s.putFailures.removeFirst()
                 }
                 let fromSample = Int64(request.query["from_sample"] ?? "") ?? -1
@@ -115,7 +132,13 @@ private final class FakeDayAudioHub: Sendable {
                 let sampleCount = Int64(body.count / 2)
                 s.heldSpans[hubID, default: []].append((fromSample, fromSample + sampleCount))
                 let spans = Self.mergedSeconds(for: hubID, in: s.heldSpans)
-                return try JSONSerialization.data(withJSONObject: ["held": spans])
+                var answer: [String: Any] = ["held": spans]
+                switch s.putDeadline {
+                case .absent: break
+                case .text(let text): answer["audio_until"] = text
+                case .number(let number): answer["audio_until"] = number
+                }
+                return try JSONSerialization.data(withJSONObject: answer)
             }
         }
 
@@ -190,7 +213,9 @@ private final class FakeDayAudioHub: Sendable {
     func makeSync(
         staging: Bool = true,
         uploadEnabled: Bool = true,
-        wifiOnly: Bool = true
+        wifiOnly: Bool = true,
+        allowsRecording: @escaping () -> Bool = { true },
+        allowsChanges: @escaping () -> Bool = { true }
     ) -> RecordingDayAudioSync {
         RecordingDayAudioDefaults.setStagingSupported(staging, defaults)
         RecordingDayAudioDefaults.setUploadEnabled(uploadEnabled, defaults)
@@ -205,6 +230,8 @@ private final class FakeDayAudioHub: Sendable {
             store: store,
             library: library,
             defaults: defaults,
+            allowsRecording: allowsRecording,
+            allowsChanges: allowsChanges,
             api: { client },
             now: { [clock] in clock.now },
             audioDays: { 14 },
@@ -280,6 +307,12 @@ private final class FakeDayAudioHub: Sendable {
         }
         return live.hubID
     }
+}
+
+/// Background launch app state with no foreground visibility or UIKit grant, matching `BGProcessingTask` cold start.
+@MainActor private final class ColdBackgroundAppState: RecordingDayAppState {
+    var inForeground: Bool { false }
+    func beginGrant(named name: String, onExpiry: @escaping @MainActor () -> Void) -> RecordingDayGrant? { nil }
 }
 
 @MainActor struct RecordingDayAudioSyncTests {
@@ -1021,5 +1054,351 @@ private final class FakeDayAudioHub: Sendable {
         #expect(oldHubOutcome == .done)
         let oldSealed = try #require(await h.store.record(oldHubDay))
         #expect(oldSealed.parts[0].audioSealed == true)
+    }
+
+    // MARK: Cold start and the staging deadline
+
+    /// A background launch has no live hello: with the grant this hub last gave, the held audio still goes, and the
+    /// hub's `403` then pauses it (the HTTP answer decides). Turning the upload on or off keeps the live grant.
+    @Test func aColdStartWithARememberedGrantUploadsHeldAudioButChangesNoSetting() async throws {
+        let h = DayAudioHarness()
+        try await h.addChunk(seq: 0, offsetSeconds: 0)
+        await h.store.update(h.dayID) { record in
+            record.parts = [RecordingDayPart(hubID: h.dayID, part: 1, startedAt: audioAnchor, created: true)]
+        }
+        let cached = HubModules(stored: ["module.recording"])
+        #expect(RecordingAllowance(hub: cached) == .off, "no live grant: nothing new may start")
+        let sync = h.makeSync(allowsRecording: { RecordingBacklog(hub: cached).offersCatchUp },
+                              allowsChanges: { RecordingAllowance(hub: cached).offersWrites })
+
+        #expect(sync.mayUpload())
+        _ = await sync.drain()
+        #expect(h.hub.putCalls.count == 1, "the held chunk went without a live hello")
+        #expect(await sync.setUploadEnabled(false) == false)
+        #expect(h.hub.toggleHistory.isEmpty, "a setting is a change: it waits for the live grant")
+        #expect(sync.uploadEnabled)
+    }
+
+    @Test func noGrantAtAllSendsNothingAndKeepsTheHeldAudio() async throws {
+        let h = DayAudioHarness()
+        try await h.addChunk(seq: 0, offsetSeconds: 0)
+        await h.store.update(h.dayID) { record in
+            record.parts = [RecordingDayPart(hubID: h.dayID, part: 1, startedAt: audioAnchor, created: true)]
+        }
+        let unknown = HubModules(stored: nil)
+        let sync = h.makeSync(allowsRecording: { RecordingBacklog(hub: unknown).offersCatchUp })
+
+        #expect(!sync.mayUpload())
+        #expect(await sync.drain() == false)
+        #expect(h.hub.putAttemptHubIDs.isEmpty)
+        let record = try #require(await h.store.record(h.dayID))
+        #expect(record.chunks[0]?.hasAudio == true, "nothing is dropped while it waits")
+    }
+
+    @Test func aRefusedColdStartUploadPausesOnTheHubsAnswer() async throws {
+        let h = DayAudioHarness()
+        try await h.addChunk(seq: 0, offsetSeconds: 0)
+        await h.store.update(h.dayID) { record in
+            record.parts = [RecordingDayPart(hubID: h.dayID, part: 1, startedAt: audioAnchor, created: true)]
+        }
+        let cached = HubModules(stored: ["module.recording"])
+        let sync = h.makeSync(allowsRecording: { RecordingBacklog(hub: cached).offersCatchUp })
+        h.hub.failPut(audioRefusal(403))
+
+        _ = await sync.drain()
+        #expect(sync.forbiddenPaused, "the hub's 403 is the answer, not the remembered grant")
+        #expect(h.hub.putAttemptHubIDs.count == 1)
+        _ = await sync.drain()
+        #expect(h.hub.putAttemptHubIDs.count == 1, "no retry loop against a refusing hub in the same launch")
+    }
+
+    @Test func putAnswerAudioUntilWithNanosecondsIsKeptOnThePart() async throws {
+        let h = DayAudioHarness()
+        try await h.addChunk(seq: 0, offsetSeconds: 0)
+        await h.store.update(h.dayID) { record in
+            record.parts = [RecordingDayPart(hubID: h.dayID, part: 1, startedAt: audioAnchor, created: true)]
+        }
+        h.hub.answerPuts(audioUntil: .text("2027-01-17T10:00:00.123456789Z"))
+        let sync = h.makeSync()
+
+        _ = await sync.syncNow(h.dayID)
+        #expect(h.hub.putCalls.count == 1)
+        #expect(h.hub.completeCalls.isEmpty, "the day is open: the deadline came from the PUT answer")
+        let record = try #require(await h.store.record(h.dayID))
+        let until = try #require(record.parts[0].audioUntil)
+        let expected = try #require(RecordingDayWire.date("2027-01-17T10:00:00.123Z"))
+        #expect(abs(until.timeIntervalSince(expected)) < 0.001)
+        #expect(record.chunks[0]?.audioUploadedParts == [1])
+    }
+
+    @Test func putAnswerWithoutAReadableAudioUntilStillConfirmsTheChunk() async throws {
+        let deadlines: [FakeDayAudioHub.PutDeadline] = [.absent, .number(42), .text("soon")]
+        for deadline in deadlines {
+            let h = DayAudioHarness()
+            try await h.addChunk(seq: 0, offsetSeconds: 0)
+            await h.store.update(h.dayID) { record in
+                record.parts = [RecordingDayPart(hubID: h.dayID, part: 1, startedAt: audioAnchor, created: true)]
+            }
+            h.hub.answerPuts(audioUntil: deadline)
+            let sync = h.makeSync()
+
+            _ = await sync.syncNow(h.dayID)
+            let record = try #require(await h.store.record(h.dayID))
+            #expect(record.parts[0].audioUntil == nil)
+            #expect(record.chunks[0]?.audioUploadedParts == [1], "held still counts")
+        }
+    }
+
+    @Test func theStagingDeadlineReadsAnyFractionAndRefusesOtherText() throws {
+        let whole = try #require(RecordingDayAudioDeadline.parse("2027-01-17T10:00:00Z"))
+        #expect(whole == RecordingDayWire.date("2027-01-17T10:00:00Z"))
+        let tenth = try #require(RecordingDayAudioDeadline.parse("2027-01-17T10:00:00.5Z"))
+        #expect(abs(tenth.timeIntervalSince(whole) - 0.5) < 0.001)
+        let nanos = try #require(RecordingDayAudioDeadline.parse("2027-01-17T18:00:00.987654321+08:00"))
+        #expect(abs(nanos.timeIntervalSince(whole) - 0.987) < 0.001)
+        #expect(RecordingDayAudioDeadline.parse("") == nil)
+        #expect(RecordingDayAudioDeadline.parse("soon") == nil)
+        #expect(RecordingDayAudioDeadline.parse("2027-01-17") == nil, "a date alone is no deadline")
+    }
+
+    @Test func thePartClosestToItsDeadlineGoesFirst() {
+        var later = RecordingDayPart(hubID: UUID(), part: 1, startedAt: audioAnchor, created: true)
+        later.audioUntil = audioAnchor.addingTimeInterval(36 * 3600)
+        var sooner = RecordingDayPart(hubID: UUID(), part: 2, startedAt: audioAnchor.addingTimeInterval(20), created: true)
+        sooner.audioUntil = audioAnchor.addingTimeInterval(3600)
+        let chunks: [Int: RecordingDayChunk] = [
+            0: RecordingDayChunk(seq: 0, startedAt: audioAnchor, duration: 10, receivedAt: audioAnchor, state: .transcribed,
+                                 sentences: [.init(start: 1, end: 3, text: "Sample")], hasAudio: true,
+                                 positions: [.init(part: 1, pos: 0)]),
+            2: RecordingDayChunk(seq: 2, startedAt: audioAnchor.addingTimeInterval(20), duration: 10, receivedAt: audioAnchor,
+                                 state: .transcribed, sentences: [.init(start: 1, end: 3, text: "Sample")], hasAudio: true,
+                                 positions: [.init(part: 2, pos: 0)]),
+        ]
+        let record = RecordingDayRecord(id: UUID(), day: "2027-01-15", timeZone: "UTC", startedAt: audioAnchor,
+                                        chunks: chunks, parts: [later, sooner])
+        #expect(RecordingDayAudioPlan.partPlans(for: record).map(\.part.part) == [2, 1])
+    }
+
+    @Test func coldStartRememberedCatchUpRefreshesAudioSettingsAndUnblocksDrain() async throws {
+        let h = DayAudioHarness()
+        try await h.addChunk(seq: 0, offsetSeconds: 0, sentences: [RecordingSentence(start: 1, end: 2, text: "Sample sentence.")])
+        await h.store.update(h.dayID) { record in
+            record.parts = [RecordingDayPart(hubID: h.dayID, part: 1, startedAt: audioAnchor, created: true)]
+        }
+        // A pending non-day meeting must still never upload under a remembered grant.
+        var meeting = RecordingEntry(id: UUID(), createdAt: audioAnchor, source: .phone, active: false, expectedSegments: 1)
+        meeting.segments = [RecordingSegment(index: 0, start: 0, duration: 30,
+                                             sentences: [RecordingSentence(start: 1, end: 3, text: "Sample meeting note.")])]
+        try h.library.save(meeting)
+
+        // Cached audio settings start absent/stale on cold launch.
+        RecordingDayAudioDefaults.setStagingSupported(false, h.defaults)
+        RecordingDayAudioDefaults.setUploadEnabled(false, h.defaults)
+        RecordingDayAudioDefaults.setWiFiOnly(true, h.defaults)
+
+        let cached = HubModules(stored: ["module.recording"])
+        #expect(RecordingAllowance(hub: cached) == .off)
+        #expect(RecordingBacklog(hub: cached) == .remembered)
+
+        let counters = OSAllocatedUnfairLock(initialState: (reconciles: 0, meetingPuts: 0))
+        let hub = h.hub
+        let client = APIClient(
+            config: ServerConfig(url: URL(string: "https://hub.invalid")!, token: "test-token"),
+            transport: { req in
+                if req.method == "GET", req.path == "/api/v1/recordings" {
+                    counters.withLock { $0.reconciles += 1 }
+                    return Data("""
+                    {"days":14,"audio_days":30,"text_days":0,"day_audio_staging":true,"day_audio_upload":true,"recordings":[],"deleted":[]}
+                    """.utf8)
+                }
+                if req.method == "PUT",
+                   req.path.hasPrefix("/api/v1/recordings/"),
+                   !req.path.hasSuffix("/audio"),
+                   req.path != "/api/v1/recordings/day-audio-upload" {
+                    counters.withLock { $0.meetingPuts += 1 }
+                    return Data(#"{"status":"stored","revision":1}"#.utf8)
+                }
+                return try await hub.handle(req)
+            }
+        )
+
+        let audioSync = RecordingDayAudioSync(
+            store: h.store,
+            library: h.library,
+            defaults: h.defaults,
+            allowsRecording: { RecordingBacklog(hub: cached).offersCatchUp },
+            allowsChanges: { RecordingAllowance(hub: cached).offersWrites },
+            api: { client },
+            now: { [clock = h.clock] in clock.now },
+            audioDays: { 30 },
+            appState: ColdBackgroundAppState(),
+            network: { [unowned h] in h.networkKind },
+            constrained: { [unowned h] in h.isConstrained },
+            tunnel: { [unowned h] in h.tunnelStartedAt },
+            meteredUntil: { [unowned h] in h.meteredUntilAt },
+            decode: { _, duration in
+                let count = max(1, Int(((duration ?? 10.0) * Double(RecordingDayAudioDecoder.sampleRate)).rounded()))
+                return Array(repeating: Int16(42), count: count)
+            },
+            onDayFinished: { _ in },
+            debounce: .zero
+        )
+        var refreshedAudioDays: [Int] = []
+        let recSync = RecordingSync(
+            library: h.library,
+            api: { client },
+            now: { [clock = h.clock] in clock.now },
+            audioDaysChanged: { refreshedAudioDays.append($0) },
+            dayAudioStagingChanged: { staging, upload in
+                audioSync.stagingChanged(enabled: staging, remoteUploadEnabled: upload)
+            },
+            recording: { RecordingAllowance(hub: cached) },
+            catchUpReconcile: { RecordingBacklog(hub: cached).offersCatchUp }
+        )
+
+        // Default reconcileNow() still respects the .off allowance guard.
+        await recSync.reconcileNow()
+        #expect(counters.withLock { $0.reconciles } == 0)
+        #expect(!audioSync.stagingSupported)
+        #expect(!audioSync.uploadEnabled)
+
+        // Catch-up reconcile refreshes audio_days and day_audio_* flags without uploading non-day meetings.
+        await recSync.reconcileNow(allowRemembered: true)
+        #expect(counters.withLock { $0.reconciles } == 1)
+        #expect(counters.withLock { $0.meetingPuts } == 0)
+        #expect(refreshedAudioDays == [30])
+        #expect(recSync.audioRetentionDays == 30)
+        #expect(audioSync.stagingSupported == true)
+        #expect(audioSync.uploadEnabled == true)
+        #expect(h.hub.putCalls.isEmpty)
+
+        // Subsequent catch-up drain sees the refreshed flags and uploads held audio.
+        let audioLeft = await audioSync.drain()
+        #expect(audioLeft == false)
+        #expect(h.hub.putCalls.count == 1)
+        #expect(counters.withLock { $0.meetingPuts } == 0)
+    }
+
+    @Test func coldStartCatchUpWithoutGrantDoesNotReconcileSettings() async throws {
+        let h = DayAudioHarness()
+        try await h.addChunk(seq: 0, offsetSeconds: 0)
+        await h.store.update(h.dayID) { record in
+            record.parts = [RecordingDayPart(hubID: h.dayID, part: 1, startedAt: audioAnchor, created: true)]
+        }
+        RecordingDayAudioDefaults.setStagingSupported(false, h.defaults)
+        RecordingDayAudioDefaults.setUploadEnabled(false, h.defaults)
+
+        let unknown = HubModules(stored: nil)
+        let reconciles = OSAllocatedUnfairLock(initialState: 0)
+        let hub = h.hub
+        let client = APIClient(
+            config: ServerConfig(url: URL(string: "https://hub.invalid")!, token: "test-token"),
+            transport: { req in
+                if req.method == "GET", req.path == "/api/v1/recordings" {
+                    reconciles.withLock { $0 += 1 }
+                    return Data("""
+                    {"days":14,"audio_days":14,"text_days":0,"day_audio_staging":true,"day_audio_upload":true,"recordings":[],"deleted":[]}
+                    """.utf8)
+                }
+                return try await hub.handle(req)
+            }
+        )
+
+        let audioSync = RecordingDayAudioSync(
+            store: h.store,
+            library: h.library,
+            defaults: h.defaults,
+            allowsRecording: { RecordingBacklog(hub: unknown).offersCatchUp },
+            allowsChanges: { RecordingAllowance(hub: unknown).offersWrites },
+            api: { client },
+            now: { [clock = h.clock] in clock.now },
+            audioDays: { 14 },
+            appState: ColdBackgroundAppState(),
+            network: { [unowned h] in h.networkKind },
+            constrained: { [unowned h] in h.isConstrained },
+            tunnel: { [unowned h] in h.tunnelStartedAt },
+            meteredUntil: { [unowned h] in h.meteredUntilAt },
+            decode: { _, _ in [1, 2, 3, 4] },
+            onDayFinished: { _ in },
+            debounce: .zero
+        )
+        let recSync = RecordingSync(
+            library: h.library,
+            api: { client },
+            now: { [clock = h.clock] in clock.now },
+            audioDaysChanged: { _ in },
+            dayAudioStagingChanged: { staging, upload in
+                audioSync.stagingChanged(enabled: staging, remoteUploadEnabled: upload)
+            },
+            recording: { RecordingAllowance(hub: unknown) },
+            catchUpReconcile: { RecordingBacklog(hub: unknown).offersCatchUp }
+        )
+
+        await recSync.reconcileNow(allowRemembered: true)
+        #expect(reconciles.withLock { $0 } == 0)
+        #expect(!audioSync.stagingSupported)
+        #expect(!audioSync.uploadEnabled)
+        #expect(await audioSync.drain() == false)
+        #expect(h.hub.putCalls.isEmpty)
+    }
+
+    @Test func putDeadlineIsPersistedBeforeBatchPassExitsAndOrdersNextPass() async throws {
+        let h = DayAudioHarness()
+        let part1HubID = UUID()
+        let part2HubID = UUID()
+        // Two contiguous chunks totaling 70s (> 60s targetBatchBytes) pack into two PUT batches in one pass.
+        try await h.addChunk(
+            seq: 0,
+            offsetSeconds: 0,
+            duration: 30,
+            sentences: [RecordingSentence(start: 1, end: 2, text: "First batch.")],
+            positions: [.init(part: 2, pos: 0)]
+        )
+        try await h.addChunk(
+            seq: 1,
+            offsetSeconds: 30,
+            duration: 40,
+            sentences: [RecordingSentence(start: 1, end: 2, text: "Second batch.")],
+            positions: [.init(part: 2, pos: 1)]
+        )
+        await h.store.update(h.dayID) { record in
+            record.parts = [RecordingDayPart(hubID: part2HubID, part: 2, startedAt: audioAnchor, created: true)]
+        }
+
+        h.hub.answerPuts(audioUntil: .text("2027-01-16T12:00:00.123456789Z"))
+        h.hub.queuePutResults([nil, audioRefusal(503)])
+        let sync = h.makeSync()
+
+        let outcome = await sync.syncNow(h.dayID)
+        #expect(outcome == .failed)
+        #expect(h.hub.putCalls.count == 1, "first batch succeeded before second batch failed")
+        #expect(h.hub.putAttemptHubIDs.count == 2)
+
+        // Reload from disk via a fresh store to prove the first PUT's deadline was flushed before the pass exited.
+        let reloadedStore = RecordingDayStore(
+            root: h.root,
+            isDeleted: { _ in false },
+            now: { [clock = h.clock] in clock.now },
+            writeDelay: 3600
+        )
+        var reloaded = try #require(await reloadedStore.record(h.dayID))
+        let savedPart2 = try #require(reloaded.parts.first(where: { $0.part == 2 }))
+        let until = try #require(savedPart2.audioUntil)
+        let expected = try #require(RecordingDayWire.date("2027-01-16T12:00:00.123Z"))
+        #expect(abs(until.timeIntervalSince(expected)) < 0.001)
+
+        // On the next pass, Part 2's persisted deadline places it ahead of an earlier-numbered Part 1 without one.
+        reloaded.parts.insert(RecordingDayPart(hubID: part1HubID, part: 1, startedAt: audioAnchor, created: true), at: 0)
+        reloaded.chunks[2] = RecordingDayChunk(
+            seq: 2,
+            startedAt: audioAnchor,
+            duration: 10,
+            receivedAt: audioAnchor,
+            state: .transcribed,
+            sentences: [RecordingSentence(start: 1, end: 2, text: "Part one chunk.")],
+            hasAudio: true,
+            positions: [.init(part: 1, pos: 0)]
+        )
+        #expect(RecordingDayAudioPlan.partPlans(for: reloaded).map(\.part.part) == [2, 1])
     }
 }

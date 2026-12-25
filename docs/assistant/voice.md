@@ -184,7 +184,7 @@ All UI text is localized; raw upstream text appears only in "Details".
 
 | Situation | Seen / heard | Source |
 | --- | --- | --- |
-| No voice extension, disabled extension, or old hub | No phone icon. On Apple Vision Pro "Voice Chat" in "+" says "Realtime voice is not enabled on the hub" and "Open Settings"; on iOS a system call that the hub refuses (from Recents, Siri, CarPlay) says the same in its alert (only full devices get "Open Settings"). On the iPhone, while the hub offers a speech service for calls (`calls.offer`, docs/extensions/volcengine-speech.md "Recommending it"), the phone icon shows and opens the offer's steps (#23457), and a system call opens the same steps instead of the alert (#23926) | No running `kind=voice`, or `/info` 404 |
+| No voice extension, disabled extension, or old hub | No phone icon. On Apple Vision Pro "Voice Chat" in "+" says "Realtime voice is not enabled on the hub" and "Open Settings"; on iOS a system call that the hub refuses (from Recents, Siri, CarPlay) says the same in its alert (only full devices get "Open Settings"). Core no longer hardcodes a vendor speech-service recommendation or setup sheet on the clients (#41174): with no usable voice extension the phone icon stays absent and a refused system call keeps the ordinary alert | No running `kind=voice`, or `/info` 404 |
 | Extension enabled but upstream incomplete (no address or Key) | Same, with "Realtime voice service is not configured" | `needs_setup` / `/info.setup` |
 | Upstream 401 / 403 | Tone. "Cannot connect to realtime voice service (invalid Key, or region unsupported)", with "Open Settings", "Retry" | `error{code: "upstream_forbidden", fatal}` |
 | Upstream 503 | "Realtime voice service temporarily unavailable", with "Retry" | `upstream_unavailable` |
@@ -356,7 +356,7 @@ ext  → run …"sent" → …"working" → {"type":"link","state":"paused"} →
 | Revoked device | WS closed immediately |
 
 - The extension holds the hub main token (unchanged), so binding any chat is not privilege escalation for full devices.
-- All writes (send, `resolve`, `interrupt`) also pass the 4.4 user-speech gate, preventing Agent output from making the fast layer issue instructions itself. Only a full device's `start` can turn the gate off (`speech_gate: false`, #5904); another extension's call keeps it.
+- Writes other than a stop (send, `resolve`) also pass the 4.4 user-speech gate, preventing Agent output from making the fast layer issue instructions itself. Only a full device's `start` can turn the gate off (`speech_gate: false`, #5904); another extension's call keeps it.
 
 ## 4. Server design (mainly `server/internal/modules/voice`)
 
@@ -475,12 +475,12 @@ type voiceRun struct {
 
 ### 4.4 Sending, gates, and 409
 
-- **User-speech gate** (`gate.go`, all protocols): actual delegation execution (send, answer, stop) requires both:
+- **User-speech gate** (`gate.go`, all protocols): actual delegation execution (send, answer) requires both:
   - user speech since Agent content (result, question, status reply) last reached the fast layer: new user captions, a `text` frame, or (#5672) the user's own voice in the App's audio;
     when the App's `start` says `echo_cancellation: false` (#5789), user captions do not count: the fast layer's own speech comes back through the microphone and the tested service captions it as the user's. Only a `text` frame or the user's own voice (clear of the fast layer's speech plus `echoTail`, below) opens the gate then; the captions are still shown and remembered;
   - latest utterance no older than 90 seconds (`gateWindow`; 30 seconds before #33179).
 
-  Otherwise do not execute; run `refused{code: "unprompted"}`, fast layer speaks `refused.md#unprompted`. Read-only status queries are exempt.
+  Otherwise do not execute; run `refused{code: "unprompted"}`, fast layer speaks `refused.md#unprompted`. Read-only status queries are exempt, and so is a stop (`stop_target` or its prefix; #33179): the user can set the work going again. An answer (`answer_card` or its prefix) is not: it cannot be taken back.
   - **Sending it anyway** (#5904): a protocol 2 task or answer in words the gate refused keeps the message it would have sent (its id is the run's), and the run is kept for a `resend` like a 409's, when the app's `start` said `speech_gate` (an app from before it has no "Send Anyway": nothing is kept, and the fast layer only says to say it again). The App's "Send Anyway" is the user's own confirmation and goes past the gate, still with the approval-word check its first send never reached (a lone "OK" while a card waits is refused `on_screen`); the bar quotes what was held back, so the user sees what they confirm, and only a task the run shows whole (`taskMost`, 80 characters) is kept for it: a longer one could hide a second instruction past the quote, so it is only said again. The fast layer is told the screen offers it (`refused.md`'s `Resend`). The refusal's words say Persona did not hear a fresh request from the user since the last result (or lately), so it held it back to be safe, never that someone else said it. Stops, card answers, `send_to_agent` and protocol 1 have no run to resend: say it again.
   - **The switch** (#5904): a full device's `start` with `speech_gate: false` (the iPhone's "Only Send What I Just Said" turned off, 6.7) turns the gate off for the call: a handover goes without the user's words. A `whenSaid` handover still waits, within `gateWait`, for a caption that is due, so the user's words go with the message. The gate still decides and logs: the line says it is off and what it would have decided (4.14). Another extension's call cannot turn it off (3.7).
   - **Late captions, the soft gate** (#33179): on a full device's ordinary call (not another extension's or a meeting call) whose app records with echo cancellation, a protocol 2 handover the gate refused while the app's audio had a voice in it after the agent time and before the model acted (`pace.voice`) is kept, even without Send Anyway, and its refusal is not said yet: the user's caption arriving within `lateWordsMost` (5 s), still after the agent time, sends it as their `resend` would (approval-word check included; `tracker.lateWords`), its answer on the delegation; without one the refusal is said then. Only a caption: a line typed or words said after the refusal are a new request. With no voice after the agent words the refusal stands at once, so an Agent's words still cannot drive a send. The user's own voice also counts while the caption is waited for, not only up to when the model acted.
@@ -646,7 +646,7 @@ Titles, goals, progress, recent turns, card questions, and Agent titles go insid
   - pending-card categories.
 - Use `status.md`, sent as this delegation's final commentary.
 - #3502 retrieval: `activity` keeps only the verb ("Reading tasks.go" → "Reading"; `transcript.Activity` wording starts with verbs); elapsed time uses session `state_since` (hub-recorded working start); latest text is the last Agent text in `items?turns=1` (speakable, ≤300 characters); cards only categories. `work.line` and latest text go in a data block; replies containing them count as Agent content and close the user-speech gate once.
-- After `停止：` (stop) passes the gate, inspect the session: if gone, or neither working nor waiting for you (`blocked`, `needs_you`, pending cards), tell the fast layer directly without calling an API. A round stopped at a card/terminal dialog remains open, so call `interrupt` (Esc closes the card and ends the round, like App Stop). Acknowledge only after success; failure carries hub wording. Successful stop ends all target runs as `done{code: stopped}`, no further speech. A round stopped before writing text reads as "found, empty, interrupted" in `channel.ReadTurn` (#4505): voice stop ends quietly; elsewhere stop (App, terminal) also tells the fast layer "Stopped", beyond `done{code: stopped}`. Failed stops do not count as voice stops.
+- On `停止：` (stop), which is not gated (4.4), inspect the session: if gone, or neither working nor waiting for you (`blocked`, `needs_you`, pending cards), tell the fast layer directly without calling an API. A round stopped at a card/terminal dialog remains open, so call `interrupt` (Esc closes the card and ends the round, like App Stop). Acknowledge only after success; failure carries hub wording. Successful stop ends all target runs as `done{code: stopped}`, no further speech. A round stopped before writing text reads as "found, empty, interrupted" in `channel.ReadTurn` (#4505): voice stop ends quietly; elsewhere stop (App, terminal) also tells the fast layer "Stopped", beyond `done{code: stopped}`. Failed stops do not count as voice stops.
 
 ### 4.7 Questions and cards
 
@@ -884,7 +884,7 @@ How #3505 does it (`suspend.go`; constants from lessons "Recommended constants",
 - **#3502 covered** (`voice/bound_test.go`, fake hub adds `/interactions`, `/interrupt`, `items?turns=`, offline machine, `clear_draft` / `dismiss_notice`): `GET /info` protocol 2; Agent binding (`ready.target`, two read-only tools + `delegate_task`, snapshot instructions,
   `agent_message.md`, `sending → sent → working → done`, no `tool` frame); fatal `target_gone` / `target_read_only` / `target_forbidden` for other-extension target / missing target; nonfatal `machine_offline`; extension `protocol: 2` still protocol 1;
   `input_draft` → `refused` with draft → same-id `resend{clear_draft}`, result `say`; notice-only dialog automatic dismissal; waiting plan 409 offers feedback; mid-send disconnect unknown;
-  approval words not sent, answer prefix stripped; status no send/run, category-only; stop gated, API/acknowledgement after success, runs `stopped`; Fold old `folded`, result `folded.md`;
+  approval words not sent, answer prefix stripped; status no send/run, category-only; stop not gated, API/acknowledgement after success, runs `stopped`; Fold old `folded`, result `folded.md`;
   main-chat snapshot (turns/cards/Agents), `delegated.md`; resume history/pending, disconnected completion spoken, `sending` unknown after `QueuedMost`;
   three upstream drops → `upstream_failed`, reset after `stableAfter`, protocol 2 `link`; pacing playback-end/PCM/`say` waits for user. Protocol 1 tests unchanged except `%q` → `%+v`.
   Post-review: differing IDE-marked `draft`/`clearable` sends raw clearable and clears it regardless of App-returned value; resend after `QueuedMost` waits for its own round, not chat tail; new reconnect snapshot with more Agent text rejects unprompted delegation, unchanged allows;
@@ -982,7 +982,7 @@ Lines without a call id are the extension's own: its providers as it starts, its
 | `nudge: answer owed for 15.2s after a typed line` | The fast layer owed the user an answer and said nothing, so it was nudged once (4.5 rule 9): how long since it became owed, and what it was owed for (`the user's caption`, `a typed line`, `a tool result`, `a result`). |
 | `delegation dlg1: made in session 1[, waiting 2s for its function call]` | The model handed something over. With tools, its function call is waited for; `no function call came: handed over as it is` when none did. |
 | `function call delegate_task (call c1, delegation dlg1, session 1)` | The model called a function tool (`call c1: … is a tool this session did not declare: ignored` for one it was not given). |
-| `delegation dlg1: a task for agent m/a1 (34 characters)` | How a handover was routed: `a status (not gated)`, `a stop`, `the answer to card ix1`, `an answer in words`, `a task`; `no words: the user's last line` when the model gave no task. |
+| `delegation dlg1: a task for agent m/a1 (34 characters)` | How a handover was routed: `a status (not gated)`, `a stop (not gated)`, `the answer to card ix1`, `an answer in words`, `a task`; `no words: the user's last line` when the model gave no task. |
 | `delegation dlg1: the user-speech gate let it through (caption) in 300ms; from the handover: agent words 4.2s before (acked), caption 1.1s before (counted), typed line none, own voice 1.6s before (counted)` | The gate's decision (4.4): through by a `caption`, a `typed line` or the user's `own voice` (their caption had not come), or `refused it (unprompted) after 2.5s` (the model is then told it was not sent), or `is off (the app's setting): let it through in …; on, it would have refused it (unprompted) unless the user's words came within 2.5s` (or `let it through (caption)`; #5904). Then what it went by (#5904), times from when the model handed it over: the agent's words it was held to and what last moved that time (`sent` to the model, `acked` by the service, a `reconnect`'s snapshot), and the user's last caption, typed line and own voice (as the gate had it when the model handed it over: it decided by that), each `counted` or why not (`not after the agent words`, `over 30s old`, `after the handover`, `no echo cancellation`), and `waited 400ms for a caption due: it came` / `it had not come` when a caption was due. Times and sources only, never words. |
 | `run voice-…: for delegation dlg1, in session 1` | A run was made for a handover (protocol 1 runs are `d1`, `d2`…). |
 | `run voice-…: sending`, `sent`, `working`, `needs_you`, `held`, `blocked`, `done`, `failed (code)`, `refused (code)`, `unknown (unknown)` | A run's state changes (the run frame's states, 3.3), with its code: `unprompted`, `empty`, `on_screen`, `input_draft`, `dialog_open`, `unreachable`, `stopped`… `folded into run …` when a later run took it over. Observed turns say `(observed)`. |
@@ -1240,7 +1240,11 @@ calls, and with only that key saved a call connects (`/info.setup` empty, the ex
 - **Existing hub.json voice entry**: transparent, same id/upstreams/model ids.
 - **No entry**: **Settings › Extensions** adds disabled "Realtime Voice"; enable and enter address/Key.
 - **Rollback to old personad**: old version ignores built-in voice DB row; hub.json entry still works. `plugin_secrets` Key remains for later upgrade.
-- **To the official package** (#16264): the catalog offers the official `voice` package as the form built-in's upgrade (preview, then confirm), in the same row: settings, switch, Key and the default meeting transcription (`""`, which follows the verified successor) stay, and a rollback returns to the built-in. Not offered, so the hub keeps the built-in: hub.json's takeover, a quota gateway's upstream, or a call archive computer set (`archive_machine`; the package's first version writes no archive). A build without the module adopts the built-in's row the same way when the package is installed; a package installed fresh never takes `""`.
+- **To the official package** (#16264): the catalog offers the official `voice` package as the form built-in's upgrade (preview, then confirm), in the same row: settings, the switch, the Key and the other sealed secrets, and the default meeting transcription (`""`, which follows the verified successor) stay, and a rollback returns to the built-in. The package then runs its own published program (`bin/voice`); the host no longer substitutes `personad voice` for an installed package (#40978, the `voice_standin` path is retired). The offer is withheld while the package cannot take over what the built-in has, so the hub keeps the built-in:
+  - a **manager.json entry** the built-in took over: `addVoiceExtension` calls `AllowBuiltinHandoff` only for the default row with no manager.json entry, and the taken-over entry is refused by `CanHandoffBuiltin` (its id and upstreams belong to manager.json; when the entry is disabled the extension stays off as well);
+  - an **archive computer** (`archive_machine`): the package's archive writer calls the machine `files/mkdir` and `files/write` routes, which remain closed to extension tokens until a narrow, `archive_dir`-bounded archive capability is opened, so without that capability an archive is refused and dropped;
+  - a **derived upstream** from a quota gateway, Volcengine Speech or DeepSeek Speech: `PERSONA_VOICE_GATEWAY_CONFIG`, `PERSONA_VOICE_VOLC_CONFIG` and `PERSONA_VOICE_DEEPSEEK_CONFIG` are injected only into the built-in, and the host does not forward them to the package, so handing over would drop that upstream for calls and meeting transcription.
+  The last two cases are the narrow `voiceStaysBuiltin` guard (#41034); a plain **direct upstream** form configuration (the form's `url`/`key`, STT/TTS endpoints and keys, avatar fields) is still offered and hands off to official market 1.3.0, where those fields keep working. Once the bounded archive capability and the derived-upstream delivery capability land, the guard is removed and the offer opens for those rows; until then their settings stay on the built-in. A build without the module adopts the built-in's row the same way when the package is installed; a package installed fresh never takes `""`.
 
 ### 5.9 Clients
 
@@ -1326,25 +1330,23 @@ frame the bot sent, so the bot never spoke.
   touches neither the covered files nor the record passes without a merge; otherwise the merge is `git merge-tree
   --write-tree` (git 2.38 and later) or, on an older git, a merge in a throwaway worktree. A conflict asks for the base
   to be merged in first (exit 1); a git failure is "could not run" (exit 2), and `merge-pr.sh` says which.
-- **The rule for the package.** A port is published under **exactly** the version the record names at its `port.json`
-  `source` revision, never another: a higher one would let a later persona change, recorded under a lower patch version,
-  pass for code the package carries. A packaging-only republish therefore re-ports from a newer revision.
+- **The rule for the package.** The package publishes under a version **at or above** the record's `version` at the
+  persona revision it was ported from: the record names the code floor the port must carry, and `tools/portcheck`
+  refuses a lower package version. The package may publish higher than the record (1.3.0 over record 1.2.26) when it
+  carries the same module code with package-side changes; a packaging-only republish of newer module code re-ports from
+  the newer revision and the record is raised with the module change.
   `nwverse/persona-extensions`'s `tools/portcheck` is the place to check it (nwverse/persona-extensions#1809).
-- **The built-in stands in.** On a build with the module, an installed official voice package (the built-in's verified
-  successor or a fresh install from the official marketplace) whose version is below the record runs older voice code
-  than the hub's own (`voicePackageOlder`: an installed version the host cannot read as one, malformed or with build
-  metadata, counts as older; a pre-release counts as older than its own release and newer than the release before). The
-  host then starts `personad voice` in the package's slot (`voiceStandIn`, `server/internal/extmgr/voice_standin.go`): the
-  same row, settings, key and socket, with the built-in's runtime, its full hub credential (the program is the hub's own
-  binary, as before the owner's upgrade) and what `voiceSpec` gives the built-in (a quota gateway's and Volcengine
-  Speech's upstreams; a change of either restarts it, as it restarts the built-in). The package's own command-line tools
-  are not put on its `PATH`, and it is never confined to the package's sandbox: the sandbox state is read once when it is
-  chosen, and a package the owner sandboxed runs as installed (the built-in never runs in a sandbox). Nothing is written:
-  the row stays the package's, the catalog and the extension's page still show the package's version, and its log says
-  once per start that the built-in runs in its place. The choice is made each time the extension's program starts, so a
-  hub deploy, a restart of the extension or an upgrade of the package applies it without a hub restart: once the
-  marketplace's version reaches the record, the automatic upgrade restarts the extension and the package's own program
-  runs again, with no owner step and no setting. A package at the record's version or newer always runs itself.
+- **The package runs itself.** On a build with the module, an installed official voice package (the built-in's verified
+  successor or a fresh install from the official marketplace) runs its own published program under its row: the host no
+  longer starts `personad voice` in the package's slot (#40978 retired the stand-in substitution). The row stays the
+  package's, the catalog and the extension's page still show the package's version, and the built-in is stopped at the
+  handoff and comes back only on a rollback. Settings and sealed secrets move with the same row, an installed older
+  package (for example 1.0.1) runs itself from the moment it is installed and moves to 1.3.0 through the normal market
+  upgrade path, and no hub restart or owner step is needed. Two host seams are still open work: the derived
+  gateway/Volcengine/DeepSeek upstream environment is not forwarded to the package (a controlled host capability is
+  meant to replace the process-env injection), and the archive writer's machine `files` routes stay closed to extension
+  tokens; until both land, the built-in handoff stays withheld for rows that use them (`voiceStaysBuiltin`, see 5.8),
+  and what degrades after a handoff is described there.
 - **The meeting bot checks.** Where neither runs continuous meeting calls (a build without the module, a sandboxed
   package), the meeting bot reads the extension's `GET /info` before it dials (`Manager.VoiceFeatures`; a call starts an
   upstream session before its `ready`): without `meeting_duplex` it makes no call. The call's `ready` has the last word
@@ -1883,8 +1885,8 @@ session is ever opened.
   (`docs/lessons/voice.md`, "Avatar"). The avatar runs only where the extension's process is not confined to the
   egress proxy (the built-in never is; a sandboxed package cannot reach the room).
 - **Not in v1**: hosted services' dialects (bitHuman, Beyond Presence, Anam, Simli, Tavus, D-ID),
-  `playback_position` sent on to an upstream that truncates, and the official package (5.12) until it is ported from
-  this revision. A crashed extension leaves its room until the room's 4-hour timeout. Android (#31058) implements the
+  `playback_position` sent on to an upstream that truncates, and the official package before 1.3.0 (1.3.0 carries this
+  section's port; 5.12). A crashed extension leaves its room until the room's 4-hour timeout. Android (#31058) implements the
   client side of this section in `android/module/voice/` (protocol 2 negotiation to the main chat, `0x01` PCM / `0x02`
   Opus via `MediaCodec`, `/avatar/ws` H.264 hardware decoding, `clear(gen)`, `avatar_view`, `/avatar/poster` with ETag,
   portrait aspect-fit layout, and Full screen / Side by side / Voice only modes).

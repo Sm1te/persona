@@ -52,8 +52,9 @@ var startWrappers = map[string]string{
 	"startTaskConversation": "a scheduled task's conversation start (schedule_wire.go), called by the schedule's runTaskOnce",
 	// runTaskOnce opens its conversation through these two since #29249 (scheduled briefing pushes): its own start, and
 	// a briefing's start in the node's native session that it then resumes with the prompt.
-	"startScheduledConversation":   "a scheduled task's run start (schedule/schedule_execution_dispatch.go), called by runTaskOnce",
-	"startBriefingInNativeSession": "a scheduled briefing's start in a native session (schedule/schedule_execution_dispatch.go), called by startScheduledConversation",
+	"startScheduledConversation":     "a scheduled task's run start (schedule/schedule_execution_dispatch.go), called by runTaskOnce",
+	"startBriefingInNativeSession":   "a scheduled briefing's start in a native session (schedule/schedule_execution_dispatch.go), called by startScheduledConversation",
+	"launchWorkTurn1PlanReplacement": "a planned task's Turn-1 zero-progress 503/529 failover replacement start (agents_work_turns.go), called only by tryWorkTurn1Failover",
 }
 
 // supervisedStarts are the entry points that give their work a ledger, and the function that does it: it must call
@@ -77,6 +78,8 @@ var supervisedStarts = map[string]string{
 	// Stage handoffs and read-only verification seats share the task ledger created by
 	// runPlanTaskStart or prepareAgentTask. Neither replaces or closes its supervision.
 	"startRoleWorker": "startPlanWithReleaseOptions",
+	// Turn-1 zero-progress 503/529 auto-failover replaces the failed worker on the same existing to-do and keeps its ledger.
+	"tryWorkTurn1Failover": "tryWorkTurn1Failover",
 }
 
 // hubStartWrappers are the hub's own starts on a node (a node start method named as a string) that pass a start on:

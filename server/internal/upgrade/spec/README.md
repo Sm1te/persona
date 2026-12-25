@@ -10,8 +10,8 @@ revision below; the Go drill traces are then checked against the model's legal
 transition graph (see [Trace refinement](#trace-refinement)).
 
 - Sync revision: `origin/main` @ `24c3dc11cfb` (contains #35790).
-- Checker: TLC `tla2tools.jar` **v1.8.0** (official release), SHA-256
-  `b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7`, on
+- Checker: TLC `tla2tools.jar` **v1.7.4** (official release), SHA-256
+  `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`, on
   OpenJDK 21.
 - One command reproduces everything: `bash tools/run_suite.sh`
   (or `bash scripts/ci/upgrade_formal.sh` from the repository root).

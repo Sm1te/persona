@@ -22,7 +22,6 @@ import { Choice, DigitHint } from "./Choice";
 import { cardLinkWords } from "./card-links";
 import { optionPreviewText } from "../../lib/option-preview";
 import { BUSY_MOTION, spinStyle } from "../../lib/busy-motion";
-import { appArchiveDeps, archiveAgent, archiveSession } from "../../lib/agent-archives";
 import { isSessionReview } from "../../lib/types";
 import type { Interaction } from "../../lib/types";
 import type { TurnAsk } from "../../lib/turn-asks";
@@ -1353,6 +1352,7 @@ export function CloseBlockedAgent({ ix, disabled }: { ix: Interaction; disabled:
   const close = async () => {
     if (closing) return;
     setClosing(true);
+    const { appArchiveDeps, archiveAgent, archiveSession } = await import("../../lib/agent-archives");
     await archiveAgent(session, true, { ...appArchiveDeps, archive: s => archiveSession(s, true, true) });
     setClosing(false);
     setConfirming(false);
@@ -1535,7 +1535,7 @@ function PlainScreenCard({ ix, closeBelow }: { ix: Interaction; closeBelow: bool
               >
                 <span className="mt-[1px] flex h-4.5 min-w-4.5 shrink-0 items-center justify-center rounded-[5px] bg-field px-1 font-mono text-[10.5px] text-ink-2 shadow-hairline">{o.key}</span>
                 {keys.focused && i < 9 && <DigitHint n={i + 1} />}
-                <span className="min-w-0">
+                <span className="min-w-0 [overflow-wrap:anywhere]">
                   <OptionLabel label={o.label} />
                   {o.detail && <span className="block text-[12px] text-ink-3">{o.detail}</span>}
                 </span>

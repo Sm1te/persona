@@ -8,6 +8,7 @@ import (
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/missingreply"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
@@ -228,6 +229,26 @@ func (h settingsHost) TierPermissionModes(ctx context.Context, launcher string) 
 	return h.s.models().PermissionModesForLauncher(ctx, "", launcher, nil)
 }
 
+func (h settingsHost) PrepareTemplateSetting(ctx context.Context, key, action string, value json.RawMessage, l i18n.Lang) (settings.TemplateAction, bool, bool, error) {
+	o, found, err := h.s.lookupManagedOwnSetting(ctx, key)
+	if err != nil || !found || action == "" {
+		return settings.TemplateAction{}, found, false, err
+	}
+	title := settingCardTitle(o, l)
+	ch, err := h.s.prepareOwnSettingAction(ctx, o, action, value)
+	if err != nil {
+		return settings.NewTemplateAction(title, "", nil, nil), true, !settings.IsTemplatePrepareFailure(ctx, h.s.store(), o.Key, err, errAssistantSettingsUnread), err
+	}
+	if ch == nil || ch.apply == nil {
+		var summary string
+		if ch != nil {
+			summary = ch.summary
+		}
+		return settings.NewTemplateAction(title, summary, nil, nil), true, false, nil
+	}
+	return settings.NewTemplateAction(title, "", ch.card, ch.apply), true, false, nil
+}
+
 func (s *Service) turnResumeHost() turnresume.Host {
 	return turnresume.NewHost(s,
 		turnresume.WithReadOnlyPhysical(func(ctx context.Context, m, method string, p any) (json.RawMessage, error) {
@@ -243,6 +264,8 @@ func (s *Service) turnResumeHost() turnresume.Host {
 		turnresume.WithDefaultLauncher(s.assistantDefaultLauncher),
 		turnresume.WithLauncherAgent(func(ctx context.Context, m, l string) string { return s.models().LauncherAgent(ctx, m, l) }),
 		turnresume.WithConversationDisabled(s.healthWriteDisabled),
+		turnresume.WithFinishRestart(missingreply.RestartNotice(s, s.broadcastFeedItem)),
+		turnresume.WithReplyAttempted(missingreply.ReplyAttempted(s)),
 	)
 }
 
@@ -253,4 +276,8 @@ func (s *Service) mainRouteForResume(ctx context.Context) (string, string) {
 
 func (s *Service) turnResumeComponent() *turnresume.Component {
 	return turnresume.New(s.turnResumeHost())
+}
+
+func missingReplyOf(s *Service) *missingreply.Component {
+	return missingreply.NewWired(s, s, missingreply.WithManagerStart(s.born), missingreply.WithProcessLive(turnresume.ProcessRunning(s.turnResumeHost())), missingreply.WithNoticePublisher(s.broadcastFeedItem), missingreply.WithAfterSettle(s.afterSettle), missingreply.WithAppendFeedOnce(s.appendFeedOnce), missingreply.WithHeldBy(s.heldBy), missingreply.WithHistorySource(s.historySource), missingreply.WithQueuedFor(s.queuedFor), missingreply.WithSendParams(s.sendParams), missingreply.WithClaimReply(s.humanSent.claimReply))
 }

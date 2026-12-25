@@ -17,7 +17,12 @@ import (
 
 // Visitor isolation refusal errors returned by the node on disallowed operations or hooks.
 var (
-	ErrVisitorMismatch   = &rpc.Error{Code: "visitor_session_mismatch", Message: "Cannot apply visitor isolation to an existing non-visitor session."}
+	// ErrVisitorSystem: the system does not tell the process a visitor's session would run in (Windows). The manager says it
+	// in the reader's language.
+	ErrVisitorSystem   = &rpc.Error{Code: "visitor_system_unsupported", Message: "This computer's system does not tell which session a command comes from, so a visitor's session cannot run on this launcher here."}
+	ErrVisitorMismatch = &rpc.Error{Code: "visitor_session_mismatch", Message: "Cannot apply visitor isolation to an existing non-visitor session."}
+	// ErrVisitorUnnamed: a visitor's start would go to a runtime that it does not name (VisitorRefused).
+	ErrVisitorUnnamed    = &rpc.Error{Code: "visitor_unsupported", Message: "On this computer that launcher belongs to a runtime which this visitor's session was not meant for, so nothing was started. Try again shortly, or choose another launcher.", Data: json.RawMessage(`{"delivered":"none"}`)}
 	ErrVisitorWarm       = &rpc.Error{Code: "visitor_unsupported", Message: "Visitor sessions cannot use warm spares."}
 	ErrVisitorSecret     = &rpc.Error{Code: "visitor_unsupported", Message: "Visitor sessions cannot use owner secret tickets."}
 	ErrVisitorFork       = &rpc.Error{Code: "fork_unsupported", Message: "Visitor sessions cannot be forked."}
@@ -31,11 +36,28 @@ var (
 	ErrVisitorBusy       = errors.New("visitor isolation changed while the previous assistant process is busy")
 )
 
+// CodedGuestRefusal is err as the hub is answered: guest, the refusal of a guest on an agent whose built-in tools the node
+// cannot take away, has the code the hub tells it by.
+func CodedGuestRefusal(err, guest error) error {
+	if !errors.Is(err, guest) {
+		return err
+	}
+	return &rpc.Error{Code: "visitor_unsupported", Message: err.Error()}
+}
+
 type visitorCtxKey struct{}
 
 // WithVisitor marks ctx as carrying a hub-endorsed visitor session into runtime start/send helpers.
 func WithVisitor(ctx context.Context) context.Context {
 	return context.WithValue(ctx, visitorCtxKey{}, true)
+}
+
+// WithVisitorIf is WithVisitor when visitor, else ctx.
+func WithVisitorIf(ctx context.Context, visitor bool) context.Context {
+	if visitor {
+		return WithVisitor(ctx)
+	}
+	return ctx
 }
 
 // VisitorFrom reports whether ctx carries a hub-endorsed visitor mark.
@@ -418,11 +440,11 @@ func CheckAttestedGuestStart(attestedID string, attested bool, sessionID, permMo
 		if attestedID != sessionID {
 			clean(attestedID)
 		}
-		return errors.New("guest session failed isolation attestation")
+		return &rpc.Error{Code: "visitor_start_unconfirmed", Message: "guest session failed isolation attestation"}
 	}
 	if permMode != "" && permMode != "default" {
 		clean(sessionID)
-		return errors.New("guest session escalated permission mode")
+		return &rpc.Error{Code: "visitor_start_unconfirmed", Message: "guest session escalated permission mode"}
 	}
 	return nil
 }

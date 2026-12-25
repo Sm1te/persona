@@ -2,12 +2,15 @@ package meetingbook
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/recordingwire"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -20,6 +23,16 @@ type c5c2ReviewFake struct {
 	sentParams   []map[string]any
 	sendErr      error
 	userSpoke    int
+	policy       recordingwire.MeetingPolicy
+	settingErr   error
+}
+
+func (f *c5c2ReviewFake) MeetingPolicy(context.Context) recordingwire.MeetingPolicy { return f.policy }
+func (f *c5c2ReviewFake) Setting(context.Context, string, any) (bool, error) {
+	if f.settingErr != nil {
+		return false, f.settingErr
+	}
+	return false, nil
 }
 
 func (f *c5c2ReviewFake) MainSession(context.Context) (string, string) { return f.machine, f.main }
@@ -214,5 +227,54 @@ func TestEnsureSourceTodoDeletedReplayKeepsClaimedID(t *testing.T) {
 	})
 	if err != nil || out.State != SourceTodoDeleted || out.ID != claimed {
 		t.Fatalf("result=%+v err=%v, want deleted %q", out, err, claimed)
+	}
+}
+
+func TestPolicySnapshotAnnouncesCompanionSupportAndIsolatesDayUploadError(t *testing.T) {
+	f := &c5c2ReviewFake{
+		machine: "m1",
+		main:    "s-main",
+		policy: recordingwire.MeetingPolicy{
+			LiveExplainerEnabled: true,
+			LiveExplainerContext: "Systems talk",
+			PrivateAskEnabled:    false,
+			PrivateAskMode:       "direct",
+		},
+		settingErr: errors.New("day audio setting row unreadable"),
+	}
+	backend := newC5c2ReviewBackend(t, f, C5c2Deps{})
+	snap, err := backend.PolicySnapshot(context.Background(), DomainRef{RecordingID: "rec-1"})
+	if err != nil {
+		t.Fatalf("PolicySnapshot failed on unrelated day-audio read error: %v", err)
+	}
+	if !snap.LiveExplainerSupported || !snap.PrivateAskSupported {
+		t.Fatalf("missing capability announcements: %+v", snap)
+	}
+	if !snap.LiveExplainerEnabled || snap.LiveExplainerContext != "Systems talk" {
+		t.Fatalf("unexpected explainer policy: %+v", snap)
+	}
+	if snap.PrivateAskEnabled || snap.PrivateAskMode != "direct" {
+		t.Fatalf("unexpected private ask policy: %+v", snap)
+	}
+	if snap.DayStaging.UploadEnabled {
+		t.Fatal("day audio upload must fail closed to false when setting read fails")
+	}
+	// New-Manager / N-1-Extension rolling upgrade: explicit false MUST stay present in JSON
+	// so older extensions decoding into *bool never mistake false for nil (enabled).
+	raw, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatalf("marshal policy snapshot: %v", err)
+	}
+	if !strings.Contains(string(raw), `"private_ask_enabled":false`) {
+		t.Fatalf("explicit private_ask_enabled=false missing from wire JSON: %s", raw)
+	}
+	var legacyExt struct {
+		PrivateAskEnabled *bool `json:"private_ask_enabled"`
+	}
+	if err := json.Unmarshal(raw, &legacyExt); err != nil {
+		t.Fatalf("legacy unmarshal: %v", err)
+	}
+	if legacyExt.PrivateAskEnabled == nil || *legacyExt.PrivateAskEnabled {
+		t.Fatalf("N-1 extension decoded private_ask_enabled=%v, want explicit false", legacyExt.PrivateAskEnabled)
 	}
 }

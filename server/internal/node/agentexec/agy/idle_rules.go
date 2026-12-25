@@ -26,7 +26,21 @@ const (
 	// starts it at once; the reaper, which sweeps once a minute, retries one that could not start then (no free slot,
 	// an input holding the write lock, a paused account) while the turn is still recent.
 	WarmCompactMaxAge = 3 * time.Minute
+
+	// Proactive idle sweeps skip dormant sessions older than this so lowering thresholds or
+	// restarting the node does not wake multi-day-old finished sessions, burn tokens, and refresh
+	// their updated_at timestamps into the top of the runtime's bounded recent session list.
+	// When IdleMinutes is near MaxAgyIdleAutoCompactMinutes (1440m = 24h), retain a bounded
+	// grace window past IdleMinutes so periodic sweeps still have time to run.
+	idleMaxAgeFloor = 24 * time.Hour
+	idleMaxAgeGrace = time.Hour
 )
+
+// MaxIdleAge returns the upper idle-age bound for proactive idle sweeps.
+func MaxIdleAge(idleMinutes int) time.Duration {
+	minIdle := time.Duration(idleMinutes) * time.Minute
+	return max(idleMaxAgeFloor, minIdle+idleMaxAgeGrace)
+}
 
 // PreInputDue reports whether an Antigravity conversation's context is close enough to its model's hard limit that
 // the next input must wait for a compaction first: tokens fill proto.ContextNearlyFullShare of window, the model's

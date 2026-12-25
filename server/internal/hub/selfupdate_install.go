@@ -323,7 +323,7 @@ func (u *updater) installCandidate(parent context.Context, auto bool, candidate 
 	}
 	preflightProgram := bin
 	if len(m.HubPreflight) != 0 && programs["persona-hub"] != "" {
-		if self, err := u.self(); err == nil && isProgram(self, "persona-hub") {
+		if self, err := u.self(); err == nil && updateprogram.IsProgram(self, "persona-hub") {
 			preflightProgram = programs["persona-hub"]
 		}
 	}
@@ -531,20 +531,25 @@ func (u *updater) installCandidate(parent context.Context, auto bool, candidate 
 				return
 			}
 		}
-		paused := false
+		paused, revertedReusedTools := false, false
 		restore := func() {
-			if err := u.restorePrograms(p); err == nil {
+			if swapped {
+				if err := u.restorePrograms(p); err != nil {
+					u.h.logf("update: restore failed, recovery retained: %v", err)
+					return
+				}
 				swapped = false
-				if p.ControlledAttempt != "" {
-					u.clearFailedControlled()
-				} else {
-					_ = os.Remove(update.PendingPath(u.dir))
-				}
-				if paused {
-					u.h.resumeDevelopmentWriters()
-				}
+			}
+			updateprogram.RestoreRuntimeReusedToolsAfterFailedSwitch(revertedReusedTools, configDir(u.h.cfg), u.dir)
+			revertedReusedTools = false
+			if p.ControlledAttempt != "" {
+				u.clearFailedControlled()
 			} else {
-				u.h.logf("update: restore failed, recovery retained: %v", err)
+				_ = os.Remove(update.PendingPath(u.dir))
+			}
+			if paused {
+				u.h.resumeDevelopmentWriters()
+				paused = false
 			}
 		}
 		if !cutover.Empty() {
@@ -555,14 +560,26 @@ func (u *updater) installCandidate(parent context.Context, auto bool, candidate 
 			adoption = p // cleanup must carry the same attempt ID as the bound development journal
 		}
 		clientChange := m.Protocol != proto.Protocol || m.MinClientProtocol != proto.MinClientProtocol || m.MinAppBuild != proto.MinAppBuild
-		if !cutover.Empty() || clientChange {
+		needsLegacyTools := updateprogram.NeedsLegacyReusedTools(r)
+		if !cutover.Empty() || clientChange || needsLegacyTools {
 			pauseCtx, cancel := context.WithTimeout(context.Background(), developmentQuiesceWait)
 			paused = true // even on a drain timeout, rollback must release the admission gate
 			err := u.h.pauseForSwitch(pauseCtx)
+			if err == nil && needsLegacyTools {
+				err = u.h.pauseDevelopmentWriters(pauseCtx)
+			}
 			cancel()
 			if err != nil {
 				restore()
 				fail(err)
+				return
+			}
+		}
+		if needsLegacyTools {
+			var revertErr error
+			if revertedReusedTools, revertErr = updateprogram.PrepareRuntimeReusedToolsForCandidateSwitch(r, configDir(u.h.cfg), u.dir); revertErr != nil {
+				restore()
+				fail(revertErr)
 				return
 			}
 		}
@@ -666,7 +683,7 @@ func (u *updater) download(ctx context.Context, m *update.Manifest, f update.Fil
 	if sourceErr != nil {
 		return "", sourceErr
 	}
-	bin, err := update.DownloadRelease(ctx, u.client, src.url, m, f, dir)
+	bin, err := update.DownloadRelease(ctx, u.client, src.URL, m, f, dir)
 	var moved *update.MovedError
 	if !errors.As(err, &moved) {
 		return bin, err
@@ -1028,14 +1045,14 @@ type releaseTarget struct {
 // prerelease tag, so later prereleases cannot change files after a check.
 func (u *updater) releaseSourceLocked() (updateSource, error) {
 	s := u.h.updateSource()
-	if !u.betaLocked() || s.url == "" {
+	if !u.betaLocked() || s.URL == "" {
 		return s, nil
 	}
-	feed, err := update.BetaFeed(s.url)
+	feed, err := update.BetaFeed(s.URL)
 	if err != nil {
 		return updateSource{}, err
 	}
-	s.url = feed
+	s.URL = feed
 	return s, nil
 }
 
@@ -1070,14 +1087,14 @@ func (u *updater) installSource(m *update.Manifest) (updateSource, error) {
 	beta := u.betaLocked()
 	s, err := u.releaseSourceLocked()
 	u.mu.Unlock()
-	if err != nil || !beta || s.url == "" {
+	if err != nil || !beta || s.URL == "" {
 		return s, err
 	}
-	pinned := update.BetaReleaseBase(s.url, m)
+	pinned := update.BetaReleaseBase(s.URL, m)
 	if pinned == "" {
 		return updateSource{}, errInvalidBetaVersion
 	}
-	s.url = pinned
+	s.URL = pinned
 	return s, nil
 }
 

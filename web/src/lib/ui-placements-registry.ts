@@ -91,7 +91,6 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
         "core/agents.launch-recent-setups",
         "core/agents.launch-worktree",
         "core/agents.launch-compare-runs",
-        "core/agents.launch-project-document",
         "core/agents.launch-engine-host",
       ),
       migratedHosts: ["web/src/pages/staged-new-agent/StagedNewAgentPage.tsx"],
@@ -134,16 +133,21 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
   ],
   "conversation.activity-and-accessories": [
     protectedSurface("core/conversation.activity-status"),
-    items(
-      "core/conversation.chrome",
-      "core/conversation.nav-rail",
-      "core/conversation.relation-bar",
-      "core/conversation.topics-bar",
-      "core/conversation.pinned-anchor-bar",
-      "core/conversation.goal-bar",
-      "core/conversation.running-status-bar",
-      "core/conversation.queue-strip",
-    ),
+    {
+      ...items(
+        "core/conversation.chrome",
+        "core/conversation.nav-rail",
+        "core/conversation.relation-bar",
+        "core/conversation.topics-bar",
+        "core/conversation.pinned-anchor-bar",
+        "core/conversation.goal-bar",
+        "core/conversation.running-status-bar",
+        "core/conversation.queue-strip",
+        "core/conversation.question-outline",
+      ),
+      // ChatView reads projectConversationChrome and draws the hidden-by-default question outline from it.
+      migratedHosts: ["web/src/views/shell/chat/ChatView.tsx"],
+    },
     {
       ...items(
         "core/conversation.checkpoint-fork",
@@ -151,6 +155,18 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
         "core/conversation.checkpoint-fork-discard",
       ),
       migratedHosts: ["web/src/views/chat/CheckpointForkBar.tsx"],
+    },
+    {
+      ...items("core/conversation.rewind", "core/conversation.rewind-turn"),
+      migratedHosts: ["web/src/views/chat/RewindHere.tsx"],
+    },
+    {
+      ...items(
+        "core/conversation.compact-window",
+        "core/conversation.compact-window-override",
+        "core/conversation.compact-window-apply-global",
+      ),
+      migratedHosts: ["web/src/views/chat/SessionInsightsPopover.tsx"],
     },
     {
       ...items(
@@ -276,6 +292,7 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
         "core/conversation.move-direction",
         "core/conversation.background-activity",
         "core/conversation.direction-handoff",
+        "core/conversation.rewind-list",
         "core/conversation.chat-width",
       ),
       migratedHosts: ["web/src/views/shell/chat/ChatHeaderActions.tsx"],
@@ -492,7 +509,9 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     {
       ...items("core/messages.workspace-toolbar", "core/messages.pin", "core/messages.refresh", "core/messages.new-collaboration",
         managed("core/messages.settings", "messages.messages_settings", { category: "notifications" }),
-        "core/messages.collaboration-mentions", "core/messages.collaboration-quarantine"),
+        "core/messages.collaboration-mentions", "core/messages.collaboration-quarantine",
+        "core/messages.collaboration-next-round", "core/messages.collaboration-chair-advice",
+        "core/messages.collaboration-result-links"),
       migratedHosts: [
         "web/src/views/messages/Messages.tsx",
         "web/src/views/messages/CollabThread.tsx",
@@ -527,10 +546,12 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
         "core/navigation.conversation-row-timestamp",
         "core/navigation.conversation-row-secondary-hints",
         "core/navigation.conversation-row-direction-badge",
+        "core/navigation.conversation-create-direction",
       ],
       migratedHosts: [
         "web/src/views/shell/navigation/Sidebar.tsx",
         "web/src/views/shell/navigation/SidebarDerived.tsx",
+        "web/src/views/SidebarDirections.tsx",
         "web/src/views/SidebarDisplayControls.tsx",
         "web/src/views/shell/navigation/SidebarRail.tsx",
         "web/src/views/shell/navigation/SidebarRows.tsx",
@@ -759,7 +780,8 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
       ],
     },
     {
-      ...items("core/tasks.direction-okr", "module/task-workspace/direction-okr"),
+      ...items("core/tasks.direction-okr", "module/task-workspace/direction-okr",
+        "module/task-workspace/direction-okr-collection"),
       migratedHosts: ["web/src/modules/task-workspace/direction-okr/DirectionOkrSlot.tsx"],
     },
     surface("core/tasks.board-content"),
@@ -771,13 +793,20 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
         "core/tasks.add-gate", "core/tasks.add-decision", "core/tasks.external-run",
         "core/tasks.done-check", "core/tasks.quiet", "core/tasks.refresh",
         "core/tasks.delete", "core/tasks.open-deliverables", "core/tasks.handoff", "core/tasks.watch-info",
-        "core/tasks.role-pipeline"),
+        "core/tasks.role-pipeline", "core/tasks.story-diagram",
+        "core/tasks.story-claim-link", "core/tasks.story-latest-claim", "core/tasks.story-recorded-claim",
+        "core/tasks.story-reported-claim", "core/tasks.story-summary-change", "core/tasks.story-scene-change",
+        "core/tasks.story-event-evidence", "core/tasks.story-history-events",
+        "core/tasks.story-origin-event", "core/tasks.story-prior-decisions", "core/tasks.story-journey-body",
+        "core/tasks.story-scene-journey", "core/tasks.story-shared-journey"),
       migratedHosts: [
         "web/src/views/tasks/TaskDetailView.tsx",
+        "web/src/views/tasks/TaskStoryDiagram.tsx",
         "web/src/views/tasks/TaskDetailHeaderContext.tsx",
         "web/src/views/assistant/TaskDeliverables.tsx",
         "web/src/views/assistant/Handoff.tsx",
         "web/src/views/assistant/TaskWatchInfo.tsx",
+        "web/src/views/assistant/TaskStory.tsx",
         "web/src/core/TasksSlots.tsx",
       ],
     },

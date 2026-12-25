@@ -61,7 +61,7 @@ func (n *Node) modelRun(ctx context.Context, params json.RawMessage) (any, error
 	if err != nil {
 		return nil, errors.New("model.run: bad params") // the decoder's error is not repeated: it may quote them
 	}
-	if p.Launcher != "claude" && !validNodeLauncherName(p.Launcher) {
+	if p.Launcher != "claude" && !validNodeLauncherName(p.Launcher) && n.runtimeOf(p.Launcher) == nil {
 		return nil, fmt.Errorf("model.run: invalid launcher %q", p.Launcher)
 	}
 	if err := n.runnableLauncher(ctx, p.Launcher, p.Configured); err != nil {
@@ -105,12 +105,16 @@ func (n *Node) modelRun(ctx context.Context, params json.RawMessage) (any, error
 	_, managed := n.managedLauncher(p.Launcher)
 	rt := n.runtimeOf(p.Launcher)
 	builtinAgyBacked := false
-	// Permit runtime-backed execution only for the verified built-in Antigravity companion (which wraps the local `agy`
-	// CLI directly) and an external one verified to be the node's own local agy sign-in (localAgyAccount, #28936):
-	// either way the run is the node's own agy. Refuse all other non-managed runtimes (external agy runtimes on
-	// another account, Paseo, DSH, etc.) so model.run never silently executes on a different local account or
-	// unsupported runtime backend.
+	// A live dynamic descriptor and invoker dispatch through driver.invoke; otherwise only the existing verified Agy paths remain.
 	if rt != nil && !managed {
+		n.runtimes.mu.Lock()
+		current := n.runtimes.byRuntime(rt.id()) == rt
+		n.runtimes.mu.Unlock()
+		if current {
+			if answer, handled, err := modelrunreg.CallDynamic(ctx, n.modelRunRegistry(), rt.id(), agent, n, p, timedOut); handled {
+				return answer, err
+			}
+		}
 		if agent != agyAgent || !n.isBuiltinAgyRuntime(rt) && !rt.localAgyRuntime() {
 			return nil, fmt.Errorf("model.run: %s runs on runtime %s, which can't answer these requests: choose a Claude Code, Codex, or Antigravity launcher", p.Launcher, rt.label())
 		}

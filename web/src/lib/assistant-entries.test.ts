@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import fixture from "../../../spec/fixtures/entries/cases.json";
-import { assistantEntries, decisionLaterKey, needsYouBySupervisor, taskRequestRouting, type AssistantEntriesInput, type NeedsYouItem } from "./assistant-entries";
+import { assistantEntries, decisionLaterKey, isRunningItemActive, needsYouBySupervisor, taskRequestRouting, type AssistantEntriesInput, type NeedsYouItem, type RunningItem } from "./assistant-entries";
 import { buildRowSteps } from "./assistant-overview";
 import { computeConversationSubtaskStatuses, mergeLeaderCountsWithSubtasks } from "./conversation-subtask-status";
 import { parkedTaskRoots } from "./parked-task-roots";
@@ -45,6 +45,43 @@ it("keeps an actionable failed start in Needs you despite done_at", () => {
   };
   const got = assistantEntries({ conversation: "main", main: "main", todos: [failed], sessions: [], interactions: [], plans: {}, feed: [], now: Date.parse(at) });
   expect(got.needsYou.map((item) => item.key)).toEqual(["task:failed"]);
+});
+
+describe("isRunningItemActive (#40744)", () => {
+  const at = "2026-11-10T08:00:00Z";
+  const baseCard = { id: "task:t1", todo_id: "t1", at, updated_at: at, state: "working" };
+  const makeTask = (status: "working" | "waiting" | "unread" | "follow_up" | "not_started", todoPatch: Partial<Todo> = {}, activity?: RunningItem["activity"]): RunningItem => ({
+    kind: "task",
+    key: "task:t1",
+    card: baseCard,
+    todo: { id: "t1", title: "Check", origin: "c1", created_at: at, updated_at: at, agents: [{ machine_id: "box", session_id: "w1", linked_at: at }], ...todoPatch },
+    status,
+    ...(activity ? { activity } : {}),
+    countsOpen: true,
+  });
+
+  it("returns false for idle, unread, follow_up and unstarted non-dispatching tasks", () => {
+    const idleLookup = makeSessionLookup([{ machine_id: "box", session_id: "w1", title: "W", cwd: "/w", state: "idle", status: "idle", updated_at: at }]);
+    const unreadLookup = makeSessionLookup([{ machine_id: "box", session_id: "w1", title: "W", cwd: "/w", state: "unread", status: "done", updated_at: at }]);
+    expect(isRunningItemActive(makeTask("follow_up", { phase: "idle", idle: { reason: "finished", since: at } }), idleLookup, {})).toBe(false);
+    expect(isRunningItemActive(makeTask("unread"), unreadLookup, {})).toBe(false);
+    expect(isRunningItemActive(makeTask("not_started", { agents: [] }), idleLookup, {})).toBe(false);
+  });
+
+  it("returns true for live agents, working/waiting status, background activity, starting dispatch, and working view/phase", () => {
+    const idleLookup = makeSessionLookup([{ machine_id: "box", session_id: "w1", title: "W", cwd: "/w", state: "idle", status: "idle", updated_at: at }]);
+    const bgLookup = makeSessionLookup([{ machine_id: "box", session_id: "w1", title: "W", cwd: "/w", state: "idle", status: "idle", background_working: true, updated_at: at }]);
+    const agentItem: RunningItem = { kind: "agent", key: "agent:box/w1", session: { machine_id: "box", session_id: "w1", title: "W", cwd: "/w", state: "working", status: "working", updated_at: at } };
+    expect(isRunningItemActive(agentItem, idleLookup, {})).toBe(true);
+    expect(isRunningItemActive(makeTask("working"), idleLookup, {})).toBe(true);
+    expect(isRunningItemActive(makeTask("waiting"), idleLookup, {})).toBe(true);
+    expect(isRunningItemActive(makeTask("follow_up", {}, { tasks: 1, subagents: 0, workflows: 0 }), idleLookup, {})).toBe(true);
+    expect(isRunningItemActive(makeTask("unread"), bgLookup, {})).toBe(true);
+    expect(isRunningItemActive(makeTask("follow_up", { view: { phase: "working", section: "working", reason: "agent_running", rank: 0 } }), idleLookup, {})).toBe(true);
+    expect(isRunningItemActive(makeTask("not_started", { agents: [], start_waiting: true }), idleLookup, {})).toBe(true);
+    const startingPlan: TaskPlan = { id: "p1", conversation: "c1", state: "started", created_at: at, tasks: [{ title: "Check", prompt: "p", cwd: "/w", machine: "box", todo_id: "t1" }] };
+    expect(isRunningItemActive(makeTask("not_started", { agents: [], plan_id: "p1" }), idleLookup, { p1: startingPlan })).toBe(true);
+  });
 });
 
 describe("explicitly escalated cards at task history boundaries", () => {
@@ -1303,6 +1340,28 @@ describe("quiet task requests across manager projections", () => {
       expect(statuses.get(origin)).toMatchObject({ needsYou: 0, userCheck: 0, running: 1 });
       const merged = mergeLeaderCountsWithSubtasks(new Map([[origin, { needs_you: 0, user_check: 1, running: true }]]), statuses);
       expect(merged.get(origin)).toEqual({ needs_you: 0, running: true });
+    }
+  });
+
+  it.each([
+    ["a decision", { ask: { outcome: "decide", verdict: "Two gates fit", asked_at: at } }],
+    ["a held delivery", { delivery: { state: "pr", unblock: "user", gate: "Merge the release" } }],
+  ] satisfies [string, Partial<Todo>][])("lists a check main handed off with %s under To verify once nothing of it runs (#40216)", (_name, request) => {
+    const agent = { machine_id: "box", session_id: "worker" };
+    const check = coreQuiet("check", {
+      origin: "main", phase: "pending_review", agents: [{ ...agent, linked_at: at }], ...request,
+      supervision: { supervisor: "current", state: "user_check", reviews: [{ at, verdict: "accepted" }] },
+    });
+    const tray = (session: Partial<Session>, interactions: Interaction[] = []) => assistantEntries({
+      conversation: "main", main: "main", todos: [check], interactions, plans: {}, feed: [], now: Date.parse(at),
+      sessions: [{ ...agent, title: "Worker", cwd: "/work", state: "idle", status: "idle", ...session }],
+    });
+    expect(tray({})).toMatchObject({ needsYou: [], verify: [{ key: "task:check" }], running: [] });
+    const working = { state: "working", status: "working" } as const;
+    const permission: Interaction = { ...agent, id: "routine-permission", kind: "permission", created_at: at };
+    const blocked = { state: "needs_you", status: "blocked" } as const;
+    for (const [session, interactions] of [[working, []], [working, [permission]], [blocked, [permission]]] as const) {
+      expect(tray(session, [...interactions])).toMatchObject({ needsYou: [], verify: [], running: [{ key: "task:check" }] });
     }
   });
 

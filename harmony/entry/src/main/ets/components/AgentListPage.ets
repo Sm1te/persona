@@ -56,7 +56,7 @@ import { AgentRepositoryReclaimRows, AgentRepositoryRows } from './AgentReposito
 import { AgentTaskGrouping, agentTaskSectionsFor } from '../models/AgentTaskGrouping';
 import { AgentTaskSection } from '../models/AgentTaskSections';
 import { AgentTaskGroupRows } from './AgentTaskGroupRows';
-import { agentFamilySummary, agentRowPreview, agentSortLabelKey, formatDirectoryHubErrorRow, runningSubagents } from '../core/AgentRowPreview';
+import { agentFamilySummary, agentRowPreview, agentSortLabelKey, formatDirectoryHubErrorRow, plainPreview, runningSubagents } from '../core/AgentRowPreview';
 import type { DirectoryHubErrorEntry } from '../core/AgentRowPreview';
 import { ResourceRow, Wire } from '../models/Wire';
 import { viewPhase, viewReason, viewStatusKey } from '../models/AgentViews';
@@ -81,6 +81,9 @@ import { toastCenter } from '../models/ToastCenter';
 import { PersonaSectionLabel, PersonaSheetHeader, PersonaStatusPill } from '../design/NormalizedPrimitives';
 import { computePersonalAgentEntry, parsePersonalAgentSessionsPage, parsePersonalAgentSources, shouldShowPersonalAgentsHeading } from '../core/PersonalAgents';
 import { PersonalAgentsSheet } from './PersonalAgentsSheet';
+import { AgentConsoleModeBar } from './PhoneAgentSettingsPage';
+import { type AgentConsoleAgentsSegment } from '../core/NativeTemplates';
+import { NativeTemplateStore, nativeTemplateStore } from '../platform/NativeTemplateStore';
 import { SideUnreadLine } from './SideSessionsViews';
 import {
   NeedsYouTimeModel,
@@ -302,12 +305,18 @@ export struct AgentListPage {
   private familyGroups: Map<string, BoundAgentFamily[]> = new Map();
   @Local taskRowsByKey: Map<string,BoundAgentRow> = new Map();
   @Local look: DeviceLook = deviceLook;
+  @Local private templateStore: NativeTemplateStore = nativeTemplateStore;
+  @Local private consoleMode: AgentConsoleAgentsSegment = 'running';
   @Computed get displayedAgentStyle():string {
     if(this.look.agentDisplay==='list')return 'list';
     return this.model.style==='beautiful'?'beautiful':this.look.agentDisplay;
   }
   @Monitor('displayedAgentStyle') displayChanged():void {
     this.workspace.setCompactDisplay(this.displayedAgentStyle==='list');
+  }
+  @Monitor('templateStore.enabled') nativeTemplateConsoleChanged(): void {
+    this.workspace.setRunningTerminalOnly(this.templateStore.agentsConsole && !this.externalSearchControls);
+    if (!this.templateStore.agentsConsole) this.consoleMode = 'running';
   }
   @Local groupBindings: BoundAgentGroup[] = [];
   @Local railBindings: BoundAgentRow[] = [];
@@ -402,6 +411,7 @@ export struct AgentListPage {
   aboutToAppear(): void {
     this.rememberSelectedMachine();
     this.workspace.setCompactDisplay(this.displayedAgentStyle==='list');
+    this.workspace.setRunningTerminalOnly(this.templateStore.agentsConsole && !this.externalSearchControls);
     this.stopDecisionEvents=this.model.observeEvents((_payload:string, type:string) => {
       if (['interaction','interactions','interaction_resolved'].includes(type)) this.reloadDecisions();
       if (['todo','assistant_feed'].includes(type) && ['todo','direction'].includes(this.workspace.groupingMode)) this.refreshGroupingSupport();
@@ -771,7 +781,7 @@ export struct AgentListPage {
       presentation.prepareActivity(row, phase, state, viewReason(view));
     }
     const muted = this.workspace.isMuted(row);
-    const content = agentRowPreview(presentation.data, viewReason(view) === 'asks' ? 'idle' : phase, muted, Date.now(), tr) || row.detail;
+    const content = agentRowPreview(presentation.data, viewReason(view) === 'asks' ? 'idle' : phase, muted, Date.now(), tr) || plainPreview(row.detail);
     const machineId = row.machine || presentation.machineId;
     const sessionId = row.session || presentation.sessionId || row.id;
     const path = row.path || presentation.worktree || presentation.repositoryRoot || presentation.cwd;
@@ -2075,10 +2085,10 @@ export struct AgentListPage {
     if (card.request.kind==='permission') {
       const tool=interactionToolName(card.request);
       if (tool && card.preview.startsWith(tool+': ')) {
-        return tr('phone_agent_permission_preview').replace('{tool}',() => tool).replace('{target}',() => card.preview.slice(tool.length+2));
+        return tr('phone_agent_permission_preview').replace('{tool}',() => tool).replace('{target}',() => plainPreview(card.preview.slice(tool.length+2)));
       }
     }
-    return card.preview;
+    return plainPreview(card.preview);
   }
 
   @Computed get decisionButtonHeight():number { return PhoneStyle.formSize(28,35.33,this.environment.fontScale); }
@@ -3674,6 +3684,21 @@ export struct AgentListPage {
   build() {
     Stack({ alignContent: Alignment.Bottom }) {
     Column() {
+      if (this.templateStore.agentsConsole && !this.externalSearchControls && !this.rail) {
+        AgentConsoleModeBar({
+          mode: this.consoleMode,
+          onChangeMode: (next: AgentConsoleAgentsSegment) => { this.consoleMode = next; }
+        })
+      }
+      if (this.templateStore.agentsConsole && !this.externalSearchControls && !this.rail && this.consoleMode === 'external') {
+        PersonalAgentsSheet({
+          model: this.model,
+          forwardState: this.forwardState,
+          onForwardNewAgent: () => { this.onForwardNewAgent(); },
+          onClose: () => { this.consoleMode = 'running'; },
+          onChanged: () => { this.refreshPersonalAgents().catch(() => undefined); }
+        }).layoutWeight(1)
+      } else {
       if (!this.externalSearchControls) this.filters()
       if (!this.rail && this.model.directoryUnavailableHubs.length > 0) {
         ForEach(this.model.directoryUnavailableHubs, (hubErr: ResourceRow) => {
@@ -3703,6 +3728,7 @@ export struct AgentListPage {
         title: { title: tr('agent_filters_title') }, height: SheetSize.FIT_CONTENT, showClose: true,
         onAppear: () => { this.filterReady = true; this.measureFilters(); }, onDisappear: () => this.filterReady = false
       })
+      }
       Column() {}
         .width(0).height(0)
         .bindSheet($$this.accessOpen, this.sessionAccessSheet(), {

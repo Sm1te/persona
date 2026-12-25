@@ -20,6 +20,17 @@ import (
 
 const agyMinCatalogWindow = 1024
 
+// MetadataRelPath is where agy's CLI keeps a summary of each of its conversations, under its data directory.
+const MetadataRelPath = "cache/conversation_metadata.json"
+
+// MetadataMaxBytes bounds the metadata file read for titles: a conversation's summary is under 2 KiB.
+const MetadataMaxBytes = 16 << 20
+
+// IsStandInTitle reports whether r's title is the companion's untitled stand-in (its folder name or standIn).
+func IsStandInTitle(r proto.Session, standIn string) bool {
+	return r.Title == standIn || r.Cwd != "" && r.Title == filepath.Base(r.Cwd)
+}
+
 // AgyTitleBook caches conversation titles parsed from agy's metadata file.
 type AgyTitleBook struct {
 	path   string
@@ -27,29 +38,15 @@ type AgyTitleBook struct {
 	titles map[string]string
 }
 
-func (b *AgyTitleBook) Path() string {
-	if b == nil {
-		return ""
-	}
-	return b.path
-}
-
-func (b *AgyTitleBook) File() os.FileInfo {
-	if b == nil {
-		return nil
-	}
-	return b.file
-}
-
-func (b *AgyTitleBook) Title(id string) string {
+func (b *AgyTitleBook) title(id string) string {
 	if b == nil {
 		return ""
 	}
 	return b.titles[strings.ToLower(id)]
 }
 
-// ReadAgyTitles reads the titles in agy's metadata file at path, returning nil when it cannot be opened.
-func ReadAgyTitles(path string, maxBytes int64) *AgyTitleBook {
+// readAgyTitles reads the titles in agy's metadata file at path, returning nil when it cannot be opened.
+func readAgyTitles(path string, maxBytes int64) *AgyTitleBook {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil
@@ -185,16 +182,6 @@ func ParseAgyModelWindow(raw string) int {
 		return w
 	}
 	return 0
-}
-
-// AgyRecordModelWindows merges positive normalized model window entries into dst.
-func AgyRecordModelWindows(dst, windows map[string]int) {
-	for id, w := range windows {
-		key := strings.ToLower(strings.TrimSpace(id))
-		if key != "" && w > 0 {
-			dst[key] = w
-		}
-	}
 }
 
 // AgyModelCandidates expands models with effort-stripped fallback candidates.
@@ -335,7 +322,7 @@ func AgyResolveNativeTitle(
 ) string {
 	if passBooks != nil {
 		if book, ok := (*passBooks)[path]; ok {
-			return book.Title(conversation)
+			return book.title(conversation)
 		}
 	}
 	remember := func(book *AgyTitleBook) {
@@ -353,15 +340,15 @@ func AgyResolveNativeTitle(
 		return ""
 	}
 	book := loadCached(path)
-	if book == nil || book.Path() != path || !sameFile(info, book.File()) || time.Since(info.ModTime()) <= time.Second {
-		if book = ReadAgyTitles(path, maxBytes); book == nil {
+	if book == nil || book.path != path || !sameFile(info, book.file) || time.Since(info.ModTime()) <= time.Second {
+		if book = readAgyTitles(path, maxBytes); book == nil {
 			remember(nil)
 			return ""
 		}
 		storeCached(path, book)
 	}
 	remember(book)
-	return book.Title(conversation)
+	return book.title(conversation)
 }
 
 // AgyFallbackModels collects distinct fallback model IDs for context-window lookup.

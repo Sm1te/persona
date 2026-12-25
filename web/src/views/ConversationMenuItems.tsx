@@ -24,21 +24,41 @@ const reread = (deps: ConversationMenuDeps) => void deps.refresh().catch(() => {
 /** A running conversation can be ended (iOS `status.isLive`). */
 export const conversationLive = (s: Session) => s.status !== "offline";
 
-/** Immediate ordinary conversation Pin / Unpin (no secondary confirmation, no task handback). */
-export function pinItem(s: Session, pinned: boolean, deps: ConversationMenuDeps = conversationMenuDeps): MenuItem {
+/** Conversation Pin / Unpin: ordinary chats toggle immediately; unpinning an active direction asks for inline confirmation because it also ends the direction. */
+export function pinItem(
+  s: Session,
+  pinned: boolean,
+  deps: ConversationMenuDeps = conversationMenuDeps,
+  opts?: { leader?: boolean },
+): MenuItem {
   const title = sessionTitle(s);
   const runPin = deps.pin ?? setConversationPinned;
+  const unpinDirection = pinned && Boolean(opts?.leader);
   return (
     // host-owned ordinary conversation pin toggle outside sidebar-conversation-menu placements
     {
       key: "pin",
-      label: pinned ? t("conversation-menu.unpin") : t("conversation-menu.pin"),
+      label: unpinDirection ? t("conversation-menu.unpin_direction") : pinned ? t("conversation-menu.unpin") : t("conversation-menu.pin"),
       icon: "pin",
       accel: "p",
+      ...(unpinDirection
+        ? {
+            confirm: t("conversation-menu.unpin_direction_confirm"),
+            confirmDetail: t("conversation-menu.unpin_direction_confirm_detail"),
+            inline: true,
+          }
+        : {}),
       onSelect: async () => {
         try {
           await runPin(s, !pinned);
-          deps.notify(pinned ? t("conversation-menu.unpinned", { title }) : t("conversation-menu.pinned", { title }), "ok");
+          deps.notify(
+            unpinDirection
+              ? t("conversation-menu.unpinned_direction", { title })
+              : pinned
+                ? t("conversation-menu.unpinned", { title })
+                : t("conversation-menu.pinned", { title }),
+            "ok",
+          );
         } catch (e) {
           deps.notify(t("conversation-menu.pin_failed", { error: errorText(e) }), "error");
         }
@@ -110,16 +130,17 @@ export function leaderItem(
   );
 }
 
-/** The independent pin and direction role actions for a non-main, non-built-in conversation (#31269, #32533). */
+/** The independent pin and direction role actions for a non-main, non-built-in conversation (#31269, #32533, #40579). */
 export function conversationRoleItems(
   s: Session,
-  o: Pick<ConversationMenuOptions, "leader" | "pinned" | "canPin" | "canConvertToPin" | "orthogonalPins" | "onManageDirection" | "onMoveToDirection">,
+  o: Pick<ConversationMenuOptions, "leader" | "pinned" | "canPin" | "canConvertToPin" | "orthogonalPins" | "hasDirections" | "onManageDirection" | "onMoveToDirection">,
   deps: ConversationMenuDeps = conversationMenuDeps,
 ): MenuItem[] {
   if (o.orthogonalPins) {
-    const manageDirection = o.onManageDirection ?? o.onMoveToDirection;
+    const rawManage = o.onManageDirection ?? o.onMoveToDirection;
+    const manageDirection = (o.leader || o.hasDirections !== false) ? rawManage : undefined;
     return [
-      ...(o.canPin ? [pinItem(s, !!o.pinned, deps)] : []),
+      ...(o.canPin ? [pinItem(s, !!o.pinned, deps, { leader: o.leader })] : []),
       ...(manageDirection
         ? [
             // projected through core/navigation.conversation-move-direction

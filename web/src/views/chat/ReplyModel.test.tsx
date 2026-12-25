@@ -26,6 +26,23 @@ const draw = (items: Item[], asked?: string, replyModelAgent?: string) =>
   chatLines(items, { asked, replyModelAgent }).map((l) => (l.kind === "segment" ? renderToStaticMarkup(<SegmentView seg={l.seg} live={false} mid="m" sid="s" expandFold={async () => {}} />) : "")).join("");
 
 describe("the reply's model label", () => {
+  it("compares only the dedicated supervision reply with its turn request", () => {
+    const helium = "gemini-helium-medium";
+    const review = { ...said(2, helium, "Review"), turn_model: helium };
+    const opts = { asked: ANSWERED, replyModelAgent: "agy" };
+    const quiet = { answered: helium, picked: helium };
+    expect(replyModels([user(1, "Review"), review], opts)).toEqual([quiet]);
+    expect(replyModels([user(1, "Review"), review, ...exchange(3, helium)], opts)).toEqual([
+      quiet, { answered: helium, picked: ANSWERED, off: true },
+    ]);
+    expect(replyModels([user(1, "Review"), { ...review, model: ANSWERED }], opts)).toEqual([
+      { answered: ANSWERED, picked: helium, off: true },
+    ]);
+    expect(replyModels([user(1, "Review"), review, ...exchange(3, ANSWERED)], opts)).toEqual([
+      quiet, { answered: ANSWERED, picked: ANSWERED },
+    ]);
+  });
+
   it("names the model that answered for people, quietly, its reported id on hover", () => {
     const html = renderToStaticMarkup(<ReplyModelLabel model={{ answered: ROUTED }} />);
     expect(html).toContain("Seed Serving Dev Test");
@@ -74,6 +91,19 @@ describe("the reply's model label", () => {
     const lines = chatLines([user(1, "q1"), said(2, "claude-opus-5-5", "a1"), user(3, "q2")], { asked: "claude-sonnet-5-5" });
     const models = lines.flatMap((l) => (l.kind === "segment" && l.seg.replyModel ? [l.seg.replyModel] : []));
     expect(models).toEqual([{ answered: "claude-opus-5-5" }]);
+  });
+
+  it("retired-segment replies are not compared with the zero-turn segment's asked model (#41644)", () => {
+    const retired = (seq: number) => ({ ...said(seq, ROUTED, `old ${seq}`), retired_segment: true });
+    const items = [user(1, "q1"), retired(2), user(3, "q2"), retired(4)];
+    const html = draw(items, "seed-lite");
+    expect(html).not.toContain('data-reply-model="off"');
+    expect(html).not.toContain(t("chat-lines.reply_off", { answered: "Seed Serving Dev Test", picked: "Seed Lite" }));
+
+    // Once the new segment answers itself, only that reply keeps the mismatch warning.
+    const withAnswer = [...items, user(5, "q3"), said(6, ROUTED, "new")];
+    const mixed = draw(withAnswer, "seed-lite");
+    expect(mixed.match(/data-reply-model="off"/g)).toHaveLength(1);
   });
 
   // An older conversation recorded the switch as Claude Code confirmed it ("Set model to `seed Lite`"): the same model

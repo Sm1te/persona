@@ -7,6 +7,7 @@
 // three pinned, two shown); the complete list the block reads comes first.
 import { useMemo } from "react";
 import { t } from "../../i18n";
+import { sessionRowKey } from "../../lib/child-sessions";
 import { activityOf, sessionTitle, shortTime } from "../../lib/format";
 import { agentKey, pinnedSessions } from "../../lib/pins";
 import { navigate, useRoute } from "../../lib/router";
@@ -16,6 +17,7 @@ import { useStore } from "../../lib/store";
 import type { Session } from "../../lib/types";
 import { rowKey, useActiveKey } from "../SidebarParts";
 import { cx, Menu, useMenu, type MenuItem } from "../../ui/atoms";
+import { countUse } from "../../lib/ui-placement-activation";
 import { PinnedQuickChipFace } from "../SidebarLazyAtoms";
 
 export default function PinnedQuickChip({ onNavigate, sessions: complete, className, countClassName, placementId }: { onNavigate?: () => void; /** The complete list, where the block reads it: rows the store's paged ones may lack. */ sessions?: Session[]; /** The title row's icon button and its count (Sidebar.tsx PIN_BUTTON, TITLE_COUNT). */ className?: string; countClassName?: string; placementId?: string }) {
@@ -41,8 +43,9 @@ export default function PinnedQuickChip({ onNavigate, sessions: complete, classN
     hint: s.updated_at ? shortTime(s.updated_at) : undefined,
     current: rowKey(s) === activeKey,
     onSelect: () => {
+      if (placementId) countUse(placementId);
       // the list stays where the reader left it: no jump up to the Pinned group
-      holdSidebarScroll(`s:${agentKey(s)}`);
+      holdSidebarScroll(sessionRowKey(s.machine_id, s.session_id));
       navigate({ name: "session", mid: s.machine_id, sid: s.session_id });
       onNavigate?.();
     },

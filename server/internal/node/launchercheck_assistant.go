@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -66,7 +67,7 @@ func (n *Node) assistantCheckFor(ctx context.Context, launcher string, o launche
 	// Its personad mcp names the check's directory, no conversation of the assistant's: the node answers its tool
 	// list as an Agent's, which loads every Persona tool, while Claude Code still defers its own built-ins.
 	flags := personaMCPOnly(n.claudeAssistantMCPAndToolsFor(filepath.Base(dir), dir, !n.hubSupportsPersonaContracts(), ""))
-	flags, cleanup, err := assistantCLIMCPFlags(flags)
+	flags, cleanup, err := nodeassistant.CLIMCPFlags(flags)
 	if err != nil {
 		return assistantCheck{}, err
 	}

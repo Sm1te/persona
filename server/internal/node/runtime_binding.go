@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
+	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -41,7 +42,8 @@ type runtimeEndpoint interface {
 	callRuntimeTool(context.Context, *runtimeRegistry, *runtimeConn, runtimeToolCall) (any, error)
 	attestSessionOrigin(*runtimeRegistry, *runtimeConn, json.RawMessage) (any, error)
 	attestSessionGuest(*runtimeRegistry, *runtimeConn, json.RawMessage) (any, error)
-	allowRuntimeToken(string) error
+	allowRuntimeToken(*runtimeConn, string) error
+	visitorRun(context.Context, json.RawMessage) (any, error)
 	recordsLoaded() bool
 	runtimeWorkerBoundToSession(*runtimeConn, string) bool
 	foundTranscripts(map[string]string) map[string]string
@@ -76,7 +78,7 @@ func (n *Node) runtimeTools(ctx context.Context, reg *runtimeRegistry, h *runtim
 		SessionID  string `json:"session_id"`
 	}
 	_ = json.Unmarshal(params, &p)
-	if p.SessionID != "" && !reg.owns(h, p.SessionID) || h.isDaemon() && p.SessionID == "" {
+	if p.SessionID != "" && !reg.owns(h, p.SessionID) || h.isDaemon() && p.SessionID == "" || !n.runtimeMayAsk(ctx, h, p.SessionID, true) {
 		return map[string]any{"tools": []proto.Tool{}}, nil
 	}
 	isDesktop := h.isAgyDesktopRuntime()
@@ -123,7 +125,7 @@ func (n *Node) runtimeTools(ctx context.Context, reg *runtimeRegistry, h *runtim
 		filterDesktopMCPTools(&res)
 	}
 	if assistant && !p.LeaderOnly && !isGuest && !isVisitor {
-		visibility := discoveryVisibility(res)
+		visibility := localext.DiscoveryVisibility(res)
 		res.Tools = append(res.Tools, visibility.Filter(n.gateTools(), compat.MCPToolIdentity)...)
 		if h.remoteAgent() {
 			if p.SessionID == "" {
@@ -181,6 +183,9 @@ func (n *Node) callRuntimeTool(ctx context.Context, reg *runtimeRegistry, h *run
 	}
 	if h.isDaemon() && !assistantwire.IsA2ATool(p.Name) && p.Name != assistantwire.ExpandEventTool {
 		return nil, errUnsupportedForDaemons("non-A2A tools")
+	}
+	if !n.runtimeMayAsk(ctx, h, p.SessionID, true) {
+		return toolVisibilityDenied(), nil
 	}
 	// As the assistant only for one of the assistant's conversations that this runtime runs.
 	mcpGen, owned := reg.ownsGen(h, p.SessionID)
@@ -305,6 +310,7 @@ func (n *Node) publishRuntimeList(h *runtimeConn, params json.RawMessage, list [
 			}
 		}
 	}
+	n.noteVisitorProcesses()
 	n.observeAgySessions(h, list)
 	n.agyResumeObserve(h, list)
 	n.noteAgyProfileTurns(h, list)

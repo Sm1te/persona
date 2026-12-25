@@ -7,7 +7,7 @@
 import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { hubLabel } from "../lib/mesh";
 import { api, ApiError, credentialOwner, enc, errorText, getToken, isAbort, subscribeCredentialOwner } from "../lib/api";
-import { defaultManager, otherManager, stampedHeaders, useKnownDefault } from "../lib/manager-choice";
+import { defaultManager, otherManager, ownerHeaders, useKnownDefault } from "../lib/manager-choice";
 import { base64File, pickAttachment, releaseAttachments, type LocalAttachment } from "../lib/attachments";
 import { MAX_PICTURE_SOURCE } from "../lib/image-limits";
 import { safeDraftRemove, safeDraftWrite, type DraftImage } from "../lib/drafts";
@@ -90,14 +90,9 @@ import { WorkSessionForm } from "./WorkSessionForm";
 import { NewAgentModel, useModelList } from "./NewAgentModel";
 import { ExecutionCheck } from "./execution/ExecutionCheck";
 import { useNewAgentSlotSurface } from "../core/new-agent-slot-surface";
-import { ProjectDocumentContext, ProjectDocumentSource, projectDocumentText, type ProjectDocumentSnapshot } from "./NewAgentProjectDocument";
 
 /** The folder list's two views, picked in a radio group (#24539: not a tab bar). */
 const FOLDER_VIEWS = ["browse", "recent"] as const;
-
-// The terminal engines a document's start goes to as its first message, as any first message does: Orca's terminals too
-// (#17053), which open in the chosen folder since #17036. Paseo and the other runtimes are not terminals.
-const PROJECT_DOCUMENT_HOSTS = new Set(["herdr", "herdr-core", "orca", "tern", "rex"]);
 
 // several forwarded at once (#3838): their bar, from the group's chunk, which Forward to has loaded by then
 const ForwardGroupBar = lazyPage(() => import("./chat/ForwardGroup").then((m) => m.ForwardGroupBar));
@@ -130,6 +125,9 @@ interface DriveRoot { path: string; label: string }
 
 type NewAgentProps = { open: boolean; onClose: () => void; preset?: NewAgentPreset | null };
 
+const AUTO_MACHINE_MODE_KEY = "new.machine.mode";
+const autoMachinePreference = () => localStorage.getItem(AUTO_MACHINE_MODE_KEY) !== "manual";
+
 /** Dispatch-consistent machine resource snapshot used only by the NewAgent computer picker. */
 interface DispatchMachineResources extends MachineResources {
   auto_machine_id: string;
@@ -141,8 +139,7 @@ function parseDispatchMachineResources(raw: unknown): DispatchMachineResources |
   if (!raw || typeof raw !== "object") return null;
   const rec = raw as Record<string, unknown>;
   if (!Array.isArray(rec.machines)) return null;
-  const hasDispatchFields = typeof rec.auto_machine_id === "string" || Array.isArray(rec.recommendations);
-  if (!hasDispatchFields) return null;
+  if (typeof rec.auto_machine_id !== "string") return null;
   const parsed = parsePlacementRecommendResponse({
     recommendations: Array.isArray(rec.recommendations) ? rec.recommendations : [],
   });
@@ -243,7 +240,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   const none = loaded && machines.length === 0;
   const adding = useAddComputer();
   const [mid, setRawMid] = useState(() => localStorage.getItem("new.machine") ?? "");
-  const [autoMachine, setAutoMachine] = useState(() => !preset?.machineId && !preset?.workspace);
+  const [autoMachine, setAutoMachine] = useState(() => !preset?.machineId && !preset?.workspace && autoMachinePreference());
   const autoMachineRef = useRef(autoMachine);
   autoMachineRef.current = autoMachine;
   const picked = online.find((m) => m.id === mid);
@@ -366,6 +363,11 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   const typing = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => () => clearTimeout(typing.current), []);
   const typeCwd = (text: string) => {
+    // A folder entered while Auto is pending binds this opening to the current computer, without changing the saved mode.
+    if (autoMachineRef.current) {
+      autoMachineRef.current = false;
+      setAutoMachine(false);
+    }
     pickCwd(text);
     setFolderView("browse");
     clearTimeout(typing.current);
@@ -384,6 +386,10 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   // Single-state folder navigation (#14595): navigating in the picker always keeps cwd, breadcrumbs, and subfolders in lockstep.
   const navigateFolder = (dir: string) => {
     clearTimeout(typing.current);
+    if (autoMachineRef.current) {
+      autoMachineRef.current = false;
+      setAutoMachine(false);
+    }
     const next = windowsMachine ? normalizeWindowsFolder(dir) : dir;
     pickCwd(next);
     setBrowse(next);
@@ -409,7 +415,6 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   };
   const [loadingDirs, setLoadingDirs] = useState(false);
   const [prompt, setPrompt] = useState(() => localStorage.getItem("draft:new-agent") ?? "");
-  const [projectDocument, setProjectDocument] = useState<{ snapshot: ProjectDocumentSnapshot; owner: string; manager: string } | null>(null);
   const keys = useMemo(browserStartKeys, []);
   const [attachments, setAttachments] = useState<LocalAttachment[]>([]);
   // messages forwarded to a new Agent (#3899, #3838, lib/forward.ts): their card over the first message, which carries
@@ -419,7 +424,6 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   const fileInput = useRef<HTMLInputElement>(null);
   const submitted = useRef(false);
   const preparation = useRef<AbortController | null>(null);
-  const documentPreparation = useRef<AbortController | null>(null);
   const promptRevision = useRef(0);
   const credential = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
   const knownDefault = useKnownDefault();
@@ -431,23 +435,29 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   const continuationTodo = preset?.continuation?.todo;
   const manager = pickedMachine?.manager || knownDefault || defaultManager();
   const purposeManager = otherManager(pickedMachine?.manager);
-  const dispatchHeaders = useMemo(() => stampedHeaders(purposeManager), [purposeManager]);
+  // A continuation can name another assistant's computer while this page shows a different assistant. With no picked
+  // computer, leave routing implicit so an ordinary new Agent still reads the current assistant's fleet.
+  const dispatchHeaders = useMemo(() => pickedMachine ? ownerHeaders(pickedMachine.manager) : undefined, [pickedMachine]);
   const dispatchState = useDispatchMachineResources({ enabled: open && !none, headers: dispatchHeaders });
   const dispatchData = dispatchState.data;
   const dispatchRecs = dispatchData?.recommendations;
   const autoTargetId = dispatchData?.auto_machine_id && online.some((m) => m.id === dispatchData.auto_machine_id)
     ? dispatchData.auto_machine_id
     : "";
-  const setMid = (next: string) => {
+  const setMid = (next: string, rememberMode = true) => {
     if (next === AUTO_MACHINE) {
       autoMachineRef.current = true;
       setAutoMachine(true);
+      if (rememberMode) localStorage.setItem(AUTO_MACHINE_MODE_KEY, "auto");
       if (autoTargetId) setRawMid(autoTargetId);
       return;
     }
     autoMachineRef.current = false;
     setAutoMachine(false);
-    localStorage.setItem("new.machine", next);
+    if (rememberMode) {
+      localStorage.setItem(AUTO_MACHINE_MODE_KEY, "manual");
+      localStorage.setItem("new.machine", next);
+    }
     setRawMid(next);
   };
   const targetOnline = online.some((m) => m.id === mid);
@@ -463,12 +473,10 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   const retirePreparation = () => {
     const previous = preparation.current;
     preparation.current = null;
-    documentPreparation.current = null;
     previous?.abort();
   };
   const dismiss = () => {
     retirePreparation();
-    setProjectDocument(null);
     // Keep admission closed until another opening, including events in the same React batch.
     submitted.current = true;
     onClose();
@@ -561,9 +569,6 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
     setWtError("");
     return retirePreparation;
   }, [open, preset, mid, cwd, cwdPicked, workspace, manager, credential, targetOnline]);
-  useLayoutEffect(() => {
-    if (!open) setProjectDocument(null);
-  }, [open]);
   // a Paseo or Orca workspace picked from the list (#8856, #17050) can still start in a new worktree of its repository,
   // which that engine makes: Paseo as a workspace of its own, Orca as a child of the one picked
   const enginePicked = workspacePicked && (workspace?.host === "paseo" || workspace?.host === "orca");
@@ -609,14 +614,18 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
     presetCwd.current = null;
     setWorkspacePicked(false);
     if (!preset) {
-      autoMachineRef.current = true;
-      setAutoMachine(true);
+      const automatic = autoMachinePreference();
+      autoMachineRef.current = automatic;
+      setAutoMachine(automatic);
+      if (!automatic) setRawMid(localStorage.getItem("new.machine") ?? "");
       setWorkspace(null);
       return;
     }
     if (!preset.workspace && !preset.machineId) {
-      autoMachineRef.current = true;
-      setAutoMachine(true);
+      const automatic = autoMachinePreference();
+      autoMachineRef.current = automatic;
+      setAutoMachine(automatic);
+      if (!automatic) setRawMid(localStorage.getItem("new.machine") ?? "");
     }
     if (preset.prompt) {
       promptRevision.current++;
@@ -636,13 +645,13 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
       manager: target.manager ?? (getState().machines.find((m) => m.id === target.machineId)?.manager || defaultManager()) } : null);
     if (target) {
       presetCwd.current = { mid: target.machineId, cwd: target.cwd };
-      setMid(target.machineId);
+      setMid(target.machineId, false);
       pickCwd(target.cwd);
       setInWorktree(false);
       return;
     }
     if (preset.machineId) {
-      setMid(preset.machineId);
+      setMid(preset.machineId, false);
       if (preset.cwd !== undefined) {
         presetCwd.current = { mid: preset.machineId, cwd: preset.cwd };
         pickCwd(preset.cwd);
@@ -715,7 +724,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   useEffect(() => { if (open) hostLists.current.clear(); }, [open]);
   useEffect(() => {
     if (!open || !mid) return;
-    if (!autoMachineRef.current) localStorage.setItem("new.machine", mid);
+    // Only setMid persists an explicit pick; an automatic fallback must not replace the remembered computer.
     // another computer picked while the sheet is open: the choice made on the one before goes along if this one can run it
     const before = shownMid.current;
     if (before !== mid) setConfirmedAccount(undefined);
@@ -1035,35 +1044,6 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   // Codex CLI can omit the first message when prompt_optional is advertised. The App needs one to expose its new chat.
   const codex = agent === "codex";
   const needsFirst = codex && (desktopStart || listEntry?.prompt_optional !== true);
-  const documentHost = opensIn ?? hostDefault;
-  // An explicit launcher family must agree with the catalog. Older Claude entries use launcherAgent's default.
-  const documentAgent = listEntry?.agent_type || listEntry?.agent || agent;
-  const [modelPanelOpen, setModelPanelOpen] = useState(false);
-  const documentScope = picked && listEntry && !loadingModels && !workspace && !desktopStart
-    && documentAgent === agent && (agent === "claude" || codex) && PROJECT_DOCUMENT_HOSTS.has(documentHost)
-    ? JSON.stringify([credential, manager, mid, documentHost, listLauncher, agent]) : null;
-  // Keep ProjectDocumentSource's rendered visibility steady while ModelPanel is open so switching between terminal
-  // and non-terminal launchers never shifts the modal or anchored picker vertically mid-interaction (#22232).
-  const stableDocumentScope = useRef<string | null>(documentScope);
-  if (!modelPanelOpen) stableDocumentScope.current = documentScope;
-  const displayedDocumentScope = modelPanelOpen ? stableDocumentScope.current : documentScope;
-  const documentContextCurrent = !projectDocument || (projectDocument.owner === credential && projectDocument.manager === manager);
-  useLayoutEffect(() => {
-    if (!documentPreparation.current) return;
-    retirePreparation();
-    submitted.current = false;
-    setWtBusy(false);
-    setWtError("");
-  }, [documentScope]);
-  const documentBlock = useMemo(() => projectDocument ? projectDocumentText(projectDocument.snapshot) : "", [projectDocument]);
-  const documentMessage = useMemo(() => {
-    if (!documentBlock) return "";
-    const draft = forwards.length ? withContexts(forwards, prompt, attachments.some((file) => file.mime.startsWith("image/"))) : prompt.trim();
-    return draft ? `${draft}\n\n${documentBlock}` : documentBlock;
-  }, [documentBlock, forwards, prompt, attachments]);
-  let documentBlocked: string | null = null;
-  if (projectDocument && !documentContextCurrent) documentBlocked = t("newagent.project_document_changed_connection");
-  else if (projectDocument && !documentScope) documentBlocked = t("newagent.project_document_unsupported");
   // the launcher this start runs (the chosen one, or the one Model settings' default runs) when this computer can't start
   // it now (#1643): said under the box with a way to see how to fix it; Start stays enabled
   const runs = launchersOf === mid ? listLauncher : "";
@@ -1316,7 +1296,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   const ultracodeBlocked = ultracodeShown ? startBlocked(picked?.claude_version) : "";
   // with the computer's switch on, a start that keeps the default opens as its Orca chat (#17650): the hub says which, the
   // form only checks that this start still keeps the default
-  const orcaChat = launchersOf === mid && !desktopStart && !projectDocument ? opensAsOrcaChat(defaultOpens, {
+  const orcaChat = launchersOf === mid && !desktopStart ? opensAsOrcaChat(defaultOpens, {
     launcher, tier: Boolean(tier), model, host: opensIn, mode: claudeModes ? effectiveClaudeMode : "",
     ultracode: ultracodeShown && !ultracodeBlocked && ultracode, serviceTier: fasterServiceTier,
   }) : null;
@@ -1389,11 +1369,8 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
     directoryBlocked,
     waitingForDefaultFolder: cwdAutoStage !== "manual" && (loadingDirs || dirsSettledFor !== mid),
     resolvingFolder,
-    documentBlocked: Boolean(documentBlocked),
-    documentContextCurrent,
     needsFirst,
     hasPrompt: Boolean(prompt.trim() || (preset?.continuation && forwards.length)),
-    hasProjectDocument: Boolean(projectDocument),
   });
   const startBlockerText = startBlocker ? t(startBlocker.key, { machine: pickedMachine?.name || mid }) : "";
   const advancedBlockerField: AdvancedBlockerField | null = (!startBlocker?.transient ? startBlocker?.advancedField : undefined) ?? (wtError ? "worktree" : null);
@@ -1432,21 +1409,18 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
 
   const start = () => {
     if (!open || submitted.current || startBlocker || !online.some((m) => m.id === mid)) return;
-    if (documentBlocked || (projectDocument && (projectDocument.owner !== credentialOwner()
-      || projectDocument.manager !== (getState().machines.find((m) => m.id === mid)?.manager || defaultManager())))) return;
     // Read ownership at admission too: credential/store changes can precede React's next render.
     if (workspace && (workspace.owner !== credentialOwner()
       || workspace.manager !== (getState().machines.find((m) => m.id === mid)?.manager || defaultManager()))) return;
     submitted.current = true;
     const controller = new AbortController();
     preparation.current = controller;
-    documentPreparation.current = projectDocument ? controller : null;
     const owner = credentialOwner();
     const token = getToken();
     const revision = promptRevision.current;
     // who opened New agent for something of its own hears the Agent started (Inbox's "New agent…", #5933)
     const onStarted = preset?.onStarted;
-    const sent = documentMessage || (forwards.length ? withContexts(forwards, prompt, attachments.some((a) => a.mime.startsWith("image/"))) : prompt.trim());
+    const sent = forwards.length ? withContexts(forwards, prompt, attachments.some((a) => a.mime.startsWith("image/"))) : prompt.trim();
     const snapshot = { text: sent, attachments: [...attachments] };
     const current = () => preparation.current === controller && !controller.signal.aborted && owner === credentialOwner()
       && getState().machines.some((m) => m.id === mid && m.online)
@@ -1479,13 +1453,12 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
     const serviceTier = fasterServiceTier;
     const target = {
       ...(explicitRoute ? executionRoute : {}),
-      launcher: explicitRoute ? "" : projectDocument || desktopStart || fasterServiceTier || explicitSpeed ? listLauncher : launcher,
+      launcher: explicitRoute ? "" : desktopStart || fasterServiceTier || explicitSpeed ? listLauncher : launcher,
       ...picks,
       ...(startIsOrchestrator ? { effort: undefined, orchestrator: startOrchestrator } : explicitRoute ? { model: model || undefined, effort: effort || undefined } : {}),
       serviceTier,
-      nameHint: projectDocument ? `${projectDocument.snapshot.project}/${projectDocument.snapshot.document} r${projectDocument.snapshot.revision}` : undefined,
       launcherDefaultEffort: launcherDefaultEffort || undefined, permissionMode: permissionMode || undefined,
-      host: projectDocument ? documentHost : opensIn, ultracode: ultra,
+      host: opensIn, ultracode: ultra,
       ...(codex ? { agentType: "codex", inlinePrompt: true } : inline) };
     const launchDisplay = {
       displayLauncher: listLauncher || undefined,
@@ -1552,7 +1525,6 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
         .finally(() => {
           if (!current()) return;
           preparation.current = null;
-          documentPreparation.current = null;
           setWtBusy(false);
         });
       return;
@@ -1646,19 +1618,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   );
 
   return (
-    <ProjectDocumentContext value={{
-      open, scope: displayedDocumentScope, busy: wtBusy, attached: projectDocument?.snapshot ?? null, blocked: documentBlocked,
-      onAttach: (snapshot) => {
-        if (!open || !documentScope || submitted.current || credential !== credentialOwner()) return;
-        setProjectDocument((current) => current ?? { snapshot, owner: credential, manager });
-        firstMessage.current?.focus({ preventScroll: true });
-      },
-      onRemove: () => {
-        if (submitted.current) return;
-        setProjectDocument(null);
-        firstMessage.current?.focus({ preventScroll: true });
-      },
-    }}>
+    <>
       <Dialog
         open={open}
         onClose={dismiss}
@@ -1784,12 +1744,10 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
                       dismiss();
                       navigate(settingsHref("models", null, false, null, "providers"));
                     }}
-                    onOpenChange={setModelPanelOpen}
                   />
                 </span>
               </div>
             </div>
-            <ProjectDocumentSource />
             {runs && launchersOf === mid && startIsOrchestrator && (
               <div className="mt-2" data-testid="new-agent-orchestrator">
                 <OrchestratorPickers
@@ -2349,7 +2307,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
         </div>
       </Dialog>
       {adding.dialog}
-    </ProjectDocumentContext>
+    </>
   );
 }
 

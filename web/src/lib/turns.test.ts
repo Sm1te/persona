@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { CONTEXT_TOO_LONG_CODE, MEDIA_BUDGET_CODE } from "./api-errors";
 import { PERSONA_SERVERS } from "./compatibility";
 import { readPersonaToolCall } from "./persona-tool-call";
-import { chatLines, foldAPIErrors, freshWords, humanizeTool, insideFold, isLoopTick, mcpServerName, mergeItems, withoutFolded, withoutTrailingEmptyResponse, emptyResponseKey, unconfirmedEmptyResponses, withoutEmptyResponses, parseUserText, pickSubject, segments, openRecap, personaToolVerb, supervisionVisible, toolChip, toolDisplayName, toolLabel, formatDuration, withSessionTurnError } from "./turns";
+import { chatLines, foldAPIErrors, freshWords, humanizeTool, insideFold, isLoopTick, mcpServerName, mergeItems, withoutFolded, withoutTrailingEmptyResponse, emptyResponseKey, exhaustedEmptyOwnerIds, retryEmptyAllowed, unconfirmedEmptyResponses, withoutEmptyResponses, parseUserText, pickSubject, segments, openRecap, personaToolVerb, supervisionVisible, toolChip, toolDisplayName, toolLabel, formatDuration, withSessionTurnError } from "./turns";
 import type { Item, Session } from "./types";
 
 const u = (seq: number, text: string, extra: Partial<Item> = {}): Item => ({ id: `u${seq}#0`, seq, role: "user", kind: "text", text, ...extra });
@@ -246,6 +246,17 @@ describe("chatLines", () => {
     expect(lines.every((line) => line.kind === "segment" && !line.seg.emptyResponse)).toBe(true);
     const unanswered = chatLines([u(1, quoted), u(2, "A separate request")]);
     expect(unanswered[0].kind === "segment" && unanswered[0].seg.emptyResponse).toBe(true);
+  });
+
+  it("carries a turn cut off by a restart on under one line, without calling it unanswered", () => {
+    const resumed = u(4, "<persona-answer-again />\nContinue.", { client_msg_id: "turn-resume:token",
+      injected: { kind: "system", state: "restart_continued", line: "Continued automatically after a restart" } });
+    const lines = chatLines([u(1, "Check the logs"), tool(2, "x"), res(3, "x"), resumed, a(5, "All clear")]);
+    const segs = lines.flatMap((line) => line.kind === "segment" ? [line.seg] : []);
+    expect(segs).toHaveLength(2);
+    expect(segs[0].emptyResponse).toBeUndefined();
+    expect(segs[1].user?.text).toBe("Continued automatically after a restart");
+    expect(segs[1].user?.injected?.state).toBe("restart_continued");
   });
 
   it("does not mark a successful silent review tool as emptyResponse (no No-response/Retry)", () => {
@@ -1042,5 +1053,51 @@ describe("foldAPIErrors with the bare context-too-long line", () => {
       expect(out[1].info.code).toBe(MEDIA_BUDGET_CODE);
       expect(out[1].info.transient).toBe(false);
     }
+  });
+});
+
+describe("empty-turn auto nudge exhaustion anchor", () => {
+  const answerAgain = (seq: number, id: string): Item => ({
+    id, seq, role: "user", kind: "text", text: "<persona-answer-again />\nPersona asks for the missing reply again.",
+    // The hub projects the marker into the wire `injected` field (hub/injected.go); the web parser has no local
+    // answer-again branch, so the fixture carries the same server mark.
+    injected: { kind: "system", state: "answer_again", line: "Persona 正在补问" },
+  });
+
+  it("keeps emptyResponse on the original owner segment across injected nudges", () => {
+    const items: Item[] = [
+      u(1, "Do the inbox handle turn"),
+      tool(2, "t2"), res(3, "t2"),
+      answerAgain(4, "u4#0"), a(5, " "),
+      answerAgain(6, "u6#0"), a(7, "\n"),
+    ];
+    const lines = chatLines(items, { live: false });
+    const owner = lines.find((l) => l.kind === "segment" && l.seg.user?.text === "Do the inbox handle turn");
+    const nudges = lines.filter((l) => l.kind === "segment" && l.seg.user?.injected?.state === "answer_again");
+    expect(owner?.kind).toBe("segment");
+    if (owner?.kind !== "segment") throw new Error("owner line missing");
+    expect(owner.seg.emptyResponse).toBe(true);
+    expect(nudges).toHaveLength(2);
+    for (const n of nudges) {
+      if (n.kind !== "segment") throw new Error("nudge line");
+      expect(n.seg.emptyResponse).toBeUndefined();
+    }
+  });
+
+  it("re-anchors Retry to the exhausted owner but not to a nudge or an unrelated owner", () => {
+    const feed = [
+      { kind: "notice", ref: "u1#0", body: { text: "Try sending again.", empty_nudge_exhausted: true } },
+      { kind: "notice", body: { text: "other" } },
+    ];
+    const owners = exhaustedEmptyOwnerIds(feed);
+    expect(owners.has("u1#0")).toBe(true);
+    const ownerLine = { kind: "segment", id: "seg:u1#0", seg: { emptyResponse: true, user: { id: "u1#0" } } } as unknown as Parameters<typeof retryEmptyAllowed>[0];
+    expect(retryEmptyAllowed(ownerLine, "seg:u6#0", owners)).toBe(true);
+    // A real injected nudge segment is never marked emptyResponse (it is not the owner), so no Retry attaches there.
+    const nudgeLine = { kind: "segment", id: "seg:u6#0", seg: { user: { id: "u6#0", injected: { state: "answer_again" } } } } as unknown as Parameters<typeof retryEmptyAllowed>[0];
+    expect(retryEmptyAllowed(nudgeLine, "seg:u6#0", owners)).toBe(false);
+    // An earlier owner without the exhaustion anchor stays gated (the existing out-of-order protection).
+    const other = { kind: "segment", id: "seg:u9#0", seg: { emptyResponse: true, user: { id: "u9#0" } } } as unknown as Parameters<typeof retryEmptyAllowed>[0];
+    expect(retryEmptyAllowed(other, "seg:u6#0", owners)).toBe(false);
   });
 });

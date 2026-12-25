@@ -192,6 +192,9 @@ func (s *Service) machineMatchesPlacementConstraints(ctx context.Context, t Plan
 		m, _, _ = s.devs.MachineResources(d.ID)
 	}
 	isHub := s.isHubMachine(ctx, d, m)
+	if err := s.requireNodeBoundary(d, t.BoundaryConstraints); err != nil {
+		return "boundary_constraints_unsupported", nil, err
+	}
 	if key, args, err := admissionline.CheckPlacementHardConstraints(t.spaceWorkspace(), t.Machine, d.ID, d.Name, machinePlatformOS(m), machinePlatformArch(m), isHub, s.admissionSettings(ctx), s.canonical, t.PlacementConstraints); err != nil {
 		return key, args, err
 	}
@@ -480,7 +483,7 @@ func (s *Service) sweepPendingPlacement(ctx context.Context) time.Duration {
 		p, i, pt := e.plan, e.idx, e.pt
 		q := pt.Queue
 		todo, ok := s.todoNow(pt.TodoID)
-		if !ok || todo.DoneAt != nil || todo.Cancelled() {
+		if !ok || todo.DoneAt != nil || todo.Cancelled() || db.TodoPutOff(todo.SomedayUntil) {
 			if err := s.patchPlanTask(cctx, p.ID, i, func(t *PlanTask) {
 				if t.Queue != nil && t.Queue.Key == pendingPlacementQueueKey {
 					t.Queue = nil
@@ -579,7 +582,7 @@ func (s *Service) runPlacementFallback(ctx context.Context, p *TaskPlan, idx int
 
 	pl := newPlacement("auto", "enforce")
 	pl.TaskID = pt.TodoID
-	pctx := context.WithValue(ctx, placementKey{}, pl)
+	pctx := context.WithValue(s.withVisitorOrigin(ctx, p.Conversation), placementKey{}, pl)
 
 	alt, ok := s.recommendPlanMachine(pctx, pt, pl)
 	var failReason string
@@ -712,7 +715,7 @@ func (s *Service) assignPendingPlacement(
 	reasonKey, reason string,
 	audit *placement,
 ) (*placementAssignResult, error) {
-	ctx, cancel, budget := s.placementAssignBudgetContext(ctx)
+	ctx, cancel, budget := s.placementAssignBudgetContext(s.withVisitorOrigin(ctx, conversation))
 	defer cancel()
 	requestCtx := placementAssignRequestContext(ctx)
 	if timeout := placementAssignRPCError(ctx, targetMachine, budget, nil); timeout != nil {

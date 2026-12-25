@@ -2,6 +2,7 @@ package summarywriter
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -57,7 +58,7 @@ func (s *Service) WriteMinutes(ctx context.Context, max int) (int, error) {
 		if err != nil {
 			return 0, err
 		}
-		if !exists || !minutesDue(m, now) {
+		if !exists || !minutesDue(m, now) || s.later.waiting(id, m, now) {
 			continue
 		}
 		todo = append(todo, dueItem{id, m})
@@ -74,6 +75,9 @@ func (s *Service) WriteMinutes(ctx context.Context, max int) (int, error) {
 			case isModelOutage(err):
 				// Paused/unreachable model: leave the queue and stop the round.
 				return n, nil
+			case errors.Is(err, ErrModelFailed):
+				// Not the recording's fault as far as anyone knows, and maybe not the others' either: they go on.
+				continue
 			case isClassifiedMinutesFailure(err):
 				// The failure counter/state was already persisted; continue with
 				// the other due recordings, as the legacy round does.
@@ -170,7 +174,8 @@ func quietMinutes(m *Meta) bool {
 func (s *Service) armMinutesQuiet(ctx context.Context, did kbdoc.DomainID) error {
 	_, err := s.commitMeta(ctx, did, func(m *Meta) {
 		pendingFirst := m.MinutesState == "" && m.MinutesVersion == 0 && m.MinutesRev == 0
-		pendingNonSilent := (m.MinutesState == statePending || pendingFirst) && !quietMinutes(m)
+		newText := m.MinutesState == stateReady && m.MinutesRev < m.Revision // an upload leaves the state as it is
+		pendingNonSilent := (m.MinutesState == statePending || pendingFirst || newText) && !quietMinutes(m)
 		m.MinutesRev = 0
 		clearMinutesFailures(m)
 		m.MinutesAsks++
@@ -232,6 +237,10 @@ func (s *Service) runMinutes(ctx context.Context, did kbdoc.DomainID, quiet bool
 	if err != nil {
 		return nil, err
 	}
+	text := fmt.Sprintf("%x", sha256.Sum256(segRaw))
+	if made := s.later.made(did, m, text); made != nil {
+		return s.saveMinutes(ctx, did, made)
+	}
 	var segs []wire.RecordingSegment
 	if len(segRaw) > 0 {
 		if err := json.Unmarshal(segRaw, &segs); err != nil {
@@ -279,11 +288,11 @@ func (s *Service) runMinutes(ctx context.Context, did kbdoc.DomainID, quiet bool
 		}
 		raw, err := s.completeMinutesJSON(ctx, owner, swprompt.MinutesUser(user), minutesTokens)
 		if err != nil {
-			return s.recordMinutesFailure(ctx, did, err)
+			return s.recordMinutesFailure(ctx, did, m, err)
 		}
 		ans, err := decodeMinutesAnswer(raw)
 		if err != nil {
-			return s.recordMinutesFailure(ctx, did, err)
+			return s.recordMinutesFailure(ctx, did, m, err)
 		}
 		answer, read = ans, chunk
 	} else {
@@ -295,17 +304,17 @@ func (s *Service) runMinutes(ctx context.Context, did kbdoc.DomainID, quiet bool
 			}
 			raw, err := s.completeMinutesJSON(ctx, owner, swprompt.MinutesUser(user), minutesTokens)
 			if err != nil {
-				return s.recordMinutesFailure(ctx, did, err)
+				return s.recordMinutesFailure(ctx, did, m, err)
 			}
 			ans, err := decodeMinutesAnswer(raw)
 			if err != nil {
-				return s.recordMinutesFailure(ctx, did, err)
+				return s.recordMinutesFailure(ctx, did, m, err)
 			}
 			collected = append(collected, collectedPart{lines: chunk, answer: ans})
 		}
 		merged, mergedRead, err := s.mergeMinutes(ctx, owner, meetingInput, collected, start, zone, m)
 		if err != nil {
-			return s.recordMinutesFailure(ctx, did, err)
+			return s.recordMinutesFailure(ctx, did, m, err)
 		}
 		answer, read = merged, mergedRead
 	}
@@ -321,7 +330,7 @@ func (s *Service) runMinutes(ctx context.Context, did kbdoc.DomainID, quiet bool
 		CalendarAttendees: calendarAttendees(m),
 	})
 	if err != nil {
-		return s.recordMinutesFailure(ctx, did, err)
+		return s.recordMinutesFailure(ctx, did, m, err)
 	}
 	built.Partial = partial
 	built.MaterialsTruncated = materialsTruncated
@@ -368,11 +377,15 @@ func (s *Service) runMinutes(ctx context.Context, did kbdoc.DomainID, quiet bool
 	}
 	doc.Markdown = built.Markdown
 
-	modelTitle := built.ModelTitle
-	startAsks := m.MinutesAsks
-	startedQuiet := quiet && quietMinutes(m)
-	effectiveQuiet := startedQuiet
-	_, err = s.commit(ctx, "", func(attempt int) (kbdoc.Commit, error) {
+	return s.saveMinutes(ctx, did, &madeMinutes{doc: doc, from: m, text: text, title: built.ModelTitle, quiet: quiet && quietMinutes(m)})
+}
+
+// saveMinutes stores minutes the model wrote. Minutes the store does not take are kept (laterTries): the next rounds
+// save them again and ask no model.
+func (s *Service) saveMinutes(ctx context.Context, did kbdoc.DomainID, made *madeMinutes) (*minutesResult, error) {
+	doc, m := made.doc, made.from
+	effectiveQuiet, settled := made.quiet, false
+	_, err := s.commit(ctx, "", func(attempt int) (kbdoc.Commit, error) {
 		cur, curRev, exists, rerr := s.loadMeta(ctx, did)
 		if rerr != nil {
 			return kbdoc.Commit{}, rerr
@@ -384,27 +397,37 @@ func (s *Service) runMinutes(ctx context.Context, did kbdoc.DomainID, quiet bool
 			return kbdoc.Commit{}, ErrTranscriptExpired
 		}
 		alreadySettled := cur.MinutesState == stateReady && cur.MinutesRev >= cur.Revision
-		effectiveQuiet = startedQuiet && cur.Revision == m.Revision && (quietMinutes(cur) || (cur.MinutesAsks > startAsks && alreadySettled))
+		effectiveQuiet = made.quiet && cur.Revision == m.Revision && (quietMinutes(cur) || (cur.MinutesAsks > m.MinutesAsks && alreadySettled))
 		// A CAS retry may follow a concurrent minutes write: never reuse a
 		// version that already exists.
-		nextVersion := max(version, cur.MinutesVersion+1)
+		nextVersion := max(doc.Version, cur.MinutesVersion+1)
 		doc.Version = nextVersion
-		doc.Revision = cur.Revision
-		docRaw, err := encodeDoc(doc)
+		// minutes_rev says what they were made from. The Android app reads the document's own number as 32 bits, and a
+		// phone's clock number would keep it from opening the recording.
+		stored := *doc
+		stored.Revision = 0
+		docRaw, err := encodeDoc(&stored)
 		if err != nil {
 			return kbdoc.Commit{}, err
 		}
 		cur.MinutesVersion = nextVersion
-		cur.MinutesRev = cur.Revision
-		cur.MinutesState = stateReady
+		// Made from the text the model read: an upload that came meanwhile, or a request (the owner's, a photo's), has them
+		// made again.
+		if cur.MinutesAsks == m.MinutesAsks {
+			cur.MinutesRev = m.Revision
+		}
 		clearMinutesFailures(cur)
-		if cur.MinutesAsks == startAsks || !quietMinutes(cur) {
+		cur.MinutesState = statePending
+		if settled = cur.MinutesRev >= cur.Revision; settled {
+			cur.MinutesState = stateReady
+		}
+		if cur.MinutesAsks == m.MinutesAsks || !quietMinutes(cur) {
 			cur.MinutesQuiet = 0
 		}
-		if modelTitle != "" && cur.AITitleFrom != "summary" && cur.AITitleFrom != "minutes" {
-			cur.AITitle, cur.AITitleFrom = modelTitle, "minutes"
+		if made.title != "" && cur.AITitleFrom != "summary" && cur.AITitleFrom != "minutes" {
+			cur.AITitle, cur.AITitleFrom = made.title, "minutes"
 		}
-		cur.Updated = generatedAt
+		cur.Updated = doc.GeneratedAt
 		cur.Name = deriveName(cur, s.zoneFor(cur))
 		rawMeta, err := encodeMeta(cur)
 		if err != nil {
@@ -420,11 +443,13 @@ func (s *Service) runMinutes(ctx context.Context, did kbdoc.DomainID, quiet bool
 		}, nil
 	})
 	if err != nil {
+		s.later.put(did, m, made.text, made, err, s.clock())
 		return nil, err
 	}
+	s.later.drop(did)
 
 	result := &minutesResult{ID: did, Version: doc.Version, Revision: doc.Revision, Quiet: effectiveQuiet, Minutes: doc}
-	if !effectiveQuiet && s.notify.OnMinutesWritten != nil {
+	if settled && !effectiveQuiet && s.notify.OnMinutesWritten != nil { // else the ones made again are told
 		s.notify.OnMinutesWritten(ctx, MinutesWrittenEvent{ID: did, Revision: doc.Revision, Version: doc.Version})
 	}
 	return result, nil
@@ -450,7 +475,11 @@ func (s *Service) completeJSON(ctx context.Context, purpose, system, user string
 }
 
 // recordMinutesFailure applies the legacy failure counters and state plan.
-func (s *Service) recordMinutesFailure(ctx context.Context, did kbdoc.DomainID, err error) (*minutesResult, error) {
+func (s *Service) recordMinutesFailure(ctx context.Context, did kbdoc.DomainID, m *Meta, err error) (*minutesResult, error) {
+	if errors.Is(err, ErrModelFailed) {
+		s.later.put(did, m, "", nil, err, s.clock())
+		return nil, err
+	}
 	if isModelOutage(err) || errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
 		return nil, err
 	}
@@ -458,6 +487,13 @@ func (s *Service) recordMinutesFailure(ctx context.Context, did kbdoc.DomainID, 
 	reason, timeout := classifyMinutesError(err)
 	becameFailed := false
 	_, commitErr := s.commitMeta(ctx, did, func(cur *Meta) {
+		becameFailed = false
+		if cur.Revision != m.Revision {
+			return // the older text's failure says nothing about the new one
+		}
+		if cur.MinutesFailRev != cur.Revision { // each text has its own tries
+			cur.MinutesFails, cur.MinutesTimeouts = 0, 0
+		}
 		prevState := cur.MinutesState
 		cur.MinutesFailRev = cur.Revision
 		cur.MinutesFailReason = reason
@@ -475,7 +511,7 @@ func (s *Service) recordMinutesFailure(ctx context.Context, did kbdoc.DomainID, 
 	}
 	if becameFailed && s.notify.OnMinutesFailed != nil {
 		if m, _, _, lerr := s.loadMeta(ctx, did); lerr == nil {
-			s.notify.OnMinutesFailed(ctx, MinutesFailedEvent{ID: did, Revision: m.Revision, Reason: reason})
+			s.notify.OnMinutesFailed(ctx, MinutesFailedEvent{ID: did, Revision: m.Revision, Asks: m.MinutesAsks, Reason: reason})
 		}
 	}
 	return nil, err
@@ -568,6 +604,9 @@ var (
 	ErrModelTruncated   = errors.New("model answer truncated")
 	ErrModelRefused     = errors.New("model refused")
 	ErrModelNoObject    = errors.New("model returned no object")
+	// ErrModelFailed: the call failed on the way (the provider's error, no connection, the host's settings or database
+	// out of reach). Nobody knows whether the recording has a part in it, so it never counts against the recording.
+	ErrModelFailed = errors.New("model call failed")
 )
 
 // wrapModelError maps a raw adapter error onto the classified sentinels when
@@ -576,19 +615,14 @@ func wrapModelError(err error) error {
 	if err == nil {
 		return nil
 	}
-	msg := strings.ToLower(err.Error())
-	switch {
-	case errors.Is(err, ErrModelTimeout), strings.Contains(msg, "deadline exceeded"), strings.Contains(msg, "timeout"):
-		return fmt.Errorf("%w: %v", ErrModelTimeout, err)
-	case errors.Is(err, ErrModelTruncated), strings.Contains(msg, "truncated"):
-		return fmt.Errorf("%w: %v", ErrModelTruncated, err)
-	case errors.Is(err, ErrModelRefused), strings.Contains(msg, "refused"):
-		return fmt.Errorf("%w: %v", ErrModelRefused, err)
-	case errors.Is(err, ErrModelPaused), strings.Contains(msg, "paused"):
-		return fmt.Errorf("%w: %v", ErrModelPaused, err)
-	case errors.Is(err, ErrModelUnavailable), strings.Contains(msg, "unavailable"), strings.Contains(msg, "503"):
-		return fmt.Errorf("%w: %v", ErrModelUnavailable, err)
-	default:
-		return err
+	for _, class := range []error{ErrModelTimeout, ErrModelTruncated, ErrModelRefused, ErrModelNoObject, ErrModelPaused,
+		ErrModelUnavailable, ErrModelFailed, context.Canceled} {
+		if errors.Is(err, class) {
+			return err
+		}
 	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("%w: %w", ErrModelTimeout, err)
+	}
+	return fmt.Errorf("%w: %w", ErrModelFailed, err)
 }

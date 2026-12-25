@@ -43,8 +43,10 @@ import {
   setCachedTaskList,
   shouldContinueTaskPaging,
   subscribeTaskCache,
+  taskActivityTime,
   taskCompositeKey,
   taskListApiFilter,
+  taskScopeLabel,
   taskStatusLabel,
   tasksSearchOnHub,
   taskPhaseTone,
@@ -183,6 +185,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
   const [newNotes, setNewNotes] = useState("");
   const [creating, setCreating] = useState(false);
   const [viewMode, setViewMode] = useState<TasksViewMode>(readTasksViewPref);
+  const [detailRevealTick, setDetailRevealTick] = useState(0);
   const quickInputRef = useRef<HTMLInputElement>(null);
   const quickCreateRetry = useRef<TaskCreateRetry>({});
   const fullCreateRetry = useRef<TaskCreateRetry>({});
@@ -503,6 +506,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
   );
 
   const selectTask = useCallback((task: TaskSummary) => {
+    setDetailRevealTick((n) => n + 1);
     navigate({
       name: "tasks",
       id: task.id,
@@ -511,6 +515,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
   }, []);
 
   const selectTaskById = useCallback((id: string, manager?: string) => {
+    setDetailRevealTick((n) => n + 1);
     const resolvedManager = manager?.trim() || listManager;
     navigate({
       name: "tasks",
@@ -520,6 +525,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
   }, [listManager]);
 
   const openStandaloneTask = useCallback((id: string, manager?: string) => {
+    setDetailRevealTick((n) => n + 1);
     const resolvedManager = manager?.trim() || listManager;
     navigate({
       name: "tasks",
@@ -530,6 +536,15 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
   }, [listManager]);
 
   const selectedKey = selectedId ? taskCompositeKey(detailManager, selectedId) : undefined;
+  const selectedSummary = useMemo(
+    () => (selectedId ? tasks.find((item) => taskCompositeKey(item.manager || detailManager, item.id) === selectedKey) : undefined),
+    [selectedId, tasks, detailManager, selectedKey],
+  );
+  const selectedPreferDetail = Boolean(
+    selectedSummary &&
+    !isTerminalTaskPhase(selectedSummary.phase) &&
+    (selectedSummary.ask_pending || parseCoreTaskPhase(selectedSummary.phase) === "pending_review"),
+  );
   const showListPane = !isStandaloneDetail && (!narrow || !selectedId);
   const showDetailPane = !narrow || Boolean(selectedId);
   const showBasicSplitter = !narrow && showListPane && showDetailPane && !isRailCollapsed;
@@ -630,6 +645,8 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
       railCollapsed={isStandaloneDetail ? false : isRailCollapsed}
       onToggleRail={!narrow && !isStandaloneDetail ? rail.toggle : undefined}
       panes={panes}
+      preferDetailWhileLoading={selectedPreferDetail}
+      detailRevealTick={detailRevealTick}
     />
   ) : (
     detailPlaceholderElement
@@ -845,6 +862,8 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
                         const isTerminal = isTerminalTaskPhase(task.phase);
                         const statusTone = isTerminal ? "muted" : taskPhaseTone(task.phase);
                         const statusText = taskStatusLabel(task);
+                        const scopeLabel = taskScopeLabel(task);
+                        const activityTime = taskActivityTime(task);
                         const rawWaitText = waitSummary(task);
                         const waitText = rawWaitText && rawWaitText !== statusText ? rawWaitText : "";
                         const cachedDetail = getCachedTaskDetail(task.manager, task.id);
@@ -871,10 +890,11 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
                             >
                               <TaskListRowContent
                                 title={task.title}
-                                timeText={ago(task.updated_at) || formatDate(task.updated_at)}
+                                timeText={ago(activityTime) || formatDate(activityTime)}
                                 statusText={statusText}
                                 statusTone={statusTone}
                                 phase={typeof parsedPhase === "string" ? parsedPhase : "unknown"}
+                                scopeLabel={scopeLabel}
                                 waitText={waitText || undefined}
                                 agentCountText={agentCount > 0 ? t("tasks-core.agent_count", { count: agentCount }) : undefined}
                                 managerLabel={managerLabel || undefined}

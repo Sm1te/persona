@@ -280,6 +280,11 @@ if args == ['tool', 'dist', 'list']:
                 self.assertEqual(entry["binary_sha256"], hashlib.sha256(unpacked).hexdigest())
         commands = [json.loads(line) for line in self.trace.read_text().splitlines()]
         self.assertFalse(any("test" in args or "vet" in args for _, args in commands))
+        go_builds = [args for program, args in commands if program == "go" and args[:1] == ["build"]]
+        self.assertTrue(go_builds)
+        for args in go_builds:
+            flags = args[args.index("-ldflags") + 1]
+            self.assertIn(f"-X main.commitTime={selected['updated_at']}", flags)
         self.git("branch", "-m", "other")
         with self.assertRaisesRegex(ValueError, "project main branch"):
             webdev.resolve({"work": str(resolve_work)})
@@ -450,7 +455,8 @@ if args == ['tool', 'dist', 'list']:
             elapsed = 0.75
             progress.add_bytes(100)
             self.assertEqual(events[-1]["bytes_per_second"], 400)
-            self.assertNotIn("percent", events[-1])
+            self.assertEqual(events[-1]["percent"], 0)
+            self.assertNotIn("bytes_total", events[-1])
             elapsed = 1.5
             progress.emit()
             self.assertEqual(events[-1]["bytes_per_second"], 260)
@@ -458,6 +464,94 @@ if args == ['tool', 'dist', 'list']:
         self.assertEqual(events[-1]["elapsed_seconds"], 1)
         self.assertNotIn("bytes_done", events[-1])
         self.assertNotIn("item_total", events[-1])
+
+    def test_database_dump_progress_uses_previous_snapshot_and_caps_at_99(self):
+        request = self.history_fixture()
+        request["config"]["backup"]["extra_databases"] = ["fixture-extra"]
+        store = Path(request["runtime"]) / "update/development-backups"
+        old_size = 1000
+        new_size = 3000
+
+        def old_dump(target, env, progress, before):
+            target.write_bytes(b"x" * old_size)
+            return old_size
+
+        with patch.object(webdev, "dump_database", side_effect=old_dump):
+            first = webdev.snapshot(request)
+
+        # Newer damaged, incomplete and database-count-mismatched directories
+        # must not become the byte estimate.
+        broken = store / "snapshot-999999999999999-ffffffffffff"
+        broken.mkdir()
+        (broken / "manifest.json").write_text("{broken")
+
+        def copy_manifest(source, name):
+            destination = store / name
+            shutil.copytree(source, destination)
+            manifest = json.loads((destination / "manifest.json").read_text())
+            manifest["id"] = name
+            (destination / "manifest.json").write_text(json.dumps(manifest))
+            return destination, manifest
+
+        incomplete, _ = copy_manifest(store / first["id"], "snapshot-999999999999998-ffffffffffff")
+        (incomplete / "database-1.dump").unlink()
+
+        mismatched, manifest = copy_manifest(store / first["id"], "snapshot-999999999999997-ffffffffffff")
+        manifest["databases"] = 1
+        del manifest["files"]["database-1.dump"]
+        (mismatched / "manifest.json").write_text(json.dumps(manifest))
+        (mismatched / "database-1.dump").unlink()
+
+        events = []
+
+        def growing_dump(target, env, progress, before):
+            progress.update(force=True, bytes_done=before + old_size // 2)
+            progress.update(force=True, bytes_done=before + new_size)
+            target.write_bytes(b"x" * new_size)
+            return new_size
+
+        with patch.object(webdev, "dump_database", side_effect=growing_dump):
+            webdev.snapshot(request, webdev.Progress("backing_up", events.append))
+
+        dump_events = [event for event in events if event["step"] == "database_dump"]
+        self.assertTrue(dump_events)
+        self.assertEqual(dump_events[0]["bytes_total"], 2 * old_size)
+        self.assertEqual(dump_events[0]["percent"], 0)
+        self.assertTrue(any(event.get("percent") == 25 for event in dump_events))
+        self.assertTrue(any(event.get("percent") == 99 and event["item_done"] < event["item_total"]
+                              for event in dump_events))
+        final = dump_events[-1]
+        self.assertEqual((final["item_done"], final["item_total"]), (2, 2))
+        self.assertEqual(final["bytes_done"], 2 * new_size)
+        self.assertEqual(final["bytes_total"], 2 * new_size)
+        self.assertEqual(final["percent"], 100)
+
+    def test_database_dump_progress_without_history_uses_item_count(self):
+        request = self.history_fixture()
+        request["config"]["backup"]["extra_databases"] = ["fixture-extra"]
+        events = []
+        sizes = iter((100, 200))
+
+        def dump(target, env, progress, before):
+            size = next(sizes)
+            progress.update(force=True, bytes_done=before + size)
+            target.write_bytes(b"x" * size)
+            return size
+
+        with patch.object(webdev, "dump_database", side_effect=dump):
+            webdev.snapshot(request, webdev.Progress("backing_up", events.append))
+
+        dump_events = [event for event in events if event["step"] == "database_dump"]
+        self.assertTrue(dump_events)
+        self.assertNotIn("bytes_total", dump_events[0])
+        self.assertEqual(dump_events[0]["percent"], 0)
+        self.assertTrue(any(event["item_done"] == 1 and event["percent"] == 50 and
+                            "bytes_total" not in event for event in dump_events))
+        final = dump_events[-1]
+        self.assertEqual((final["item_done"], final["item_total"]), (2, 2))
+        self.assertEqual(final["bytes_done"], 300)
+        self.assertEqual(final["bytes_total"], 300)
+        self.assertEqual(final["percent"], 100)
 
     def wait_file(self, path, process):
         deadline = time.monotonic() + 10
@@ -770,7 +864,12 @@ pathlib.Path({str(resumed)!r}).touch()
             "future-feature/large-file", "unknown.json", "docker/unrelated/state",
             "controlled-upgrade/attempt.json", "managers/assistant/controlled-upgrade/attempt.json",
             "assistant-m-added-feature/unrelated", "tracks-m-abcdex/unrelated",
-            "extensions/cache/packages/cached", "extensions/run/worker/state", "data/.search/index",
+            "extensions/cache/packages/cached", "extensions/run/worker/state",
+            "extensions/machine-tools/openxhs/ffmpeg/bin/meta",
+            "plugins/machine-tools/openxhs/ffmpeg/bin/meta",
+            "managers/assistant/extensions/machine-tools/openxhs/ffmpeg/bin/meta",
+            "managers/assistant/plugins/machine-tools/openxhs/ffmpeg/bin/meta",
+            "data/.search/index",
             "managers/assistant/cache/remote-images/image", "managers/assistant/manager.log",
             "managers/assistant/.manager-update.lock", "data/.lock", "data/.heavy-disk.lock",
             "managers/m-0a1b2c/node-attach.sock.run", "managers/m-0a1b2c/node.sock", "managers/m-0a1b2c/runtime.sock",
@@ -787,6 +886,23 @@ pathlib.Path({str(resumed)!r}).touch()
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("out of scope")
         (runtime / "uploads/image").write_text("stored upload")
+        # External host-tool symlinks inside extensions/machine-tools/ (and legacy/manager variants)
+        # must be pruned without failing archive symlink containment validation, while downloaded
+        # tools under extensions/tools/ (including names starting with "machine-") remain archived.
+        host_tool = self.root / "host-ffmpeg"
+        host_tool.write_text("#!/bin/sh\necho ffmpeg\n")
+        for rel_link in (
+            "extensions/machine-tools/openxhs/ffmpeg/bin/ffmpeg",
+            "plugins/machine-tools/openxhs/ffmpeg/bin/ffmpeg",
+            "managers/assistant/extensions/machine-tools/openxhs/ffmpeg/bin/ffmpeg",
+            "managers/assistant/plugins/machine-tools/openxhs/ffmpeg/bin/ffmpeg",
+        ):
+            link_path = runtime / rel_link
+            link_path.parent.mkdir(parents=True, exist_ok=True)
+            link_path.symlink_to(host_tool)
+        downloaded_machine_tool = runtime / "extensions/tools/demo/machine-vision-0123456789ab/pkg/bin/machine-vision"
+        downloaded_machine_tool.parent.mkdir(parents=True, exist_ok=True)
+        downloaded_machine_tool.write_text("downloaded tool")
         store = runtime / "uploads/snapshots"
         store.chmod(0o700)
         request["config"]["backup"]["directory"] = str(store)
@@ -815,14 +931,26 @@ pathlib.Path({str(resumed)!r}).touch()
         with tarfile.open(snapshot / "files.tar.gz") as archive:
             names = set(archive.getnames())
             self.assertEqual(archive.extractfile("root-0/uploads/image").read(), b"stored upload")
+            self.assertEqual(
+                archive.extractfile("root-0/extensions/tools/demo/machine-vision-0123456789ab/pkg/bin/machine-vision").read(),
+                b"downloaded tool",
+            )
         for name in excluded:
             self.assertNotIn("root-0/" + name, names)
+        for rel_link in (
+            "extensions/machine-tools/openxhs/ffmpeg/bin/ffmpeg",
+            "plugins/machine-tools/openxhs/ffmpeg/bin/ffmpeg",
+            "managers/assistant/extensions/machine-tools/openxhs/ffmpeg/bin/ffmpeg",
+            "managers/assistant/plugins/machine-tools/openxhs/ffmpeg/bin/ffmpeg",
+        ):
+            self.assertNotIn("root-0/" + rel_link, names)
         self.assertNotIn("root-0/uploads/snapshots", names)
 
     def test_backup_scope_browses_one_level_and_explains_effective_rules(self):
         request = self.history_fixture()
         runtime = Path(request["runtime"])
         files = ("extensions/installed/example.json", "extensions/cache/package",
+                 "extensions/machine-tools/openxhs/ffmpeg/bin/placeholder",
                  "task-workspaces/task/pack", "new-workspace/note", "docker/db-password",
                  "docker/unrelated/state", "data/.search/index", "uploads/terminal/paste",
                  "data/outbound_compose.jsonl", "data/outbound_compose.jsonl.1",
@@ -873,9 +1001,11 @@ pathlib.Path({str(resumed)!r}).touch()
             self.assertIn("excluded", root["new-workspace"]["purpose"])
 
             _, extensions = browse("extensions")
-            self.assertEqual(set(extensions), {"cache", "installed"})
+            self.assertEqual(set(extensions), {"cache", "installed", "machine-tools"})
             self.assertFalse(extensions["cache"]["included"])
             self.assertEqual(extensions["cache"]["purpose_key"], "extension_cache")
+            self.assertFalse(extensions["machine-tools"]["included"])
+            self.assertEqual(extensions["machine-tools"]["purpose_key"], "extension_machine_tools")
             self.assertTrue(extensions["installed"]["included"])
             self.assertEqual(extensions["installed"]["purpose_key"], "extensions")
             data_entries = browse("data")[1]
@@ -1124,6 +1254,7 @@ pathlib.Path({str(resumed)!r}).touch()
             work = self.root / layout
             work.mkdir()
             out = webdev.prepare_backup(dict(request, backup_id=receipt["id"], work=str(work), candidate=None))
+            self.assertEqual(out["backup_policy_version"], webdev.BACKUP_POLICY_VERSION)
             self.assertEqual(gzip.decompress((Path(out["artifacts"]) / "personad-linux-amd64.gz").read_bytes()), original)
 
     def test_builtin_quiesce_custom_directory_and_retention(self):

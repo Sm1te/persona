@@ -190,10 +190,10 @@ func (h *Manager) imessageStaysBuiltin(old *extension.Extension) bool {
 }
 
 // voiceStaysBuiltin says whether the built-in voice extension has something its official package cannot take over,
-// so no upgrade is offered and the hub keeps the built-in (#16264): a quota gateway's or Volcengine Speech's upstream
-// (#1229), which only the built-in is given (voiceSpec), or a computer to archive calls on, which the package's first
-// version does not write. A
-// verified successor is past that choice: upgrading it again is the package's own update.
+// so no upgrade is offered and the hub keeps the built-in (#16264): a quota gateway's, Volcengine Speech's or
+// DeepSeek Speech's derived upstream (#1229), which only the built-in is given (voiceSpec), or a computer to archive
+// calls on, whose machine files routes stay closed to extension tokens until a bounded archive capability ships.
+// A verified successor is past that choice: upgrading it again is the package's own update.
 func (ps *extensions) voiceStaysBuiltin(ctx context.Context, old *extension.Extension) bool {
 	if !ps.isVoice(old) {
 		return false

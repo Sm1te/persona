@@ -19,6 +19,9 @@
 
 | Item | Priority | Kind | Server | Web | iOS | Android | Harmony |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| [orca-bot-rows](#orca-bot-rows) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `shipped` | `gap` |
+| [reply-visualizations](#reply-visualizations) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `shipped` | `gap` |
+| [rewind-any-point](#rewind-any-point) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `gap` | `gap` |
 | [selective-background-unread](#selective-background-unread) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `experiment` |
 | [extension-page-uploads](#extension-page-uploads) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `experiment` |
 | [extension-side-panel](#extension-side-panel) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `experiment` |
@@ -63,6 +66,7 @@
 | [machine-remove](#machine-remove) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
 | [assistant-conversation-delete](#assistant-conversation-delete) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
 | [extension-hosted-connectors](#extension-hosted-connectors) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
+| [machine-op-guard-switch](#machine-op-guard-switch) | `P2` | `feature` | `shipped` | `gap` | `gap` | `gap` | `gap` |
 | [model-names-and-reply-model](#model-names-and-reply-model) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
 | [model-inheritance-catalog](#model-inheritance-catalog) | `P2` | `api-migration` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
 | [model-override-reset-restore](#model-override-reset-restore) | `P2` | `api-migration` | `shipped` | `gap` | `shipped` | `shipped` | `shipped` |
@@ -91,6 +95,69 @@
 | [queued-model-change](#queued-model-change) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
 
 ## Item profiles
+
+### orca-bot-rows
+
+**Title:** Say on a bot's row what it is doing and needs, and open its own chat · **Priority:** `P2` · **Kind:** `feature`
+
+1. **Client changes** (`feature`):
+   - Read `bot` of a personal Agent's row as the server sends it (docs/protocol/protocol.md, "An Orca bot's row"). Never work out a status or a count.
+   - Say on the row what matters now, the newest question first.
+   - Open `machineId` and `sessionId` as that computer's ordinary Agent chat. Without a `sessionId`, open the row's own messages as before.
+2. **Impact**: People see which of their bots works, waits for them or cannot be reached, and answer it in its own chat, with its approvals, questions, stop, model and images.
+3. **Rollout**: Rows of an older server have no `bot` and read as before. Clients without the change ignore it.
+4. **Client status**:
+   - **Server** (`shipped`): Rows are made from the roster the manager read last, so a list asks no computer.
+   - **Web** (`shipped`): The sidebar and the page `/a` (#41197). An old link to a bot turns into its chat.
+   - **iOS** (`gap`): In work: #41199.
+   - **Android** (`shipped`): A Bots section on top of the Agents list (#41195). It starts hidden (Settings › Appearance › Interface layout).
+   - **Harmony** (`gap`): No Bots list yet; lists personal Agent rows in the Personal Agents sheet and opens their own messages without reading `bot`.
+5. **Exit bar**: Every client says the status, shows the newest question and opens the bot's own chat.
+6. **Evidence**:
+   - Issues: [#41188](https://github.com/nwverse/persona/issues/41188)
+   - Paths: `server/internal/agents/bot_row.go`, `server/internal/extmgr/orcabots_rows.go`, `server/internal/node/agentexec/termhost/orcahost/roster.go`, `spec/fixtures/agent-bots/rows.json`
+
+### reply-visualizations
+
+**Title:** Draw HTML visualization pages in a reply · **Priority:** `P2` · **Kind:** `feature`
+
+1. **Client changes** (`feature`):
+   - Declare `visualizations` in the hello and item reads (docs/protocol/protocol.md, "Pages in a reply (`visualizations`)").
+   - Render `visualization` items inline (and full screen) by loading HTML from `session.visualization` in a sandbox with the app's theme tokens.
+   - Keep the page's title with a retry state when unavailable, and name pages in copied, forwarded or exported text.
+2. **Impact**: People see interactive charts, diagrams and tables from Codex, `::persona-visual` and Orca chats directly in the reply instead of a worded fallback.
+3. **Rollout**: Clients that do not declare `visualizations` receive a worded sentence naming each page at the end of the reply.
+4. **Client status**:
+   - **Server** (`shipped`): Parses Codex visualize, `::persona-visual` and Orca `::orca-visual` (#41194, #41414, #41558), serves sandboxed pages with theme tokens and names pages in words for clients without `visualizations`.
+   - **Web** (`shipped`): Draws `VisualizationCard` inline with theme tokens and chart colors (#10321, #41414).
+   - **iOS** (`gap`): Tracked in #41217; receives the worded fallback until the client declares `visualizations`.
+   - **Android** (`shipped`): Renders `ReplyPageCard` and `ReplyHtmlPage` inline and full screen on phones and tablets (#41216, #41501, #41556, #41602); Space Pro declares nothing and receives the worded fallback.
+   - **Harmony** (`gap`): Draws no pages of replies yet; `AgentEvents.ts` shows a labelled receipt only, without fetching or rendering HTML.
+5. **Exit bar**: Every client declares `visualizations` and renders reply HTML pages inline and full screen in a sandbox with app theme tokens.
+6. **Evidence**:
+   - Issues: [#41194](https://github.com/nwverse/persona/issues/41194), [#41216](https://github.com/nwverse/persona/issues/41216), [#41217](https://github.com/nwverse/persona/issues/41217)
+   - Paths: `server/internal/transcript/orca_visual.go`, `server/internal/node/agentexec/termhost/orcahost/visual.go`, `server/internal/hub/transcripttext/draws.go`, `web/src/views/chat/VisualizationCard.tsx`, `android/feature/chat/src/main/kotlin/persona/feature/chat/ReplyPageCard.kt`, `android/feature/settings/src/main/kotlin/persona/feature/settings/ReplyHtmlPage.kt`, `harmony/entry/src/main/ets/core/AgentEvents.ts`
+
+### rewind-any-point
+
+**Title:** Rewind a Persona conversation to any turn or reply · **Priority:** `P2` · **Kind:** `feature`
+
+1. **Client changes** (`feature`):
+   - Read capabilities.rewind_any_point and replay spec/fixtures/rewind-edit/rewind_points.json beside eligibility.json.
+   - Offer rewind on every turn and reply, with a preview before confirming, a new check when the conversation moves on meanwhile, and Stop and rewind on a running turn. (The server also takes a single tool step; no client offers one.)
+   - Add the list of turns, and Rewind to before this turn under a refused turn, whose confirmation leads to the list.
+2. **Impact**: A conversation whose turns are refused can be brought back from any point, not only from a message the owner typed.
+3. **Rollout**: Clients without the change keep rewinding the owner's own messages of an idle conversation.
+4. **Client status**:
+   - **Server** (`shipped`): Claude Code conversations. Codex and Antigravity do not advertise the capability yet.
+   - **Web** (`shipped`): List, confirmation, message menus and the refusal's action. The list's menu entry and the button on messages nobody typed start hidden (Interface Layout).
+   - **iOS** (`gap`): Keeps the eligibility.json rule.
+   - **Android** (`gap`): Keeps the eligibility.json rule.
+   - **Harmony** (`gap`): Keeps the eligibility.json rule.
+5. **Exit bar**: Every client replays rewind_points.json.
+6. **Evidence**:
+   - Issues: [#40310](https://github.com/nwverse/persona/issues/40310)
+   - Paths: `server/internal/transcript/rewind_point.go`, `server/internal/node/assistant_rewind.go`, `web/src/lib/rewind-points.ts`, `web/src/pages/rewind/RewindPicker.tsx`, `spec/fixtures/rewind-edit/rewind_points.json`
 
 ### selective-background-unread
 
@@ -988,6 +1055,26 @@
    - Issues: [#24928](https://github.com/nwverse/persona/issues/24928), [#25439](https://github.com/nwverse/persona/issues/25439), [#28917](https://github.com/nwverse/persona/issues/28917)
    - Paths: `server/internal/extmgr/connectors_list.go`, `server/internal/extmgr/extension_ui.go`, `server/internal/extension/ui.go`, `web/src/lib/extension-ui.ts`, `web/src/views/settings/NativeExtensionUI.tsx`, `apple/Persona/Views/Settings/ConnectorsViews.swift`, `apple/Persona/Views/Settings/ExtensionsViews.swift`, `apple/Persona/Views/Settings/ExtensionUIModel.swift`, `apple/Persona/Views/Settings/ExtensionComponents.swift`, `apple/Persona/App/ExtensionSystemPresentation.swift`, `apple/Packages/PersonaIntegrations/Sources/PersonaIntegrations/IntegrationsClient.swift`, `harmony/entry/src/main/ets/core/IntegrationsV2.ts`, `harmony/entry/src/main/ets/components/IntegrationsV2Page.ets`, `harmony/entry/src/main/ets/core/ExtensionLinks.ts`, `android/feature/settings/src/main/kotlin/persona/feature/settings/IntegrationsState.kt`, `android/feature/settings/src/main/kotlin/persona/feature/settings/ExtensionUiScreen.kt`, `docs/extensions/extensions.md`
 
+### machine-op-guard-switch
+
+**Title:** Per-machine switch for the 1Password CLI guard · **Priority:** `P2` · **Kind:** `feature`
+
+1. **Client changes** (`feature`):
+   - Show the switch per computer from `GET /api/v1/machines/{mid}/op-guard` and change it with `PUT {"on"}`, on by default, with the risk of turning it off in its footer.
+   - Hide the switch when the hub answers 404 (a hub older than the route).
+2. **Impact**: An owner at their desk can let Agents run the 1Password CLI and approve it themselves, while unattended computers keep the guard.
+3. **Rollout**: Additive route and node.configure field; a hub or node that never says keeps the guard on, and the assistant can already change it through `persona_settings` with a phone card.
+4. **Client status**:
+   - **Server** (`shipped`): `devices/op_guard.go` keeps the switch and sends `node.configure op_guard`; `node/secgate/op_guard.go` applies it to the environment, the PATH shim and the PreToolUse gate; `hub/httpauth/self_settings_opguard.go` adds `agents.op_guard`.
+   - **Web** (`gap`): No settings row yet; the switch is reachable through the API and the assistant's `persona_settings`.
+   - **iOS** (`gap`): No settings row yet; the switch is reachable through the API and the assistant's `persona_settings`.
+   - **Android** (`gap`): No settings row yet; the switch is reachable through the API and the assistant's `persona_settings`.
+   - **Harmony** (`gap`): No settings row yet; the switch is reachable through the API and the assistant's `persona_settings`.
+5. **Exit bar**: Every client with machine settings shows the switch for each computer, reads and writes the route, and hides it on a hub without the route.
+6. **Evidence**:
+   - Issues: [#25340](https://github.com/nwverse/persona/issues/25340)
+   - Paths: `server/internal/devices/op_guard.go`, `server/internal/node/secgate/op_guard.go`, `server/internal/hub/httpauth/self_settings_opguard.go`, `docs/extensions/secret-providers.md`
+
 ### model-names-and-reply-model
 
 **Title:** Friendly model names, the answering model on each reply, and switches that are no message · **Priority:** `P2` · **Kind:** `feature`
@@ -995,6 +1082,7 @@
 1. **Client changes** (`feature`):
    - Name models through the shared formatter checked against `spec/fixtures/model-names`; the composer button and lists name the model picked, never the gateway's echo.
    - Under each reply, name the model that answered; its exact reported id and a copy button one tap away; say plainly when it is not the model picked.
+   - Compare each reply with its own optional `turn_model` before using the session request or switch history. A dedicated supervision turn leaves the next message’s pick intact.
    - Draw a `model_switch` notice as "Switched to ..." on the next reply instead of a user message; keep the thinking effort across a switch where the model takes it.
 2. **Impact**: People choose and read models by name, see which model actually answered, and never see a switch as a message they did not type.
 3. **Rollout**: The new `model_switch` notice field is optional; older clients show it as a notice, and newer clients keep drawing an older hub's `/model` user message as before.
@@ -1006,7 +1094,7 @@
    - **Harmony** (`shipped`): The composer names the pick and each reply names the answering model, including switches and fallbacks (#26576, #31228). Node tests cover attribution. The emulator suite verified catalog discovery, handoff confirmation and refusal, then a successful pick. `ohosTest` against live `mock_hub.py` on the API 26 Mate 90 Pro emulator (#37339) passed 2/2 (`VISUAL_PASS`).
 5. **Exit bar**: Every client passes the shared model-names fixture, names the picked model on its composer, labels each reply with the model that answered (loud when it differs from the pick), and draws a switch as a marker on the next reply.
 6. **Evidence**:
-   - Issues: [#26534](https://github.com/nwverse/persona/issues/26534), [#26575](https://github.com/nwverse/persona/issues/26575), [#26576](https://github.com/nwverse/persona/issues/26576), [#31884](https://github.com/nwverse/persona/issues/31884), [#31228](https://github.com/nwverse/persona/issues/31228), [#37339](https://github.com/nwverse/persona/issues/37339)
+   - Issues: [#26534](https://github.com/nwverse/persona/issues/26534), [#26575](https://github.com/nwverse/persona/issues/26575), [#26576](https://github.com/nwverse/persona/issues/26576), [#31884](https://github.com/nwverse/persona/issues/31884), [#31228](https://github.com/nwverse/persona/issues/31228), [#37339](https://github.com/nwverse/persona/issues/37339), [#40370](https://github.com/nwverse/persona/issues/40370)
    - Paths: `apple/Shared/ModelNames.swift`, `apple/Persona/Views/Chat/SessionModes.swift`, `apple/Persona/Views/Chat/ModelChange.swift`, `apple/Persona/Views/Chat/ReplyModelViews.swift`, `apple/Persona/Views/Chat/ChatView.swift`, `apple/Persona/Views/Chat/ReplyUsage.swift`, `apple/PersonaTests/ModelNamesFixtureTests.swift`, `apple/PersonaTests/ReplyModelTests.swift`, `apple/PersonaUITests/ReplyModelUITests.swift`, `harmony/entry/src/main/ets/core/ModelDisplay.ts`, `harmony/entry/src/main/ets/core/ReplyModels.ts`, `harmony/entry/src/main/ets/components/ReplyModelLabel.ets`, `harmony/entry/src/main/ets/components/AssistantModelSheet.ets`, `harmony/entry/src/main/ets/components/ComposerModelLabel.ets`, `harmony/entry/src/main/ets/models/AssistantModelSwitch.ets`, `harmony/entry/src/main/ets/models/ManagementModel.ets`, `harmony/entry/src/ohosTest/ets/test/ModelCatalogSwitchAllE2E.test.ets`, `harmony/tests/wave85-model-catalog-override-switchall-e2e.test.mjs`, `harmony/tests/reply-model.test.mjs`, `spec/fixtures/model-names/names.json`, `server/internal/modelname/modelname.go`, `server/internal/transcript/user_text.go`, `server/internal/devices/sharing.go`, `web/src/lib/model-display.ts`, `web/src/views/chat/ReplyModel.tsx`, `docs/assistant/model-config.md`
 
 ### model-inheritance-catalog

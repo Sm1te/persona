@@ -9,8 +9,9 @@ from .command_routes import normalize_command_threads
 from .connector import (AGENT_SUFFIX, AGENT_SUFFIX_LEAST, AGENT_SUFFIX_MOST, ID, Connector,
                         normalize_agent_prefix, normalize_auto_react_emoji, normalize_exclude_chats,
                         normalize_guest_ids, normalize_quoted_reply_target, normalize_retention_days)
+from .guest_rules import GuestRules
 from .hooks import Hooks
-from .routes import load_route_config
+from .routes import load_route_config, route_file_signature, routes_path
 from .store import Store
 from .wire import Peer, RpcError
 
@@ -80,6 +81,7 @@ class Plugin:
             try:
                 command_threads = normalize_command_threads(config.get("agent_command_threads"), prefix)
                 trusted_rules = normalize_agent_trusted_rules(config.get("agent_trusted_rules"), suffix=effective_suffix)
+                routes_signature = route_file_signature(routes_path(data_dir))
                 routes, chat_filters = load_route_config(data_dir, prefix)
             except ValueError as error:
                 raise RpcError(str(error), "invalid_params") from error
@@ -99,6 +101,17 @@ class Plugin:
             self.connector.auto_react_enabled = config.get("auto_react_enabled", False) is True
             self.connector.auto_react_emoji = normalize_auto_react_emoji(config.get("auto_react_emoji"))
             self.connector.mention = config.get("agent_mention", True) is not False
+            self.connector.guest_rules = GuestRules(config)
+            self.connector.guest_dm_plain = config.get("guest_dm_plain") is True
+            self.connector.guest_group_scope = config.get("guest_group_scope", "allowlist")
+            self.connector.guest_groups = normalize_guest_ids(config.get("guest_groups"))
+            excluded = config.get("guest_excluded_groups", [])
+            self.connector.guest_excluded_groups = normalize_guest_ids(excluded)
+            if self.connector.guest_group_scope == "all_except" and (
+                    not isinstance(excluded, list) or len(self.connector.guest_excluded_groups) != len(excluded)):
+                self.connector.guest_group_scope = "invalid"
+            self.connector.guest_topic_filter = any(config.get(k) for k in
+                                                     ("guest_topic_allow", "guest_topic_deny", "guest_topic_overrides"))
             self.connector.guest_dm_enabled = config.get("guest_dm_enabled", False) is True
             self.connector.guest_dm_allowed_senders = normalize_guest_ids(config.get("guest_dm_allowed_senders"))
             self.connector.guest_dm_allowed_chats = normalize_guest_ids(config.get("guest_dm_allowed_chats"))
@@ -110,6 +123,8 @@ class Plugin:
             if self.connector.hooks.replies:
                 self.connector.store.index_sent_messages()
             self.connector.private_dirs = (data_dir,)
+            if hasattr(self.connector, "_remember_routes_stat"):
+                self.connector._remember_routes_stat(routes_signature)
             self.connector.messaging = bool(os.environ.get("PERSONA_EXTENSION_SOCKET"))
             self.connector.start()
         return {"protocol": PROTOCOL, "id": self.manifest["id"], "version": self.manifest["version"], "contributes": self.manifest["contributes"]}

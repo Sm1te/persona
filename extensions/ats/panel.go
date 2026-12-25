@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -302,7 +301,7 @@ func (a *atsApp) init(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[stri
 		a.queue.UpdateConfig(c.queueConfig())
 	}
 	if a.writer == nil {
-		a.writer = NewDecisionWriter(in.Hub.URL, in.Hub.Token, in.Hub.Scopes, &http.Client{Timeout: 10 * time.Second})
+		a.writer = NewDecisionWriter(in.Hub.URL, in.Hub.Token, in.Hub.Scopes, newHubHTTPClient(10*time.Second))
 	} else {
 		a.writer.Configure(in.Hub.URL, in.Hub.Token, in.Hub.Scopes)
 	}

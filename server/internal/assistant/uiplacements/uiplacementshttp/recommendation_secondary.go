@@ -54,6 +54,8 @@ func globalSecondaryPageBuckets() []assistantwire.UIPlacementBucket {
 			Scope: "global", RegionID: "core/tasks.direction-okr",
 			Entries: []assistantwire.UIPlacementEntry{
 				web("module/task-workspace/direction-okr", pinned),
+				// Optional manual collection action; hidden until the owner opts in (#41000).
+				web("module/task-workspace/direction-okr-collection", hidden),
 			},
 		},
 		{
@@ -75,6 +77,20 @@ func globalSecondaryPageBuckets() []assistantwire.UIPlacementBucket {
 				hostedPlacement("core/tasks.handoff", pinned, "web", "harmony", "ios"),
 				web("core/tasks.watch-info", pinned),
 				web("core/tasks.role-pipeline", hidden),
+				web("core/tasks.story-diagram", hidden),
+				web("core/tasks.story-claim-link", hidden),
+				web("core/tasks.story-latest-claim", hidden),
+				web("core/tasks.story-recorded-claim", hidden),
+				web("core/tasks.story-reported-claim", hidden),
+				web("core/tasks.story-summary-change", hidden),
+				web("core/tasks.story-scene-change", hidden),
+				web("core/tasks.story-event-evidence", hidden),
+				web("core/tasks.story-history-events", hidden),
+				web("core/tasks.story-origin-event", hidden),
+				web("core/tasks.story-prior-decisions", hidden),
+				web("core/tasks.story-journey-body", hidden),
+				web("core/tasks.story-scene-journey", hidden),
+				web("core/tasks.story-shared-journey", hidden),
 			},
 		},
 		{
@@ -140,6 +156,9 @@ func globalSecondaryPageBuckets() []assistantwire.UIPlacementBucket {
 				web("core/messages.settings", pinned),
 				hostedPlacement("core/messages.collaboration-mentions", pinned, "web", "android"),
 				web("core/messages.collaboration-quarantine", pinned),
+				web("core/messages.collaboration-next-round", hidden),
+				web("core/messages.collaboration-chair-advice", hidden),
+				web("core/messages.collaboration-result-links", hidden),
 			},
 		},
 		{

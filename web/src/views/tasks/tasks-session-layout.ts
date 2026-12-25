@@ -1,9 +1,14 @@
-// The Tasks page's third pane (#30043): task tree | task detail | the selected task's Agent session. Both Tasks views
-// (Workspace and List) draw it through the shared TaskDetailView, so its fold states, its width and the Agent picked
-// for a task live here, in one place both read. The fold states and the width are kept in this browser
+// The Tasks page's detail and session panes (#30043): task tree | task detail | the selected task's Agent session. Both
+// Tasks views (Workspace and List) draw it through the shared TaskDetailView, so its fold states, its width and the Agent
+// picked for a task live here, in one place both read. The fold states and the width are kept in this browser
 // (`persona.tasksDetailFolded`, `persona.tasksSessionFolded`, `persona.tasksSessionWidth`, like the tree's
 // `persona.tasksSplitWidth`); the layout drawn is worked out from them and the room there is (`resolveTaskPanes`),
 // never written back, so a narrow window folding the detail does not change what the owner chose.
+//
+// The session fold is three-state in storage: an explicit open stores `"0"`, an explicit fold stores `"1"`, and an
+// absent or unreadable value means the product default — the session starts collapsed (#40321), so a task with no Agent
+// does not fill half the window with an empty panel. The detail fold keeps the older one-state encoding (`"1"` folded,
+// absent open) and defaults to open; the setters keep the invariant that at least one of the two panes stays open.
 import { useCallback, useLayoutEffect, useState, useSyncExternalStore, type RefObject } from "react";
 import { TASKS_SPLIT_RIGHT_MIN } from "./tasks-split-layout";
 
@@ -65,6 +70,22 @@ export function resolveTaskPanes({ narrow, room, prefs }: { narrow: boolean; roo
   return { available: true, detail: fits, session: true, detailAutoFolded: !fits, sessionWidth, sessionMax, room };
 }
 
+/**
+ * Ensures the detail pane is visible when a task needs owner verification or an ask answer in the detail view
+ * (#41235). If three panes fit in the available room, both panes stay open; if only one fits, the detail takes
+ * the room while the session folds without changing the browser's stored preference.
+ */
+export function withTaskDetailPreferred(panes: TaskPaneLayout): TaskPaneLayout {
+  if (!panes.available || panes.detail) return panes;
+  const fits = panes.room >= TASKS_DETAIL_MIN + TASKS_SESSION_MIN;
+  return {
+    ...panes,
+    detail: true,
+    session: fits,
+    detailAutoFolded: false,
+  };
+}
+
 function readFlag(key: string): boolean {
   try {
     return typeof localStorage !== "undefined" && localStorage.getItem(key) === "1";
@@ -77,6 +98,28 @@ function writeFlag(key: string, on: boolean): void {
   try {
     if (on) localStorage.setItem(key, "1");
     else localStorage.removeItem(key);
+  } catch {
+    // storage refused (private mode): the choice lasts for this page only
+  }
+}
+
+/**
+ * The session fold, with the product default of collapsed (#40321). Only an explicit `"0"` means open: `"1"` folds,
+ * while an absent key (`null`) or an unreadable store also falls back to folded, so a fresh browser shows the detail
+ * alone. Every explicit choice is written back as `"0"`/`"1"` (never removed) so it survives a reload.
+ */
+function readSessionFolded(): boolean {
+  try {
+    if (typeof localStorage === "undefined") return true;
+    return localStorage.getItem(TASKS_SESSION_FOLDED_KEY) !== "0";
+  } catch {
+    return true;
+  }
+}
+
+function writeSessionFolded(folded: boolean): void {
+  try {
+    localStorage.setItem(TASKS_SESSION_FOLDED_KEY, folded ? "1" : "0");
   } catch {
     // storage refused (private mode): the choice lasts for this page only
   }
@@ -96,13 +139,28 @@ function readWidth(): number {
 function readPrefs(): TaskPanePrefs {
   return {
     detailFolded: readFlag(TASKS_DETAIL_FOLDED_KEY),
-    sessionFolded: readFlag(TASKS_SESSION_FOLDED_KEY),
+    sessionFolded: readSessionFolded(),
     sessionWidth: readWidth(),
   };
 }
 
 let prefs: TaskPanePrefs = readPrefs();
 const prefListeners = new Set<() => void>();
+
+export type TaskPaneUserAction = "open-session" | "fold-session" | "open-detail" | "fold-detail";
+const paneActionListeners = new Set<(action: TaskPaneUserAction) => void>();
+
+function emitPaneUserAction(action: TaskPaneUserAction): void {
+  paneActionListeners.forEach((listener) => listener(action));
+}
+
+/** Subscribes to explicit user pane toggles even when storage already held that flag (e.g., yielding a per-task detail reveal). */
+export function onTaskPaneUserAction(listener: (action: TaskPaneUserAction) => void): () => void {
+  paneActionListeners.add(listener);
+  return () => {
+    paneActionListeners.delete(listener);
+  };
+}
 
 function setPrefs(next: TaskPanePrefs): void {
   if (next.detailFolded === prefs.detailFolded && next.sessionFolded === prefs.sessionFolded && next.sessionWidth === prefs.sessionWidth) return;
@@ -131,19 +189,21 @@ export function taskPanePrefs(): TaskPanePrefs {
 
 /** Folds or unfolds the detail. Unfolding it never leaves both closed: the session pane opens if it was folded. */
 export function setTaskDetailFolded(folded: boolean): void {
-  // at least one of the two stays open
+  // at least one of the two stays open; folding the detail opens the session and records that explicit open
   const sessionFolded = folded ? false : prefs.sessionFolded;
   writeFlag(TASKS_DETAIL_FOLDED_KEY, folded);
-  writeFlag(TASKS_SESSION_FOLDED_KEY, sessionFolded);
+  writeSessionFolded(sessionFolded);
   setPrefs({ ...prefs, detailFolded: folded, sessionFolded });
+  emitPaneUserAction(folded ? "fold-detail" : "open-detail");
 }
 
 /** Folds or unfolds the session pane; folding it opens the detail if that was folded. */
 export function setTaskSessionFolded(folded: boolean): void {
   const detailFolded = folded ? false : prefs.detailFolded;
-  writeFlag(TASKS_SESSION_FOLDED_KEY, folded);
+  writeSessionFolded(folded);
   writeFlag(TASKS_DETAIL_FOLDED_KEY, detailFolded);
   setPrefs({ ...prefs, sessionFolded: folded, detailFolded });
+  emitPaneUserAction(folded ? "fold-session" : "open-session");
 }
 
 /** A drag's width, drawn but not kept yet. */
@@ -170,7 +230,10 @@ export function resetTaskSessionWidth(): void {
   setPrefs({ ...prefs, sessionWidth: TASKS_SESSION_DEFAULT });
 }
 
-/** Test helper: back to a fresh browser (nothing folded, the default width) and no Agent picked for any task. */
+/**
+ * Test helper: re-read the browser's choices (call after `localStorage.clear()` for a fresh browser: detail open and the
+ * session collapsed by default, per #40321), reset the default width, and forget every Agent picked for a task.
+ */
 export function resetTaskPanesForTest(): void {
   prefs = readPrefs();
   prefListeners.forEach((listener) => listener());

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
 )
 
 const scriptKey = "sk-test-0123456789abcdefghij"
@@ -205,31 +206,27 @@ cc_fn() { echo not claude; }
 	}
 }
 
-// A launcher the shell finds as a file is reported by the probe, never run: whether the list has it as a script or
-// not (a ~/.zshrc helper still printing the name of a function since replaced by a script, a list not read yet).
-func TestProbeReportsAFileWithoutRunningIt(t *testing.T) {
+// A function that forwards to the script of its own name has the script read with what it passed, never run (#40403).
+func TestProbeReadsAForwardedScript(t *testing.T) {
 	skipPOSIXOnWindows(t, "the launcher probe in bash and zsh login shells")
-	bin := t.TempDir()
-	ran := filepath.Join(t.TempDir(), "ran")
-	writeScript(t, filepath.Join(bin, "claude-demo"), "#!/bin/sh\ntouch "+ran+"\nexec claude \"$@\"\n", 0o755)
-	defs := `export PATH="` + bin + `:$PATH"
-_claude_launchers() { printf '%-26s%-40s%s\n' claude-demo https://gw.example.com glm-5; }
-`
-	for _, shell := range []string{"bash", "zsh"} {
-		t.Run(shell, func(t *testing.T) {
-			p, ok := parseProbe(inLoginShell(t, shell, defs, probeScript("claude-demo", "--model", "m-1")))
-			if ok || p.File != filepath.Join(bin, "claude-demo") {
-				t.Fatalf("probe: %+v (%v)", p, ok)
-			}
-			if _, err := os.Stat(ran); err == nil {
-				t.Fatal("the probe ran the script")
-			}
-			// A function still runs with the stubs.
-			p, ok = parseProbe(inLoginShell(t, shell, `envcc() { env FOO=bar claude "$@"; }`+"\n", probeScript("envcc", "--model", "m-1")))
-			if !ok || p.File != "" || p.Env["FOO"] != "bar" {
-				t.Fatalf("function: %+v (%v)", p, ok)
-			}
-		})
+	home := t.TempDir()
+	_ = os.Mkdir(filepath.Join(home, "bin"), 0o700)
+	fakeexe.Write(t, filepath.Join(home, "bin", "claude"), "#!/bin/sh\nexit 0\n") // never a real one
+	fakeexe.Write(t, filepath.Join(home, "bin", "mycc"), "#!/bin/sh\ntouch \"$HOME/ran\"\nexport ANTHROPIC_MODEL=m-script\nunset CLAUDE_CONFIG_DIR\nexec claude \"$@\"\n")
+	rc := "export PATH=\"$HOME/bin:$PATH\"\nmycc() { CLAUDE_CONFIG_DIR=/p ANTHROPIC_BASE_URL=https://gw.example.com ANTHROPIC_MODEL=m-fn command mycc --fn; }\n"
+	writeFile(t, filepath.Join(home, ".bashrc"), rc)
+	writeFile(t, filepath.Join(home, ".zshrc"), rc)
+	t.Setenv("HOME", home)
+	t.Setenv("ZDOTDIR", home)
+	t.Setenv("PATH", "/usr/bin:/bin")
+	withScripts(t, nil) // the list does not have mycc: the function is what the shell runs
+	p, err := (&Node{home: home, dir: filepath.Join(home, ".persona")}).launcherProbe(context.Background(), "mycc", "--model", "m-1")
+	if err != nil || p.Agent != "claude" || !slices.Equal(p.Args, []string{"--fn"}) ||
+		p.Env["ANTHROPIC_BASE_URL"] != "https://gw.example.com" || p.Env["ANTHROPIC_MODEL"] != "m-script" || p.Env["CLAUDE_CONFIG_DIR"] != "" {
+		t.Fatalf("probe %+v (%v)", p, err)
+	}
+	if _, err := os.Stat(filepath.Join(home, "ran")); err == nil {
+		t.Error("the probe ran the script")
 	}
 }
 

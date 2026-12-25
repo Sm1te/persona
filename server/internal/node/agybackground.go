@@ -24,10 +24,6 @@ const (
 // agyBackgroundTasks is the reconciled background state owned by the leaf.
 type agyBackgroundTasks = agy.BackgroundTasks
 
-func agyBackgroundAt(steps []agyStep, conversation, dir string, brain *os.Root, now time.Time) agyBackgroundTasks {
-	return agy.BackgroundAt(steps, conversation, dir, brain, now)
-}
-
 func agyStopped(status string) bool { return agy.BackgroundStopped(status) }
 
 // agyRowExtras is what the Antigravity companion says on its rows beyond what the apps see.

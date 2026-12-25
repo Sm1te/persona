@@ -8,8 +8,8 @@ import (
 	"github.com/nwverse/persona/server/internal/agentdesc"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/screen"
 )
 
 // This file owns the pure decision / parsing cores extracted from the node's modes.go: argv flag reads, mode and
@@ -24,52 +24,12 @@ const EffortAuto = "auto"
 // ArgsCanBypass reports whether the arguments name a flag that puts bypassPermissions in the shift+tab cycle:
 // --dangerously-skip-permissions, --allow-dangerously-skip-permissions or --permission-mode bypassPermissions,
 // before a "--" (what follows it is the prompt).
-func ArgsCanBypass(args []string) bool {
-	for i, a := range args {
-		switch {
-		case a == "--":
-			return false
-		case a == "--dangerously-skip-permissions", a == "--allow-dangerously-skip-permissions", a == "--permission-mode="+proto.ModeBypass:
-			return true
-		case a == "--permission-mode" && i+1 < len(args) && args[i+1] == proto.ModeBypass:
-			return true
-		}
-	}
-	return false
-}
+func ArgsCanBypass(args []string) bool { return claude.ArgsCanBypass(args) }
 
 // ArgsPermissionMode returns the starting permission mode passed before "--" in a process's arguments, or "".
 // Explicit --permission-mode takes precedence over --dangerously-skip-permissions; --allow-dangerously-skip-permissions
 // only enables bypass in the shift+tab cycle and does not imply starting in bypassPermissions.
-func ArgsPermissionMode(args []string) string {
-	mode := ""
-	skip := false
-	for i, a := range args {
-		switch {
-		case a == "--":
-			if mode != "" {
-				return mode
-			}
-			if skip {
-				return proto.ModeBypass
-			}
-			return ""
-		case a == "--dangerously-skip-permissions":
-			skip = true
-		case strings.HasPrefix(a, "--permission-mode="):
-			mode = strings.TrimPrefix(a, "--permission-mode=")
-		case a == "--permission-mode" && i+1 < len(args):
-			mode = args[i+1]
-		}
-	}
-	if mode != "" {
-		return mode
-	}
-	if skip {
-		return proto.ModeBypass
-	}
-	return ""
-}
+func ArgsPermissionMode(args []string) string { return claude.ArgsPermissionMode(args) }
 
 // ValidateModeEffort validates a mode / effort against the closed vocabularies the node passes (the node's
 // permissionModes and effortLevels vars, which include EffortAuto). It returns the same plain errors the node's
@@ -146,70 +106,18 @@ func codexPolicyPair(mode string) (approval, sandbox string) {
 
 // TuiFooterLines returns the lines under a real input box's bottom rule, or nil when no composer is visible. Two
 // rules alone are not enough: question and permission dialogs draw them too, and their hints are not permission modes.
-func TuiFooterLines(text string) []string {
-	if screen.ParseDialog(text) != nil {
-		return nil
-	}
-	lines := strings.Split(text, "\n")
-	var rules []int
-	for i, l := range lines {
-		if strings.HasPrefix(strings.TrimSpace(l), "──") {
-			rules = append(rules, i)
-		}
-	}
-	for r := len(rules) - 1; r >= 1; r-- {
-		end := rules[r]
-		start := rules[r-1]
-		if start+1 >= end {
-			continue
-		}
-		prompt := strings.TrimSpace(lines[start+1])
-		if strings.HasPrefix(prompt, "❯") || strings.HasPrefix(prompt, "!") {
-			return lines[end+1:]
-		}
-	}
-	return nil
-}
+func TuiFooterLines(text string) []string { return claude.TuiFooterLines(text) }
 
 // TuiComposerVisible reports whether the input box's bottom rule is visible, even when a draft or dialog hides the
 // idle hint that would identify a specific mode.
-func TuiComposerVisible(screenText string) bool {
-	return TuiFooterLines(screenText) != nil
-}
+func TuiComposerVisible(screenText string) bool { return claude.TuiComposerVisible(screenText) }
 
 // TuiPromptingScreen reports a visible composer without a recognized bypass or plan mode. Other screens, including a
 // status panel that exposes no current mode, do not override transcript evidence.
-func TuiPromptingScreen(text string) bool {
-	return TuiComposerVisible(text)
-}
+func TuiPromptingScreen(text string) bool { return claude.TuiPromptingScreen(text) }
 
 // TuiMode reads the permission mode off the TUI's footer: the lines under the input box's bottom rule.
-func TuiMode(screenText string) string {
-	footer := TuiFooterLines(screenText)
-	if len(footer) == 0 {
-		return ""
-	}
-	for _, l := range footer {
-		switch {
-		case strings.Contains(l, "accept edits on"):
-			return "acceptEdits"
-		case strings.Contains(l, "plan mode on"):
-			return "plan"
-		case strings.Contains(l, "auto mode on"):
-			return "auto"
-		case strings.Contains(l, "don't ask"):
-			return "dontAsk"
-		case strings.Contains(l, "bypass permissions on"):
-			return "bypassPermissions"
-		}
-	}
-	for _, l := range footer {
-		if strings.Contains(l, "manual mode on") || strings.Contains(l, "? for shortcuts") || strings.Contains(l, "← for agents") {
-			return "default"
-		}
-	}
-	return ""
-}
+func TuiMode(screenText string) string { return claude.TuiMode(screenText) }
 
 // TuiPromptEmpty reports whether nothing is typed in the TUI's input box (the hint text on a fresh session counts as
 // empty), so the /effort command is not appended to someone's draft.

@@ -64,6 +64,9 @@ class PersonaApp : Application() {
     /** Settings › Interface style; device-wide, kept across pairings. */
     val appearance: persona.core.designsystem.AppStyleStore by lazy { persona.core.designsystem.AppStyleStore(this) }
 
+    /** Settings › Agents › Templates (#40371); device-wide opt-in native Agent console choice, off by default. */
+    val nativeTemplates: persona.core.designsystem.NativeTemplateStore by lazy { persona.core.designsystem.NativeTemplateStore(this) }
+
     /** The GitHub star prompts (#5761); device-wide like the appearance, kept across pairings. */
     val starPrompt: persona.core.designsystem.StarPromptStore by lazy { persona.core.designsystem.StarPromptStore(this) }
 
@@ -105,6 +108,9 @@ class PersonaApp : Application() {
         super.onCreate()
         developingPersona.start()
         persona.platform.phonetools.control.PrivacySafePauseStore.initialize(this)
+        // Shared accessibility recovery: one notification for the capsule and remote control, and a watcher that
+        // distinguishes the person switching a service off from an update/restart reset.
+        persona.android.accessibility.AccessibilityRecovery.install(this)
         backgroundScope.launch { persona.platform.shortcuts.SafePauseWidget.refreshData(this@PersonaApp) }
         // The core modules' words (errors, the data repositories' state) in the shown language (docs/protocol/i18n.md).
         persona.core.contracts.CoreText.words = { it.resolve(this) }

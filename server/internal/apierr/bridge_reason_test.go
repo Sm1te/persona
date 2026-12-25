@@ -15,6 +15,7 @@ import (
 func TestOrcaBridgeRefusalsAreWordedByReason(t *testing.T) {
 	for _, tc := range []struct{ code, reason, detail string }{
 		{"runtime_away", "orca_away", ""},
+		{"runtime_away", "orca_away_page", ""},
 		{"refused", "orca_refused", "The chat is busy."},
 		{"unknown", "orca_unknown", ""},
 		{"session_gone", "orca_session_gone", ""},

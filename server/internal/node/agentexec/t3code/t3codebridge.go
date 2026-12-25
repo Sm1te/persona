@@ -89,8 +89,8 @@ var (
 	SessionTTL = "7d"
 	// ListMost is the most threads the bridge lists (newest first).
 	ListMost = 300
-	// ReadPages is the most timeline pages (of 100 items) one session.items reads.
-	ReadPages = 20
+	// readPages is the most timeline pages (of 100 items) one session.items reads.
+	readPages = 20
 )
 
 // t3codeServerState is what the T3 server writes to server-runtime.json while it runs (PersistedServerRuntimeState).
@@ -408,6 +408,7 @@ func (b *t3codeBridge) refresh(ctx context.Context) error {
 			continue
 		}
 		if c := claude[th.ThreadID]; c.session != "" { // its conversation is that Claude transcript (t3codebridge_transcripts.go)
+			row["agent"] = "claude" // The native driver is known even when the provider has a custom name.
 			row["transcript"] = c.session
 			if len(c.earlier) > 0 { // …and was the earlier ones' before (#26214)
 				row["earlier_transcripts"] = c.earlier

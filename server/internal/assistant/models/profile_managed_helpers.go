@@ -233,9 +233,82 @@ func ModelGroupProviderValue(v json.RawMessage) (string, error) {
 	return provider, nil
 }
 
+// modelGroupProviders is the provider view persona_settings uses for model_config groups. ModelProviders keeps
+// Models as the durable checked selection (the pre-catalog contract #25509); a managed gateway's ready sync catalog
+// is the full compatible universe, so it is merged into the advertised rows here without changing the checked-set
+// semantics of the Model Settings UI. The GET view always merges the catalog, including for a gateway whose durable
+// selection is empty (passthrough): there the catalog is shown as recommendations and metadata.
+func (c *Component) modelGroupProviders(ctx context.Context) []ModelProvider {
+	return c.modelGroupProvidersWithCatalog(ctx, true)
+}
+
+// modelGroupEditProviders is the provider universe for strict group edits. It matches modelGroupProviders except for
+// a managed gateway whose durable selection is empty: that empty selection means passthrough, so its synced catalog
+// stays a recommendation and is not turned into a hard allow-list. Leaving Models empty makes the background-group
+// model validator defer to generic validation, which still admits a custom or undiscovered id the gateway serves.
+// A gateway with a non-empty durable selection keeps the checked-plus-catalog strict union.
+func (c *Component) modelGroupEditProviders(ctx context.Context) []ModelProvider {
+	return c.modelGroupProvidersWithCatalog(ctx, false)
+}
+
+func (c *Component) modelGroupProvidersWithCatalog(ctx context.Context, mergeEmptySelection bool) []ModelProvider {
+	providers := c.ModelProviders(ctx)
+	stored, _ := c.StoredLaunchersKnown(ctx)
+	catalogRows := make(map[string][]proto.ProviderModel, len(stored))
+	for _, l := range stored {
+		// A persisted catalog is written only after a successful bounded sync; SyncedAt zero means it never synced.
+		if l.GatewayCatalog == nil || l.GatewayCatalog.SyncedAt.IsZero() || len(l.GatewayCatalog.Models) == 0 {
+			continue
+		}
+		rows, _ := reconcileGatewayCatalog(l, nil)
+		if len(rows) > 0 {
+			catalogRows[l.Name] = rows
+		}
+	}
+	for i := range providers {
+		name, ok := strings.CutPrefix(providers[i].ID, "launcher.")
+		if !ok {
+			continue
+		}
+		if rows, ok := catalogRows[name]; ok {
+			// Empty durable selection is passthrough. In the strict edit view do not fill it with the catalog.
+			if len(providers[i].Models) == 0 && !mergeEmptySelection {
+				continue
+			}
+			providers[i].Models = mergeProviderModelUniverse(providers[i].Models, rows)
+		}
+	}
+	return providers
+}
+
+// mergeProviderModelUniverse unions the durable checked rows with the reconciled synced catalog rows. Checked rows
+// keep their order first; catalog-only rows follow. Empty ids are dropped and exact duplicate ids collapse to one
+// row, so a model present in both lists is advertised once.
+func mergeProviderModelUniverse(selected, catalog []proto.ProviderModel) []proto.ProviderModel {
+	seen := make(map[string]struct{}, len(selected)+len(catalog))
+	out := make([]proto.ProviderModel, 0, len(selected)+len(catalog))
+	add := func(m proto.ProviderModel) {
+		if m.ID == "" {
+			return
+		}
+		if _, ok := seen[m.ID]; ok {
+			return
+		}
+		seen[m.ID] = struct{}{}
+		out = append(out, m)
+	}
+	for _, m := range selected {
+		add(m)
+	}
+	for _, m := range catalog {
+		add(m)
+	}
+	return out
+}
+
 // ModelGroupSetting is the purpose and its compatible providers as shown by persona_settings.
 func (c *Component) ModelGroupSetting(ctx context.Context, id string) (string, error) {
-	providers := c.ModelProviders(ctx)
+	providers := c.modelGroupProviders(ctx)
 	p, err := c.ModelPurpose(ctx, id, providers)
 	if err != nil {
 		return "", err

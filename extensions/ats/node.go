@@ -265,10 +265,8 @@ func (n *nodeWorker) probeLauncherModels(ctx context.Context, baseURL *url.URL, 
 	client := &http.Client{
 		Timeout:   timeout,
 		Transport: &http.Transport{DisableKeepAlives: true},
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			// 探测凭据只发送给配置的网关。
-			return http.ErrUseLastResponse
-		},
+		// Probe credentials are sent only to the configured gateway.
+		CheckRedirect: hubCheckRedirect,
 	}
 	resp, err := client.Do(req)
 	if err != nil {

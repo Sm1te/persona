@@ -79,9 +79,10 @@ nonisolated enum QuestionDockLogic {
         case plan
     }
 
-    /// A plain reason, or nil where the card keeps today's behavior (Skip where the request can be cancelled).
-    static func noSkip(kind: InteractionKind, command: Bool, canSkip: Bool) -> NoSkip? {
-        guard !canSkip else { return nil }
+    /// A plain reason, or nil where the card keeps today's behavior (Skip where the request can be cancelled, or
+    /// terminal-only cards whose blocked line already directs the user to the original terminal).
+    static func noSkip(kind: InteractionKind, command: Bool, canSkip: Bool, terminalOnly: Bool = false) -> NoSkip? {
+        guard !canSkip, !terminalOnly else { return nil }
         switch kind {
         case .screen: return command ? .permission : .terminal
         case .permission: return .permission
@@ -104,6 +105,62 @@ nonisolated enum QuestionDockLogic {
     static let scrollReopenCollapseDelta: CGFloat = 24
     /// Anti-oscillation window (seconds) ignoring layout-induced scroll shifts right after expanding or collapsing the dock.
     static let transitionGuardDuration: TimeInterval = 0.45
+}
+
+/// The decision cards already shown in each conversation (#40102). Re-entering a conversation does not pop the same
+/// unresolved cards open again. FIFO over the whole store, so both the number of conversations and cards stay bounded.
+@MainActor final class QuestionDockShownCache {
+    static let shared = QuestionDockShownCache()
+    static let defaultsKey = "questionDock.shownCards.v1"
+
+    private struct Entry: Hashable {
+        let conversation: String
+        let card: String
+    }
+
+    private let defaults: UserDefaults
+    private let capacity: Int
+    private var order: [Entry] = []
+    private var entries: Set<Entry> = []
+
+    init(defaults: UserDefaults = .standard, capacity: Int = 200) {
+        self.defaults = defaults
+        self.capacity = max(1, capacity)
+        for pair in defaults.array(forKey: Self.defaultsKey) as? [[String]] ?? [] {
+            guard pair.count == 2, !pair[0].isEmpty, !pair[1].isEmpty else { continue }
+            let entry = Entry(conversation: pair[0], card: pair[1])
+            guard entries.insert(entry).inserted else { continue }
+            order.append(entry)
+        }
+        trim()
+    }
+
+    func hasShown(_ card: String, conversation: String) -> Bool {
+        guard !card.isEmpty, !conversation.isEmpty else { return false }
+        return entries.contains(Entry(conversation: conversation, card: card))
+    }
+
+    func markShown(_ card: String, conversation: String) {
+        guard !card.isEmpty, !conversation.isEmpty else { return }
+        let entry = Entry(conversation: conversation, card: card)
+        guard entries.insert(entry).inserted else { return }
+        order.append(entry)
+        trim()
+        defaults.set(order.map { [$0.conversation, $0.card] }, forKey: Self.defaultsKey)
+    }
+
+    /// UI tests start each fresh chat run without the previous run's seen cards.
+    func forgetAll() {
+        order.removeAll()
+        entries.removeAll()
+        defaults.removeObject(forKey: Self.defaultsKey)
+    }
+
+    private func trim() {
+        while order.count > capacity {
+            entries.remove(order.removeFirst())
+        }
+    }
 }
 
 /// What the To Decide entry and its pager share in one conversation: collapsed or not, and the card shown. A class, so the
@@ -146,14 +203,60 @@ nonisolated enum QuestionDockLogic {
     private(set) var isShowingCard = false
     @ObservationIgnored private var knownIDs: [String] = []
     @ObservationIgnored private var inCall = false
+    @ObservationIgnored private var conversation = ""
+    @ObservationIgnored private var shownCache: QuestionDockShownCache?
+    /// Waits for the first non-empty sync after entering a conversation (or after its cards all go away).
+    @ObservationIgnored private var awaitingEntry = true
+    /// This entry was collapsed only because every pending card had already been shown. A new card opens it again.
+    @ObservationIgnored private var cacheCollapsed = false
     @ObservationIgnored private var transitionGuardUntil: TimeInterval = 0
     @ObservationIgnored private var lastGap: CGFloat = 0
     @ObservationIgnored private var awayDragAnchor: CGFloat? = nil
 
+    init(shownCache: QuestionDockShownCache? = nil) {
+        self.shownCache = shownCache
+    }
+
     /// Synchronizes the current card IDs from `QuestionDockSync` (outside `ChatView.body`).
-    func syncCards(_ ids: [String], inCall: Bool = false) {
+    func syncCards(_ ids: [String], inCall: Bool = false, conversation: String? = nil,
+                   cache: QuestionDockShownCache? = nil) {
+        bind(conversation: conversation, cache: cache)
         knownIDs = ids
         self.inCall = inCall
+
+        if ids.isEmpty {
+            awaitingEntry = true
+            cacheCollapsed = false
+        } else if awaitingEntry {
+            awaitingEntry = false
+            if !inCall, allShown(ids) {
+                collapseReason = .manual
+                seen = Set(ids)
+                cacheCollapsed = true
+                awayDragAnchor = nil
+                refreshVisibility()
+                return
+            }
+        } else if cacheCollapsed {
+            let fresh = ids.first { !hasShown($0) }
+            if inCall || fresh != nil {
+                collapseReason = nil
+                seen = []
+                cacheCollapsed = false
+                awayDragAnchor = nil
+                if let fresh, let at = ids.firstIndex(of: fresh) {
+                    current = fresh
+                    index = at
+                }
+            } else {
+                // Cached cards can come and go while the entry stays folded; none is new enough to open it.
+                collapseReason = .manual
+                seen = Set(ids)
+                refreshVisibility()
+                return
+            }
+        }
+
         if collapseReason != nil, !QuestionDockLogic.collapsed(ids, folded: true, seen: seen) {
             collapseReason = nil
             seen = []
@@ -162,8 +265,36 @@ nonisolated enum QuestionDockLogic {
         refreshVisibility()
     }
 
+    private func bind(conversation: String?, cache: QuestionDockShownCache?) {
+        if let conversation, conversation != self.conversation {
+            self.conversation = conversation
+            awaitingEntry = true
+            cacheCollapsed = false
+            collapseReason = nil
+            seen = []
+            current = nil
+            index = 0
+            awayDragAnchor = nil
+        }
+        if let cache {
+            shownCache = cache
+        } else if shownCache == nil, conversation != nil {
+            shownCache = .shared
+        }
+    }
+
+    private func allShown(_ ids: [String]) -> Bool {
+        !conversation.isEmpty && ids.allSatisfy { hasShown($0) }
+    }
+
+    private func hasShown(_ id: String) -> Bool {
+        shownCache?.hasShown(id, conversation: conversation) == true
+    }
+
     /// Opens the pager, on `id` when given.
     func show(_ id: String? = nil, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        awaitingEntry = false
+        cacheCollapsed = false
         collapseReason = nil
         seen = []
         if let id { current = id }
@@ -174,6 +305,8 @@ nonisolated enum QuestionDockLogic {
 
     /// Collapses it into the entry (`reason` defaults to `.manual`).
     func fold(_ ids: [String], reason: CollapseReason = .manual, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        awaitingEntry = false
+        cacheCollapsed = false
         collapseReason = reason
         seen = Set(ids)
         transitionGuardUntil = now + QuestionDockLogic.transitionGuardDuration
@@ -190,6 +323,7 @@ nonisolated enum QuestionDockLogic {
         guard ids.indices.contains(at) else { return }
         current = ids[at]
         index = at
+        if isShowingCard { rememberVisibleCard() }
     }
 
     /// Evaluates a scroll geometry update and returns an action only when the dock should auto-collapse or auto-expand.
@@ -271,6 +405,14 @@ nonisolated enum QuestionDockLogic {
     private func refreshVisibility() {
         let next = !knownIDs.isEmpty && (inCall || showing(knownIDs))
         if isShowingCard != next { isShowingCard = next }
+        if next { rememberVisibleCard() }
+    }
+
+    /// Only the card actually on screen is remembered; the others wait until paged to.
+    private func rememberVisibleCard() {
+        guard let at = QuestionDockLogic.shown(knownIDs, current: current, index: index),
+              knownIDs.indices.contains(at) else { return }
+        shownCache?.markShown(knownIDs[at], conversation: conversation)
     }
 }
 
@@ -297,6 +439,21 @@ struct DockCard: Identifiable {
     /// One of the tasks' cards, asked in its Agent's chat (not the conversation's own).
     var task = false
     var id: String { interaction.id }
+
+    /// Computes answerability, local-only mode, and blocked guidance with the same rules as `ChatView.pendingCards`
+    /// so task-sourced terminal-only and read-only cards disable answers and keep their `CardBlockedLine`.
+    @MainActor static func resolve(
+        interaction ix: Interaction,
+        session: Session?,
+        from: String? = nil,
+        task: Bool = false
+    ) -> DockCard {
+        let answerable = ix.canAnswer(session: session)
+        let localOnly = !answerable && ix.isManagerWork
+        let blocked = answerable ? nil : ix.answerBlock(session: session)
+        let enabled = answerable || localOnly || blocked == nil
+        return DockCard(interaction: ix, enabled: enabled, localOnly: localOnly, blocked: blocked, from: from, task: task)
+    }
 }
 
 /// The pager over the assistant's composer: one card at a time, the To Decide entry in the action bar opening and
@@ -363,7 +520,7 @@ struct QuestionDock: View {
             }
             // Where it stands, so a card answered elsewhere leaves the next in its place.
             .onChange(of: card.id, initial: true) { _, id in
-                state.syncCards(ids, inCall: inCall)
+                state.syncCards(ids, inCall: inCall, conversation: conversation)
                 state.current = id
                 state.index = ids.firstIndex(of: id) ?? at
             }
@@ -486,16 +643,29 @@ struct QuestionDock: View {
 extension QuestionDock {
     /// The pager's cards: the conversation's own (`own`, as the chat lists them) and then its tasks' questions and
     /// approvals, each under its task's name.
-    @MainActor static func cards(own: [DockCard], conversation: String) -> [DockCard] {
-        let store = TasksStore.shared
+    @MainActor static func cards(own: [DockCard], conversation: String,
+                                 store: TasksStore = .shared,
+                                 interactionsOf: ((TodoItem) -> [Interaction])? = nil) -> [DockCard] {
+        let interactionsOf = interactionsOf ?? { store.interactions($0) }
+        let model = AppModel.shared
+        let taskEntries = store.tasks(of: conversation).map { ($0.title, interactionsOf($0)) }
+        return mergeCards(own: own, taskEntries: taskEntries, sessionFor: { model.session($0) })
+    }
+
+    /// Merges conversation-owned cards with task-sourced cards using the same answerability and blocked-line rules.
+    @MainActor static func mergeCards(
+        own: [DockCard],
+        taskEntries: [(title: String, interactions: [Interaction])],
+        sessionFor: (SessionKey) -> Session?
+    ) -> [DockCard] {
         // A card its task's supervisor holds is not the user's to choose yet: neither listed nor counted (#38758), as on
         // the web; its Agent's own page still shows it.
         let own = own.filter { $0.interaction.answerableHere }
         var tasks: [String: DockCard] = [:]
         var items: [QuestionDockLogic.Item] = []
-        for todo in store.tasks(of: conversation) {
-            for ix in store.interactions(todo) where tasks[ix.id] == nil && ix.answerableHere {
-                tasks[ix.id] = DockCard(interaction: ix, from: todo.title, task: true)
+        for entry in taskEntries {
+            for ix in entry.interactions where tasks[ix.id] == nil && ix.answerableHere {
+                tasks[ix.id] = DockCard.resolve(interaction: ix, session: sessionFor(ix.sessionKey), from: entry.title, task: true)
                 items.append(.init(id: ix.id, createdAt: ix.createdAt))
             }
         }
