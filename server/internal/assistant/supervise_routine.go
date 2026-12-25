@@ -9,11 +9,8 @@ import (
 
 // Use the same two-minute window as the conversation relay. OwnerWork records verified direct input.
 func (limits relayTimings) recentOwnerInput(t Todo, now time.Time) bool {
-	if t.Supervision == nil {
-		return false
-	}
 	for _, a := range t.Agents {
-		if a.ReleasedAt == nil && a.DismissedAt == nil {
+		if t.Supervision != nil && a.ReleasedAt == nil && a.DismissedAt == nil {
 			if w := t.Supervision.ownerSessionWork(a.MachineID, a.SessionID); w != nil && w.Instruction != nil {
 				if age := now.Sub(w.Instruction.At); age >= 0 && age < limits.present {
 					return true
@@ -52,20 +49,22 @@ func (limits relayTimings) routineSupervisionSuppressedAt(t Todo, g superviseSig
 		t.Supervision != nil && t.Supervision.Waits != nil || includeOwnerInput && limits.recentOwnerInput(t, now)
 }
 
-// signalAgain raises g, which the watch works out anew at each pass. One the digest would drop now is not raised, and so
-// not written: a pass after its task's wait raises it. If raising it would add it to the outbox, its task counts until
-// then as one with a signal (sweepMatters).
+// signalAgain raises g, which the watch works out anew at each pass. Suppressed signals are not written;
+// only one held back solely for recent owner input keeps its task attended in sweepMatters when queueable.
 func (s *Service) signalAgain(ctx context.Context, g superviseSignal, now time.Time) {
 	if g.Kind == sigStalled || g.Kind == sigNoProgress {
 		if handled, known := s.stalledHandled(ctx, g.Todo, g.Kind, g.Session, g.Key); known && handled {
 			return
 		}
 	}
-	if s.routineSignalSuppressed(g, now) {
-		if g.askOnly = true; s.signalReplacing(nil, g) {
-			s.supervise.heldBack.Add(g.Todo)
+	if t, ok := s.todoNow(g.Todo); ok {
+		byWait := relayTimings{}.routineSupervisionSuppressedAt(t, g, time.Time{}, false) || s.ownerCardSuppressesIdle(t, g)
+		if byWait || s.relays.timings().routineSupervisionSuppressedAt(t, g, now, true) {
+			if g.askOnly = true; !byWait && s.signalReplacing(nil, g) {
+				s.supervise.heldBack.Add(g.Todo)
+			}
+			return
 		}
-		return
 	}
 	s.signal(g)
 }

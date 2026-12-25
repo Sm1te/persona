@@ -432,7 +432,7 @@ func TestSweepMattersDetectsUnattendedDespiteDroppedRoutineSignals(t *testing.T)
 		}
 	})
 
-	t.Run("recent owner input keeps pending routine signals attending the task", func(t *testing.T) {
+	t.Run("recent owner input keeps pending and held-back routine signals attending the task", func(t *testing.T) {
 		restore := assistant.SetSuperviseTimings(time.Hour, time.Hour, time.Hour)
 		defer restore()
 
@@ -451,12 +451,16 @@ func TestSweepMattersDetectsUnattendedDespiteDroppedRoutineSignals(t *testing.T)
 			{ID: "todo_owner_stalled", Title: "Owner chatting with stalled signal", Origin: "conv1", CreatedAt: old, UpdatedAt: old},
 			{ID: "todo_owner_waits", Title: "Recent owner input with settled wait", Origin: "conv1", CreatedAt: old, UpdatedAt: old},
 			{ID: "todo_owner_parked", Title: "Recent owner input on expired park", Origin: "conv1", CreatedAt: older, UpdatedAt: older},
+			{ID: "todo_owner_held_back_estimate", Title: "Owner chatting with held-back estimate", Origin: "conv1", CreatedAt: old, UpdatedAt: old},
+			{ID: "todo_owner_held_back_waits", Title: "Recent owner input with settled wait and held-back estimate", Origin: "conv1", CreatedAt: old, UpdatedAt: old},
 		}
 		st.agents = []db.TodoAgentRow{
 			{TodoID: "todo_owner_idle", MachineID: "server", SessionID: "sess_owner_idle", LinkedAt: old},
 			{TodoID: "todo_owner_stalled", MachineID: "server", SessionID: "sess_owner_stalled", LinkedAt: old},
 			{TodoID: "todo_owner_waits", MachineID: "server", SessionID: "sess_owner_waits", LinkedAt: old},
 			{TodoID: "todo_owner_parked", MachineID: "server", SessionID: "sess_owner_parked", LinkedAt: older},
+			{TodoID: "todo_owner_held_back_estimate", MachineID: "server", SessionID: "sess_owner_held_back_estimate", LinkedAt: old},
+			{TodoID: "todo_owner_held_back_waits", MachineID: "server", SessionID: "sess_owner_held_back_waits", LinkedAt: old},
 		}
 		ownerWorkFor := func(sessionID string) json.RawMessage {
 			return mustRawJSON(t, []map[string]any{{
@@ -505,6 +509,47 @@ func TestSweepMattersDetectsUnattendedDespiteDroppedRoutineSignals(t *testing.T)
 				}}),
 				OwnerWork: ownerWorkFor("sess_owner_parked"),
 			},
+			{
+				TodoID:        "todo_owner_held_back_estimate",
+				Supervisor:    "conv1",
+				ExpectMinutes: 30,
+				UpdatedAt:     old,
+				OwnerWork:     ownerWorkFor("sess_owner_held_back_estimate"),
+			},
+			{
+				TodoID:        "todo_owner_held_back_waits",
+				Supervisor:    "conv1",
+				ExpectMinutes: 30,
+				UpdatedAt:     old,
+				Waits:         mustRawJSON(t, map[string]any{"at": old, "cardless_told_at": old}),
+				OwnerWork:     ownerWorkFor("sess_owner_held_back_waits"),
+			},
+		}
+		for _, pair := range []struct{ briefID, todoID string }{
+			{"brief_owner_held_back", "todo_owner_held_back_estimate"},
+			{"brief_owner_held_back_waits", "todo_owner_held_back_waits"},
+		} {
+			st.briefs = append(st.briefs, db.TaskBriefRow{
+				ID:        pair.briefID,
+				CreatedAt: old,
+				UpdatedAt: old,
+				Brief: mustRawJSON(t, map[string]any{
+					"id":              pair.briefID,
+					"created_at":      old,
+					"started_by":      "owner",
+					"conversation":    "conv1",
+					"goal":            "Verify held-back recent owner input",
+					"done_when":       []string{"done"},
+					"expect_minutes":  30,
+					"estimate_source": "override",
+				}),
+				State: mustRawJSON(t, map[string]any{}),
+			})
+			st.briefLinks = append(st.briefLinks, db.TaskBriefTodoRow{
+				TodoID:   pair.todoID,
+				BriefID:  pair.briefID,
+				LinkedAt: old,
+			})
 		}
 		st.seedSetting(relaySettingKey, map[string]any{
 			"supervise_pending": map[string]any{
@@ -524,10 +569,21 @@ func TestSweepMattersDetectsUnattendedDespiteDroppedRoutineSignals(t *testing.T)
 			{MachineID: "server", SessionID: "sess_owner_stalled", Status: proto.StatusIdle, State: proto.StateIdle},
 			{MachineID: "server", SessionID: "sess_owner_waits", Status: proto.StatusIdle, State: proto.StateIdle},
 			{MachineID: "server", SessionID: "sess_owner_parked", Status: proto.StatusIdle, State: proto.StateIdle},
+			{MachineID: "server", SessionID: "sess_owner_held_back_estimate", Status: proto.StatusIdle, State: proto.StateIdle},
+			{MachineID: "server", SessionID: "sess_owner_held_back_waits", Status: proto.StatusIdle, State: proto.StateIdle},
 		}}
 		runMatterServiceUntil(t, st, hub, func() bool { return st.sweepCount() >= 1 })
 		if !st.lastComplete {
 			t.Fatal("sweepMatters did not complete truth.Read scan")
+		}
+		var persisted struct {
+			Pending map[string]any `json:"supervise_pending"`
+		}
+		if _, err := st.Setting(context.Background(), relaySettingKey, &persisted); err != nil {
+			t.Fatal(err)
+		}
+		if _, queued := persisted.Pending["todo_owner_held_back_estimate|estimate_due"]; queued {
+			t.Fatalf("expected estimate_due for todo_owner_held_back_estimate to stay held back rather than queued: %+v", persisted.Pending)
 		}
 		for _, tc := range []struct {
 			id, want string
@@ -536,6 +592,8 @@ func TestSweepMattersDetectsUnattendedDespiteDroppedRoutineSignals(t *testing.T)
 			{"todo_owner_stalled", "ok"},
 			{"todo_owner_waits", "violation"},
 			{"todo_owner_parked", "violation"},
+			{"todo_owner_held_back_estimate", "ok"},
+			{"todo_owner_held_back_waits", "violation"},
 		} {
 			if got := st.matterState(tc.id); got != tc.want {
 				t.Errorf("%s matter state = %q, want %q (live=%v)", tc.id, got, tc.want, st.lastLive)
