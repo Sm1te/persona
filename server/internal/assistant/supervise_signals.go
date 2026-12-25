@@ -2056,7 +2056,7 @@ func (s *Service) sweepMatters(ctx context.Context, now time.Time, lists machine
 	s.supervise.mu.Unlock()
 	pendingWake := map[string]bool{}
 	for _, g := range pending {
-		if g.Todo != "" && !g.matterWake() && g.level() != supervisionInfo && supervisionSignalAllowed(supervisionModeOf(cfg), g) && !s.routineSignalSuppressed(g, now) {
+		if g.Todo != "" && !g.matterWake() && g.level() != supervisionInfo && supervisionSignalAllowed(supervisionModeOf(cfg), g) && !s.routineSignalSuppressedByWait(g) {
 			pendingWake[g.Todo] = true
 		}
 	}

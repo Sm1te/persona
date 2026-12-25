@@ -27,11 +27,18 @@ type matterIntegrationStore struct {
 
 	matterMu     sync.Mutex
 	matters      map[string]matterRowState
+	agents       []db.TodoAgentRow
 	briefs       []db.TaskBriefRow
 	briefLinks   []db.TaskBriefTodoRow
 	sweeps       int
 	lastComplete bool
 	lastLive     []string
+}
+
+func (s *matterIntegrationStore) ListAllTodoAgents(context.Context) ([]db.TodoAgentRow, error) {
+	s.matterMu.Lock()
+	defer s.matterMu.Unlock()
+	return slices.Clone(s.agents), nil
 }
 
 func newMatterIntegrationStore() *matterIntegrationStore {
@@ -181,9 +188,13 @@ func runMatterServiceUntil(t *testing.T, st *matterIntegrationStore, hub *backlo
 		defer close(stopped)
 		svc.Run(ctx)
 	}()
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.NewTimer(3 * time.Second)
+	defer deadline.Stop()
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
 	for !done() {
-		if time.Now().After(deadline) {
+		select {
+		case <-deadline.C:
 			cancel()
 			<-stopped
 			hub.mu.Lock()
@@ -197,8 +208,8 @@ func runMatterServiceUntil(t *testing.T, st *matterIntegrationStore, hub *backlo
 			sweeps, complete, live := st.sweeps, st.lastComplete, slices.Clone(st.lastLive)
 			st.matterMu.Unlock()
 			t.Fatalf("timed out waiting for supervision watch and digest pass: sweeps=%d complete=%v live=%v matters=%+v sends=%+v", sweeps, complete, live, matters, sends)
+		case <-tick.C:
 		}
-		time.Sleep(10 * time.Millisecond)
 	}
 	cancel()
 	<-stopped
@@ -414,6 +425,117 @@ func TestSweepMattersDetectsUnattendedDespiteDroppedRoutineSignals(t *testing.T)
 			{"todo_expired_park", "violation"},
 			{"todo_real_signal", "ok"},
 			{"todo_active_routine", "ok"},
+		} {
+			if got := st.matterState(tc.id); got != tc.want {
+				t.Errorf("%s matter state = %q, want %q (live=%v)", tc.id, got, tc.want, st.lastLive)
+			}
+		}
+	})
+
+	t.Run("recent owner input keeps pending routine signals attending the task", func(t *testing.T) {
+		restore := assistant.SetSuperviseTimings(time.Hour, time.Hour, time.Hour)
+		defer restore()
+
+		now := time.Now().UTC()
+		old := now.Add(-2 * time.Hour)
+		older := now.Add(-48 * time.Hour)
+		recent := now.Add(-30 * time.Second)
+		st := newMatterIntegrationStore()
+		st.seedSetting("assistant", map[string]any{
+			"main":                  "conv1",
+			"machine_id":            "server",
+			"auto_supervision_mode": "all",
+		})
+		st.todos = []db.TodoRow{
+			{ID: "todo_owner_idle", Title: "Owner chatting with idle agent", Origin: "conv1", CreatedAt: old, UpdatedAt: old},
+			{ID: "todo_owner_stalled", Title: "Owner chatting with stalled signal", Origin: "conv1", CreatedAt: old, UpdatedAt: old},
+			{ID: "todo_owner_waits", Title: "Recent owner input with settled wait", Origin: "conv1", CreatedAt: old, UpdatedAt: old},
+			{ID: "todo_owner_parked", Title: "Recent owner input on expired park", Origin: "conv1", CreatedAt: older, UpdatedAt: older},
+		}
+		st.agents = []db.TodoAgentRow{
+			{TodoID: "todo_owner_idle", MachineID: "server", SessionID: "sess_owner_idle", LinkedAt: old},
+			{TodoID: "todo_owner_stalled", MachineID: "server", SessionID: "sess_owner_stalled", LinkedAt: old},
+			{TodoID: "todo_owner_waits", MachineID: "server", SessionID: "sess_owner_waits", LinkedAt: old},
+			{TodoID: "todo_owner_parked", MachineID: "server", SessionID: "sess_owner_parked", LinkedAt: older},
+		}
+		ownerWorkFor := func(sessionID string) json.RawMessage {
+			return mustRawJSON(t, []map[string]any{{
+				"machine_id": "server",
+				"session_id": sessionID,
+				"instruction": map[string]any{
+					"at":      recent,
+					"source":  "app",
+					"excerpt": "Follow up on this result.",
+				},
+			}})
+		}
+		st.supervision = []db.TodoSupervisionRow{
+			{
+				TodoID:     "todo_owner_idle",
+				Supervisor: "conv1",
+				UpdatedAt:  old,
+				OwnerWork:  ownerWorkFor("sess_owner_idle"),
+			},
+			{
+				TodoID:     "todo_owner_stalled",
+				Supervisor: "conv1",
+				UpdatedAt:  old,
+				OwnerWork:  ownerWorkFor("sess_owner_stalled"),
+			},
+			{
+				TodoID:     "todo_owner_waits",
+				Supervisor: "conv1",
+				UpdatedAt:  old,
+				Waits:      mustRawJSON(t, map[string]any{"at": old, "cardless_told_at": old}),
+				OwnerWork:  ownerWorkFor("sess_owner_waits"),
+			},
+			{
+				TodoID:     "todo_owner_parked",
+				Supervisor: "conv1",
+				State:      "parked",
+				UpdatedAt:  older,
+				Reviews: mustRawJSON(t, []map[string]any{{
+					"at":          older,
+					"verdict":     "parked",
+					"waiting_on":  "someone_else",
+					"reason":      "external wait",
+					"until":       older,
+					"due_at":      older,
+					"due_resends": 3,
+				}}),
+				OwnerWork: ownerWorkFor("sess_owner_parked"),
+			},
+		}
+		st.seedSetting(relaySettingKey, map[string]any{
+			"supervise_pending": map[string]any{
+				"todo_owner_idle|idle":       map[string]any{"Todo": "todo_owner_idle", "Kind": "idle", "Key": "idle@1", "At": now},
+				"todo_owner_stalled|stalled": map[string]any{"Todo": "todo_owner_stalled", "Kind": "stalled", "Key": "stalled@1", "At": now},
+				"todo_owner_waits|idle":      map[string]any{"Todo": "todo_owner_waits", "Kind": "idle", "Key": "idle@2", "At": now},
+				"todo_owner_parked|stalled":  map[string]any{"Todo": "todo_owner_parked", "Kind": "stalled", "Key": "stalled@2", "At": now},
+			},
+		})
+		for _, row := range st.todos {
+			st.matters[row.ID] = matterRowState{title: row.Title, supervisor: "conv1", state: "ok", updatedAt: old}
+		}
+
+		hub := &backlogHub{sessions: []proto.Session{
+			{MachineID: "server", SessionID: "conv1", Assistant: true, Status: proto.StatusIdle},
+			{MachineID: "server", SessionID: "sess_owner_idle", Status: proto.StatusIdle, State: proto.StateIdle},
+			{MachineID: "server", SessionID: "sess_owner_stalled", Status: proto.StatusIdle, State: proto.StateIdle},
+			{MachineID: "server", SessionID: "sess_owner_waits", Status: proto.StatusIdle, State: proto.StateIdle},
+			{MachineID: "server", SessionID: "sess_owner_parked", Status: proto.StatusIdle, State: proto.StateIdle},
+		}}
+		runMatterServiceUntil(t, st, hub, func() bool { return st.sweepCount() >= 1 })
+		if !st.lastComplete {
+			t.Fatal("sweepMatters did not complete truth.Read scan")
+		}
+		for _, tc := range []struct {
+			id, want string
+		}{
+			{"todo_owner_idle", "ok"},
+			{"todo_owner_stalled", "ok"},
+			{"todo_owner_waits", "violation"},
+			{"todo_owner_parked", "violation"},
 		} {
 			if got := st.matterState(tc.id); got != tc.want {
 				t.Errorf("%s matter state = %q, want %q (live=%v)", tc.id, got, tc.want, st.lastLive)
